@@ -3,21 +3,59 @@
 mod icons;
 pub(crate) mod palette;
 
-pub use icons::{MetalAssets, flat, glow, logo, metal};
+pub use icons::{MetalAssets, flat, logo, metal};
 pub use palette::{
     chrome_fill, graphite_fill, metal_fill, metal_fill_hover, palette, progress_fill,
 };
 
 use crate::state_store::ChangeKind;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Img, Pixels, hsla, px};
+use gpui_kit::{
+    App, Div, ParentElement, Pixels, Styled, Svg, div, hsla, linear_color_stop, linear_gradient,
+    px,
+};
 
-/// Green plus or red minus with a soft glow: the marker for an addition or a removal.
-pub fn change_icon(kind: ChangeKind, size: Pixels) -> Img {
+/// Green plus or red minus: the marker for an addition or a removal.
+pub fn change_icon(kind: ChangeKind, size: Pixels) -> Svg {
+    let p = palette();
     match kind {
-        ChangeKind::Add => glow(icon::ADD, palette::ADD_HEX, size),
-        ChangeKind::Remove => glow(icon::REMOVE, palette::REMOVE_HEX, size),
+        ChangeKind::Add => flat(icon::ADD, size, p.add),
+        ChangeKind::Remove => flat(icon::REMOVE, size, p.remove),
     }
+}
+
+/// How far the change glow reaches into a row: past the marker and the first
+/// few characters of the title.
+pub const CHANGE_GLOW_WIDTH: f32 = 112.;
+
+/// A soft wash of the change color from the row's left edge, fading out just
+/// past the first characters. GPUI gradients have two stops, so the eased
+/// falloff is two stacked fades: a short strong one over a long faint one.
+/// `strength` scales it (1.0 normal, lower for settled or rolled-back rows).
+pub fn change_glow(kind: ChangeKind, strength: f32) -> Div {
+    let p = palette();
+    let color = match kind {
+        ChangeKind::Add => p.add,
+        ChangeKind::Remove => p.remove,
+    };
+    let fade = |alpha: f32, width: f32| {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(width))
+            .bg(linear_gradient(
+                90.,
+                linear_color_stop(color.opacity(alpha * strength), 0.0),
+                linear_color_stop(color.opacity(0.0), 1.0),
+            ))
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .child(fade(0.10, CHANGE_GLOW_WIDTH))
+        .child(fade(0.16, CHANGE_GLOW_WIDTH * 0.55))
 }
 
 /// Lucide icon names used by the interface, in one place so a test can check

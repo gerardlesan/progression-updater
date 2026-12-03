@@ -1,15 +1,11 @@
 //! The icon set: official Lucide icons (the copies GPUI Kit bundles, Lucide
-//! 1.43.0), drawn two ways that `svg()` cannot do:
-//!
-//! - `metal/<px>/<name>.svg`: white with a chrome gradient.
-//! - `glow/<rrggbb>/<px>/<name>.svg`: one bright color with a soft glow of the same color.
-//!
-//! [`MetalAssets`] produces these files on request by rewriting the Lucide
-//! source, and [`metal`] / [`glow`] draw them with `img()`, which keeps
-//! gradients and filters. Each file is generated at the exact size it is shown
+//! 1.43.0). `svg()` paints one flat color, so the chrome variant is produced
+//! as a real file: [`MetalAssets`] serves `metal/<px>/<name>.svg` by
+//! rewriting the Lucide source, and [`metal`] draws it with `img()`, which
+//! keeps the gradient. Each file is generated at the exact size it is shown
 //! at, so GPUI rasterizes it at 2× and scales by exactly half: strokes stay
 //! even instead of being smeared by a large downscale. [`flat`] is the plain
-//! `svg()` variant for icons on silver or icons that rotate.
+//! `svg()` variant for colored icons, icons on silver, and icons that rotate.
 
 use gpui_kit::{
     AssetSource, Hsla, Img, IntoElement, Pixels, Result, SharedString, Styled, Svg, img, svg,
@@ -20,10 +16,13 @@ const APP_LOGO_PATH: &str = "app/logo.png";
 /// The Progression Modpack emblem, cut out by `assets/make_icon.py`.
 const APP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icons/progressionupdticon-64.png");
 
-/// Chrome gradient in the 24×24 Lucide space: bright top, a darker horizon band, a lighter base.
+/// Chrome gradient in the 24×24 Lucide space: white over the top third, then a
+/// soft fade to cool silver. Picked from a sheet of variants: a darker
+/// "horizon band" looked more like chrome but split icons mid-height, so
+/// parallel lines (like the list icon's) came out unequal.
 /// User-space units, because a perfectly horizontal stroke has a zero-height
 /// bounding box and would not paint with the default units.
-const CHROME_DEFS: &str = r##"<defs><linearGradient id="chrome" gradientUnits="userSpaceOnUse" x1="12" y1="2" x2="12" y2="22"><stop offset="0" stop-color="#ffffff"/><stop offset="0.48" stop-color="#e6e9ee"/><stop offset="0.52" stop-color="#b3bac4"/><stop offset="1" stop-color="#eef1f4"/></linearGradient></defs>"##;
+const CHROME_DEFS: &str = r##"<defs><linearGradient id="chrome" gradientUnits="userSpaceOnUse" x1="12" y1="2" x2="12" y2="22"><stop offset="0" stop-color="#ffffff"/><stop offset="0.3" stop-color="#f6f7f9"/><stop offset="1" stop-color="#b4bbc5"/></linearGradient></defs>"##;
 
 /// Application assets: the logo, the generated icon variants, and GPUI Kit's Lucide catalog.
 pub struct MetalAssets;
@@ -36,13 +35,6 @@ impl AssetSource for MetalAssets {
         if let Some(rest) = path.strip_prefix("metal/") {
             let (size, name) = split_size(rest)?;
             return lucide(name).map(|src| src.map(|s| owned(metalize_svg(&s, size))));
-        }
-        if let Some(rest) = path.strip_prefix("glow/") {
-            let (color, rest) = rest
-                .split_once('/')
-                .ok_or_else(|| anyhow::anyhow!("bad glow path {path}"))?;
-            let (size, name) = split_size(rest)?;
-            return lucide(name).map(|src| src.map(|s| owned(glow_svg(&s, color, size))));
         }
         gpui_kit::assets::AllAssets.load(path)
     }
@@ -91,21 +83,6 @@ pub fn metalize_svg(source: &str, size: u32) -> String {
     resize_and_inject(&recolored, size, CHROME_DEFS)
 }
 
-/// Rewrites a Lucide SVG in one color (`rrggbb`) with a soft glow of that color behind it.
-/// The filter region is in user space for the same zero-height reason as the gradient.
-pub fn glow_svg(source: &str, color: &str, size: u32) -> String {
-    let color = format!("#{color}");
-    let recolored = source
-        .replace("stroke=\"currentColor\"", &format!("stroke=\"{color}\""))
-        .replace("fill=\"currentColor\"", &format!("fill=\"{color}\""));
-    let defs = r#"<defs><filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><feGaussianBlur in="SourceGraphic" stdDeviation="1.6" result="blur"/><feComponentTransfer in="blur" result="soft"><feFuncA type="linear" slope="0.85"/></feComponentTransfer><feMerge><feMergeNode in="soft"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><g filter="url(#glow)">"#;
-    let with_group = resize_and_inject(&recolored, size, defs);
-    match with_group.rfind("</svg>") {
-        Some(end) => format!("{}</g>{}", &with_group[..end], &with_group[end..]),
-        None => with_group,
-    }
-}
-
 fn px_u32(size: Pixels) -> u32 {
     f32::from(size).round().max(1.0) as u32
 }
@@ -115,16 +92,6 @@ pub fn metal(name: &'static str, size: Pixels) -> Img {
     img(SharedString::from(format!("metal/{}/{name}.svg", px_u32(size))))
         .size(size)
         .flex_none()
-}
-
-/// A Lucide icon in one bright color with a matching soft glow.
-pub fn glow(name: &'static str, rgb_hex: &'static str, size: Pixels) -> Img {
-    img(SharedString::from(format!(
-        "glow/{rgb_hex}/{}/{name}.svg",
-        px_u32(size)
-    )))
-    .size(size)
-    .flex_none()
 }
 
 /// A flat single-color Lucide icon (for icons on silver, or icons that rotate).
@@ -143,7 +110,7 @@ pub fn logo(size: Pixels) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{glow_svg, metalize_svg};
+    use super::metalize_svg;
 
     const SRC: &str = r#"<svg
   xmlns="http://www.w3.org/2000/svg"
@@ -164,15 +131,6 @@ mod tests {
         assert!(out.contains("width=\"16\"") && out.contains("viewBox=\"0 0 24 24\""));
         let defs_at = out.find("<defs>").expect("defs injected");
         assert!(out.find('>').unwrap() < defs_at && defs_at < out.find("<path").unwrap());
-    }
-
-    #[test]
-    fn glow_wraps_paths_in_a_filtered_group() {
-        let out = glow_svg(SRC, "4ade80", 16);
-        assert!(out.contains("stroke=\"#4ade80\""));
-        let group = out.find("<g filter=").unwrap();
-        assert!(group < out.find("<path").unwrap());
-        assert!(out.trim_end().ends_with("</g></svg>"));
     }
 
     #[test]

@@ -77,20 +77,31 @@ impl ProgressionApp {
                         .text_color(p.text_subtle)
                 }
             })
+            .relative()
             .child("Apply")
+            // The count sits at the right edge so the label itself stays centered.
             .when(selected > 0, |el| {
                 el.child(
                     div()
-                        .min_w(px(20.))
-                        .h(px(18.))
-                        .px_1p5()
+                        .absolute()
+                        .right(px(8.))
+                        .top_0()
+                        .bottom_0()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .text_xs()
-                        .bg(p.on_silver.opacity(if enabled { 0.12 } else { 0.0 }))
-                        .child(selected.to_string()),
+                        .child(
+                            div()
+                                .min_w(px(20.))
+                                .h(px(18.))
+                                .px_1p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_xs()
+                                .bg(p.on_silver.opacity(if enabled { 0.12 } else { 0.0 }))
+                                .child(selected.to_string()),
+                        ),
                 )
             })
             .when_some(blocker, |el, why| {

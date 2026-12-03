@@ -1,9 +1,5 @@
 use gpui_kit::{Background, Hsla, hsla, linear_color_stop, linear_gradient, rgb};
 
-/// Addition and removal markers (green-400 and red-400), as hex for the glow icons.
-pub const ADD_HEX: &str = "4ade80";
-pub const REMOVE_HEX: &str = "f87171";
-
 /// Metallic dark palette: graphite surfaces, white text, silver accents.
 ///
 /// This is the product's token layer. Views read colors from here (or from
@@ -35,6 +31,10 @@ pub struct Palette {
     pub wash_drop: Hsla,
     pub overlay: Hsla,
 
+    /// Addition and removal markers (green-400 and red-400).
+    pub add: Hsla,
+    pub remove: Hsla,
+
     pub warning: Hsla,
     pub warning_wash: Hsla,
     pub danger: Hsla,
@@ -63,6 +63,9 @@ pub fn palette() -> Palette {
         wash_pinned: hsla(0.0, 0.0, 1.0, 0.09),
         wash_drop: hsla(0.0, 0.0, 1.0, 0.14),
         overlay: hsla(0.0, 0.0, 0.0, 0.62),
+
+        add: rgb(0x4ade80).into(),
+        remove: rgb(0xf87171).into(),
 
         warning: rgb(0xe2b866).into(),
         warning_wash: hsla(40.0 / 360.0, 0.68, 0.64, 0.10),

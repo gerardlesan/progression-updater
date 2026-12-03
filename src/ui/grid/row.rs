@@ -7,7 +7,7 @@ use crate::local_mods::ModSource;
 use crate::ui::app::ProgressionApp;
 use crate::ui::preview::{format_bytes, format_date};
 use crate::ui::state::{Column, GridKind, GridRow};
-use crate::ui::theme::{change_icon, flat, icon, metal, palette};
+use crate::ui::theme::{change_glow, change_icon, flat, icon, metal, palette};
 use crate::ui::widgets::{CheckState, check_box};
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,6 +54,10 @@ impl ProgressionApp {
             .border_color(p.border_subtle)
             .bg(base_bg)
             .when(!selected && !pinned, |el| el.hover(|s| s.bg(p.wash_hover)))
+            // Change color washes in from the left edge, under the content.
+            .when_some(row.change, |el, change| {
+                el.child(change_glow(change, if row.settled { 0.45 } else { 1.0 }))
+            })
             // The row in the preview pane gets a silver edge.
             .when(shown, |el| {
                 el.child(

@@ -1,4 +1,4 @@
-//! The bottom bar: Entire List, Apply and Recent on the left, Launch RimWorld on the right.
+//! The bottom bar: Entire List and Recent on the left, Apply centered, Launch RimWorld on the right.
 
 mod apply_button;
 mod sparks;
@@ -28,6 +28,7 @@ impl ProgressionApp {
             .border_color(p.border_subtle)
             .child(
                 h_flex()
+                    .flex_1()
                     .items_center()
                     .gap_2p5()
                     .child(
@@ -42,7 +43,6 @@ impl ProgressionApp {
                                 this.open_modal(Modal::EntireList, window, cx)
                             })),
                     )
-                    .child(self.render_apply_button(cx))
                     .child(
                         labeled_button("footer-recent", icon::RECENT, "Recent", true)
                             .when(history_count > 0, |el| {
@@ -58,8 +58,10 @@ impl ProgressionApp {
                             })),
                     ),
             )
+            // Apply sits in the exact middle: both sides take equal flexible space.
+            .child(self.render_apply_button(cx))
             .child(
-                labeled_button(
+                h_flex().flex_1().justify_end().child(labeled_button(
                     "footer-launch",
                     icon::PLAY,
                     if self.guard_status.rimworld_running {
@@ -71,7 +73,7 @@ impl ProgressionApp {
                 )
                 .when(can_launch, |el| {
                     el.on_click(cx.listener(|this, _, _, cx| this.launch_game(cx)))
-                }),
+                })),
             )
     }
 }

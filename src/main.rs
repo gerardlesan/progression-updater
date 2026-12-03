@@ -77,6 +77,14 @@ fn run_readonly_check() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The Progression Modpack emblem as the window icon.
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    const PNG: &[u8] = include_bytes!("../assets/icons/progressionupdticon-128.png");
+    image::load_from_memory(PNG)
+        .ok()
+        .map(|img| std::sync::Arc::new(img.to_rgba8()))
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -107,6 +115,9 @@ fn main() {
                     cx,
                 )),
                 window_min_size: Some(size(px(960.), px(600.))),
+                // Matches the .desktop file, so docks show the Progression emblem.
+                app_id: Some(app_meta::APP_SLUG.into()),
+                icon: window_icon(),
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
                     ..Default::default()

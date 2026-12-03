@@ -9,6 +9,8 @@ gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "bdf3987d
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+# Same version GPUI uses; decodes the window icon.
+image = { version = "0.25", default-features = false, features = ["png"] }
 libloading = "0.8"
 nucleo-matcher = "0.3"
 quick-xml = "0.37"

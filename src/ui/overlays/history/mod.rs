@@ -10,7 +10,7 @@ use super::ModalFrame;
 use crate::state_store::{BlockKind, ChangeKind, UpdateBlock};
 use crate::ui::app::ProgressionApp;
 use crate::ui::theme::{
-    change_icon, flat, icon, metal, metal_fill, metal_fill_hover, palette,
+    change_glow, change_icon, flat, icon, metal, metal_fill, metal_fill_hover, palette,
 };
 use crate::ui::widgets::{CheckState, check_box};
 use chrono::Local;
@@ -247,12 +247,14 @@ impl ProgressionApp {
                 let checked = self.history_selected.contains(&key);
                 h_flex()
                     .id(ElementId::Name(format!("history-item-{}-{i}", block.id).into()))
+                    .relative()
                     .h(px(34.))
                     .px_3()
                     .gap_2()
                     .items_center()
                     .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
                     .when(checked, |el| el.bg(p.wash_selected))
+                    .child(change_glow(item.action, if item.rolled_back { 0.35 } else { 1.0 }))
                     .child(
                         change_icon(item.action, px(15.))
                             .opacity(if item.rolled_back { 0.35 } else { 1.0 }),

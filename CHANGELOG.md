@@ -5,7 +5,8 @@ All notable user-facing changes to Progression Updater are documented here.
 ## Unreleased
 
 ### Added
-- Native Linux GPUI Kit desktop interface with a metallic dark theme: graphite surfaces, white text, silver primary action and chrome-gradient icons.
+- Native Linux GPUI Kit desktop interface with a metallic dark theme: graphite surfaces, white text, a centered silver Apply button and chrome-gradient icons.
+- Additions show a green plus and removals a red minus, with their color glowing in from the row's left edge.
 - Column grid (change, title, author, size, updated, and more per view) with click-to-sort headers and a select-all checkbox in the header.
 - Pill tab selector switching between **Delta**, **Hidden** and **Disabled**; drag rows onto the Hidden tab to hide them, or onto Delta to bring them back.
 - Hide, unhide, disable and re-enable act on the selection from one toolbar icon, and `Ctrl+Z` / `Ctrl+Y` undo and redo them.

@@ -6,7 +6,7 @@ A fast native Linux desktop app (Rust + GPUI Kit) for keeping your RimWorld **Pr
 
 ![Progression Updater](assets/screenshot.png)
 
-- **Live Collection Diff**: Compares the 3 Progression Steam Workshop collections (configurable in Settings) against your active Workshop mods. Additions show a green plus, removals a red minus.
+- **Live Collection Diff**: Compares the 3 Progression Steam Workshop collections (configurable in Settings) against your active Workshop mods. Additions show a green plus, removals a red minus, each with a soft glow of its color from the row's edge.
 - **A real grid**: Title, author, size and update date in sortable columns (click a header).
 - **Delta / Hidden / Disabled tabs**: The pill selector at the top switches views. Select rows and press the toolbar icon to hide, unhide or re-enable them, or drag them onto the Hidden (or Delta) tab. Hidden changes are never part of Apply.
 - **Fast Multi-Select**: Click, drag down the checkbox column, `Shift+Click` for a range, or the header checkbox (`Ctrl+A`) for everything.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Progression Updater
+Comment=Keep RimWorld Progression Steam Workshop collections in sync
+Exec=progressionupdt
+Icon=progressionupdt
+Terminal=false
+Categories=Game;Utility;
+Keywords=RimWorld;Steam;Workshop;Mods;Progression;
+StartupWMClass=progressionupdt

@@ -1,0 +1,24 @@
+[package]
+name = "progressionupdt"
+version = "0.1.0"
+edition = "2024"
+description = "RimWorld Progression Steam Workshop modpack updater with GPUI Kit"
+
+[dependencies]
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "bdf3987dc049b4350616a61ff94f8905d7fed22a" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+libloading = "0.8"
+nucleo-matcher = "0.3"
+quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

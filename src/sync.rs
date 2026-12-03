@@ -2,11 +2,12 @@ use crate::config::{AppDirs, ResolvedPaths};
 use crate::local_mods::{ModSource, parse_mod_folder};
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
-use crate::state_store::{ChangeKind, HistoryItem, HistoryStore};
+use crate::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
 use crate::steam_ugc::SteamUgcSession;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct SyncActionItem {
@@ -91,9 +92,24 @@ where
     let session = SteamUgcSession::open(&paths.steam_api_so_path)
         .context("could not initialize Steamworks UGC session")?;
 
-    let mut succeeded_adds: Vec<(u64, String, bool)> = Vec::new();
-    let mut succeeded_removes: Vec<(u64, String, Option<String>)> = Vec::new();
+    let mut mods_cfg = ModsConfig::load(&paths.mods_config_path)?;
+    let mut history = HistoryStore::load(dirs).unwrap_or_default();
+    let run_block_id = Uuid::new_v4().to_string();
+    let mut backup_path: Option<String> = None;
+    let mut succeeded_history: Vec<HistoryItem> = Vec::new();
     let mut failed: HashMap<u64, String> = HashMap::new();
+
+    // Helper: commit ModsConfig.xml atomically, taking a backup once before the first write.
+    let mut save_mods_cfg = |cfg: &ModsConfig| -> Result<()> {
+        if backup_path.is_none() {
+            backup_path = cfg
+                .save_with_backup(&paths.mods_config_path)?
+                .map(|p| p.display().to_string());
+        } else {
+            cfg.save_without_backup(&paths.mods_config_path)?;
+        }
+        Ok(())
+    };
 
     for (idx, item) in items.iter().enumerate() {
         let base_frac = idx as f32 / total as f32;
@@ -135,11 +151,38 @@ where
                 );
 
                 match res {
-                    Ok(()) => succeeded_adds.push((
-                        item.workshop_id,
-                        item.title.clone(),
-                        item.activate_on_add,
-                    )),
+                    Ok(()) => {
+                        let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
+                        let parsed =
+                            parse_mod_folder(&mod_dir, ModSource::Workshop, Some(item.workshop_id));
+                        let pkg = parsed.as_ref().map(|p| p.package_id.clone());
+                        if item.activate_on_add
+                            && let Some(info) = &parsed
+                            && mods_cfg.insert_with_anchors(&info.order_hints())
+                        {
+                            save_mods_cfg(&mods_cfg)?;
+                        }
+                        let hist_item = HistoryItem {
+                            workshop_id: item.workshop_id,
+                            package_id: pkg,
+                            title: item.title.clone(),
+                            action: ChangeKind::Add,
+                            rolled_back: false,
+                            rolled_back_at: None,
+                        };
+                        if is_rollback {
+                            if let Some(src_bid) = &item.source_block_id {
+                                history.record_rollback(
+                                    &[(src_bid.clone(), item.workshop_id)],
+                                    vec![hist_item.clone()],
+                                );
+                            }
+                        } else {
+                            history.append_to_block(&run_block_id, BlockKind::Apply, hist_item.clone());
+                        }
+                        history.save(dirs)?;
+                        succeeded_history.push(hist_item);
+                    }
                     Err(e) => {
                         failed.insert(item.workshop_id, e.to_string());
                     }
@@ -160,7 +203,31 @@ where
                 match res {
                     Ok(()) => {
                         let pkg = removal_pkg_ids.get(&item.workshop_id).cloned();
-                        succeeded_removes.push((item.workshop_id, item.title.clone(), pkg));
+                        if let Some(pkg_id) = &pkg
+                            && mods_cfg.remove_package(pkg_id).unwrap_or(false)
+                        {
+                            save_mods_cfg(&mods_cfg)?;
+                        }
+                        let hist_item = HistoryItem {
+                            workshop_id: item.workshop_id,
+                            package_id: pkg,
+                            title: item.title.clone(),
+                            action: ChangeKind::Remove,
+                            rolled_back: false,
+                            rolled_back_at: None,
+                        };
+                        if is_rollback {
+                            if let Some(src_bid) = &item.source_block_id {
+                                history.record_rollback(
+                                    &[(src_bid.clone(), item.workshop_id)],
+                                    vec![hist_item.clone()],
+                                );
+                            }
+                        } else {
+                            history.append_to_block(&run_block_id, BlockKind::Apply, hist_item.clone());
+                        }
+                        history.save(dirs)?;
+                        succeeded_history.push(hist_item);
                     }
                     Err(e) => {
                         failed.insert(item.workshop_id, e.to_string());
@@ -170,75 +237,12 @@ where
         }
     }
 
-    // Explicitly shut down Steam session (includes 3s tail pump) before updating ModsConfig.xml
-    drop(session);
-
     on_progress(SyncProgress {
-        fraction: 0.95,
-        label: "Updating ModsConfig.xml & saving history…".into(),
+        fraction: 0.96,
+        label: "Flushing Steam callbacks…".into(),
     });
-
-    let mut succeeded_history: Vec<HistoryItem> = Vec::new();
-    let mut backup_path: Option<String> = None;
-
-    if !succeeded_adds.is_empty() || !succeeded_removes.is_empty() {
-        let mut mods_cfg_dirty = false;
-        let mut mods_cfg = ModsConfig::load(&paths.mods_config_path)?;
-
-        for (wid, title, pkg_opt) in &succeeded_removes {
-            if let Some(pkg) = pkg_opt {
-                if mods_cfg.remove_package(pkg).unwrap_or(false) {
-                    mods_cfg_dirty = true;
-                }
-            }
-            succeeded_history.push(HistoryItem {
-                workshop_id: *wid,
-                package_id: pkg_opt.clone(),
-                title: title.clone(),
-                action: ChangeKind::Remove,
-                rolled_back: false,
-                rolled_back_at: None,
-            });
-        }
-
-        for (wid, title, activate) in &succeeded_adds {
-            let mod_dir = paths.workshop_content_dir.join(wid.to_string());
-            let parsed = parse_mod_folder(&mod_dir, ModSource::Workshop, Some(*wid));
-            let pkg = parsed.as_ref().map(|p| p.package_id.clone());
-            if *activate
-                && let Some(info) = &parsed
-                && mods_cfg.insert_with_anchors(&info.order_hints())
-            {
-                mods_cfg_dirty = true;
-            }
-            succeeded_history.push(HistoryItem {
-                workshop_id: *wid,
-                package_id: pkg,
-                title: title.clone(),
-                action: ChangeKind::Add,
-                rolled_back: false,
-                rolled_back_at: None,
-            });
-        }
-
-        if mods_cfg_dirty {
-            backup_path = mods_cfg
-                .save_with_backup(&paths.mods_config_path)?
-                .map(|p| p.display().to_string());
-        }
-
-        let mut history = HistoryStore::load(dirs).unwrap_or_default();
-        if is_rollback {
-            let sources: Vec<(String, u64)> = items
-                .iter()
-                .filter_map(|i| i.source_block_id.as_ref().map(|b| (b.clone(), i.workshop_id)))
-                .collect();
-            history.record_rollback(&sources, succeeded_history.clone());
-        } else {
-            history.record_apply(succeeded_history.clone());
-        }
-        history.save(dirs)?;
-    }
+    // Explicitly shut down Steam session (includes 3s tail pump).
+    drop(session);
 
     on_progress(SyncProgress {
         fraction: 1.0,
@@ -303,6 +307,8 @@ where
     };
 
     let mut deleted_workshop: Vec<HistoryItem> = Vec::new();
+    let mut history = HistoryStore::load(dirs).unwrap_or_default();
+    let delete_block_id = Uuid::new_v4().to_string();
     let mut failed: HashMap<u64, String> = HashMap::new();
     let mut local_errors: Vec<String> = Vec::new();
 
@@ -330,14 +336,19 @@ where
             };
             match (unsub, disk_res) {
                 (Ok(()), Ok(())) => {
-                    deleted_workshop.push(HistoryItem {
+                    let hist_item = HistoryItem {
                         workshop_id: wid,
                         package_id: Some(target.package_id.clone()),
                         title: target.title.clone(),
                         action: ChangeKind::Remove,
                         rolled_back: false,
                         rolled_back_at: None,
-                    });
+                    };
+                    // Persist immediately per mod so a forced kill mid-batch never
+                    // loses an already-deleted mod's Steam ID from Recent.
+                    history.append_to_block(&delete_block_id, BlockKind::Delete, hist_item.clone());
+                    history.save(dirs)?;
+                    deleted_workshop.push(hist_item);
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     failed.insert(wid, e.to_string());
@@ -364,12 +375,6 @@ where
     }
 
     drop(session);
-
-    if !deleted_workshop.is_empty() {
-        let mut history = HistoryStore::load(dirs).unwrap_or_default();
-        history.record_delete(deleted_workshop.clone());
-        history.save(dirs)?;
-    }
 
     if !local_errors.is_empty() && deleted_workshop.is_empty() && failed.is_empty() {
         bail!("{}", local_errors.join("; "));

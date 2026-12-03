@@ -125,7 +125,7 @@ impl Config {
         dirs.ensure_all()?;
         let path = dirs.config_file();
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)
+        crate::atomic_fs::atomic_write(&path, json.as_bytes(), true)
             .with_context(|| format!("failed writing config at {}", path.display()))?;
         Ok(())
     }

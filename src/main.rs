@@ -1,4 +1,5 @@
 mod app_meta;
+mod atomic_fs;
 mod config;
 mod diff;
 mod local_mods;

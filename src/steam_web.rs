@@ -179,9 +179,8 @@ impl SteamWebClient {
             .bytes()
             .context("failed reading thumbnail bytes")?;
 
-        let tmp = dest.with_extension("img.tmp");
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, dest)?;
+        crate::atomic_fs::atomic_write(dest, &bytes, false)
+            .with_context(|| format!("failed saving thumbnail to {}", dest.display()))?;
         Ok(())
     }
 }

@@ -28,6 +28,7 @@ use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use workers::WorkerEvent;
 
@@ -183,6 +184,7 @@ pub struct ProgressionApp {
 
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
+    pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) transient_wake_task: Option<Task<()>>,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -214,8 +216,38 @@ impl ProgressionApp {
         )];
 
         let (event_tx, event_rx) = async_channel::unbounded();
+        let shutdown = Arc::new(AtomicBool::new(false));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        // Guard normal window close during an active Steam sync; otherwise signal
+        // background maintenance threads to stop cleanly and close immediately.
+        let view_weak = cx.entity().downgrade();
+        let shutdown_close = shutdown.clone();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let syncing = view_weak
+                .update(cx, |this, cx| {
+                    if this.is_syncing() {
+                        this.show_toast_and_wake(
+                            "Wait for the running Steam sync to finish before closing",
+                            crate::ui::state::Tone::Error,
+                            false,
+                            cx,
+                        );
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if syncing {
+                false
+            } else {
+                shutdown_close.store(true, Ordering::Relaxed);
+                true
+            }
+        });
 
         let mut app = Self {
             hidden_store: HiddenStore::load(&dirs).unwrap_or_default(),
@@ -257,6 +289,7 @@ impl ProgressionApp {
             fx: Feedback::default(),
             event_tx,
             event_rx,
+            shutdown,
             transient_wake_task: None,
             focus_handle,
             _subscriptions: subscriptions,

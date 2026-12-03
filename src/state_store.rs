@@ -1,3 +1,4 @@
+use crate::atomic_fs::{atomic_write, sweep_orphaned_tmps};
 use crate::config::AppDirs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -5,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+#[cfg(test)]
 use uuid::Uuid;
+
+static CACHE_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +47,7 @@ impl HiddenStore {
         dirs.ensure_all()?;
         let path = dirs.hidden_file();
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)
+        atomic_write(&path, json.as_bytes(), true)
             .with_context(|| format!("failed writing hidden store {}", path.display()))?;
         Ok(())
     }
@@ -132,19 +137,17 @@ impl HistoryStore {
         dirs.ensure_all()?;
         let path = dirs.history_file();
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)
+        atomic_write(&path, json.as_bytes(), true)
             .with_context(|| format!("failed writing history store {}", path.display()))?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn record_apply(&mut self, items: Vec<HistoryItem>) -> Option<String> {
         self.record_block(BlockKind::Apply, items)
     }
 
-    pub fn record_delete(&mut self, items: Vec<HistoryItem>) -> Option<String> {
-        self.record_block(BlockKind::Delete, items)
-    }
-
+    #[cfg(test)]
     fn record_block(&mut self, kind: BlockKind, items: Vec<HistoryItem>) -> Option<String> {
         if items.is_empty() {
             return None;
@@ -161,6 +164,28 @@ impl HistoryStore {
             },
         );
         Some(id)
+    }
+
+    /// Appends one completed item to an existing block `block_id` (or creates it at
+    /// index 0 on the first item). Used by incremental per-mod checkpoints so a
+    /// forced kill mid-sync never loses already-completed changes from Recent.
+    pub fn append_to_block(&mut self, block_id: &str, kind: BlockKind, item: HistoryItem) {
+        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == block_id) {
+            if !block.items.iter().any(|i| i.workshop_id == item.workshop_id) {
+                block.items.push(item);
+            }
+            return;
+        }
+        self.blocks.insert(
+            0,
+            UpdateBlock {
+                id: block_id.to_string(),
+                timestamp: Utc::now(),
+                kind,
+                source_block_id: None,
+                items: vec![item],
+            },
+        );
     }
 
     /// Marks rolled-back items on their source blocks and drops any block that has
@@ -232,22 +257,41 @@ impl MetadataCache {
         Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
-    /// Saves the cache atomically via a temporary file so concurrent reads never see partial JSON.
+    /// Saves the cache atomically under `CACHE_IO_LOCK` so concurrent background
+    /// writers never collide on temp files or corrupt `metadata.json`.
+    #[cfg(test)]
     pub fn save(&self, dirs: &AppDirs) -> Result<()> {
-        dirs.ensure_all()?;
-        let path = dirs.metadata_cache_file();
-        let tmp = path.with_extension("json.tmp");
-        let json = serde_json::to_string(self)?;
-        fs::write(&tmp, json)
-            .with_context(|| format!("failed writing temp metadata cache {}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("failed replacing metadata cache {}", path.display()))?;
+        let _guard = CACHE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unlocked(dirs)
+    }
+
+    /// Loads the latest on-disk cache under `CACHE_IO_LOCK`, runs `mutate`, and
+    /// atomically writes it back only when `mutate` returns `true`. Prevents
+    /// background pruning or hover fetches from clobbering each other's updates.
+    pub fn update_on_disk<F>(dirs: &AppDirs, mutate: F) -> Result<()>
+    where
+        F: FnOnce(&mut Self) -> bool,
+    {
+        let _guard = CACHE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut disk = Self::load(dirs).unwrap_or_default();
+        if mutate(&mut disk) {
+            disk.save_unlocked(dirs)?;
+        }
         Ok(())
     }
 
-    /// Removes metadata, dead-ID markers, and cached thumbnails for Workshop IDs
-    /// that are no longer referenced anywhere (not upstream, installed, hidden, or in history).
-    /// Returns `(pruned_meta, pruned_thumbs)`.
+    fn save_unlocked(&self, dirs: &AppDirs) -> Result<()> {
+        dirs.ensure_all()?;
+        let path = dirs.metadata_cache_file();
+        let json = serde_json::to_string(self)?;
+        atomic_write(&path, json.as_bytes(), false)
+            .with_context(|| format!("failed writing metadata cache {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Removes metadata, dead-ID markers, cached thumbnails for Workshop IDs that
+    /// are no longer referenced anywhere, and any orphaned `*.tmp` files left by
+    /// previously killed runs. Returns `(pruned_meta, pruned_thumbs)`.
     pub fn prune_unused(
         &mut self,
         dirs: &AppDirs,
@@ -263,10 +307,19 @@ impl MetadataCache {
         });
         let pruned_meta = before_meta.saturating_sub(self.items.len() + self.dead_ids.len());
 
+        // Sweep any leftover `.tmp` files from prior crashed/SIGKILL'd runs.
+        let _ = sweep_orphaned_tmps(&dirs.config_dir);
+        let _ = sweep_orphaned_tmps(&dirs.data_dir);
+        let _ = sweep_orphaned_tmps(&dirs.cache_dir);
+        let _ = sweep_orphaned_tmps(&dirs.thumbnails_dir);
+
         let mut pruned_thumbs = 0usize;
         if let Ok(entries) = fs::read_dir(&dirs.thumbnails_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    continue;
+                }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
@@ -405,5 +458,69 @@ mod tests {
         assert!(cache.dead_ids.contains_key(&30) && !cache.dead_ids.contains_key(&40));
         assert!(MetadataCache::thumbnail_path(&dirs, 10).is_file());
         assert!(!MetadataCache::thumbnail_path(&dirs, 20).exists());
+    }
+
+    #[test]
+    fn incremental_append_groups_items_into_one_block_and_merges_cache_safely() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        dirs.ensure_all().unwrap();
+
+        let mut hist = HistoryStore::default();
+        hist.append_to_block(
+            "run-1",
+            BlockKind::Delete,
+            HistoryItem {
+                workshop_id: 1,
+                package_id: Some("a.one".into()),
+                title: "One".into(),
+                action: ChangeKind::Remove,
+                rolled_back: false,
+                rolled_back_at: None,
+            },
+        );
+        hist.append_to_block(
+            "run-1",
+            BlockKind::Delete,
+            HistoryItem {
+                workshop_id: 2,
+                package_id: Some("b.two".into()),
+                title: "Two".into(),
+                action: ChangeKind::Remove,
+                rolled_back: false,
+                rolled_back_at: None,
+            },
+        );
+        assert_eq!(hist.blocks.len(), 1);
+        assert_eq!(hist.blocks[0].items.len(), 2);
+
+        // Concurrent-style merge: initial item 100 on disk is preserved when update_on_disk adds 200
+        let now = Utc::now();
+        let make_meta = |wid: u64| WorkshopItemMeta {
+            workshop_id: wid,
+            title: format!("Mod {wid}"),
+            description: String::new(),
+            preview_url: None,
+            file_size: 10,
+            time_updated: 1,
+            time_created: 1,
+            subscriptions: 1,
+            tags: vec![],
+            creator_steam_id: None,
+            fetched_at: now,
+        };
+        let mut initial = MetadataCache::default();
+        initial.items.insert(100, make_meta(100));
+        initial.save(&dirs).unwrap();
+
+        MetadataCache::update_on_disk(&dirs, |disk| {
+            disk.items.insert(200, make_meta(200));
+            true
+        })
+        .unwrap();
+
+        let reloaded = MetadataCache::load(&dirs).unwrap();
+        assert!(reloaded.items.contains_key(&100));
+        assert!(reloaded.items.contains_key(&200));
     }
 }

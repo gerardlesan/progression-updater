@@ -158,16 +158,17 @@ impl ModsConfig {
         } else {
             None
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let xml = self.to_xml();
-        let tmp_path = path.with_extension("xml.tmp");
-        fs::write(&tmp_path, xml)
-            .with_context(|| format!("failed writing temp ModsConfig at {}", tmp_path.display()))?;
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("failed replacing ModsConfig at {}", path.display()))?;
+        self.save_without_backup(path)?;
         Ok(backup)
+    }
+
+    /// Atomically writes `ModsConfig.xml` without creating an additional backup
+    /// (used for incremental checkpoints inside a sync that already created a backup).
+    pub fn save_without_backup(&self, path: &Path) -> Result<()> {
+        let xml = self.to_xml();
+        crate::atomic_fs::atomic_write(path, xml.as_bytes(), true)
+            .with_context(|| format!("failed writing ModsConfig at {}", path.display()))?;
+        Ok(())
     }
 
     pub fn contains(&self, package_id: &str) -> bool {

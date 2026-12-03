@@ -18,8 +18,18 @@ use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct MaintenanceGuard;
+impl Drop for MaintenanceGuard {
+    fn drop(&mut self) {
+        MAINTENANCE_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 /// How long "Done!" and its sparks stay before the Apply button returns.
 pub(crate) const DONE_DURATION: Duration = Duration::from_millis(1900);
@@ -209,6 +219,7 @@ impl ProgressionApp {
             }
             WorkerEvent::MetaFetched { items, persist } => {
                 let mut any_patched = false;
+                let items_to_persist = persist.then(|| items.clone());
                 for (wid, meta) in items {
                     self.loading_meta_wids.remove(&wid);
                     let thumb_url = meta.preview_url.clone();
@@ -222,8 +233,8 @@ impl ProgressionApp {
                 if any_patched {
                     self.rebuild_grids_only();
                 }
-                if persist {
-                    self.save_metadata_cache_async();
+                if let Some(delta_items) = items_to_persist {
+                    self.merge_metadata_cache_async(delta_items);
                 }
             }
             WorkerEvent::ThumbnailReady { workshop_id, path } => {
@@ -292,23 +303,40 @@ impl ProgressionApp {
         }
     }
 
-    /// Saves `metadata_cache` strictly on a background thread so the UI thread never blocks on disk I/O.
-    fn save_metadata_cache_async(&self) {
-        let cache = self.metadata_cache.clone();
+    /// Merges newly fetched metadata into `metadata.json` strictly on a background
+    /// thread under the cache lock so concurrent maintenance/pruning is never overwritten.
+    fn merge_metadata_cache_async(&self, items: HashMap<u64, WorkshopItemMeta>) {
+        if items.is_empty() {
+            return;
+        }
         let dirs = self.dirs.clone();
         thread::spawn(move || {
-            let _ = cache.save(&dirs);
+            let _ = MetadataCache::update_on_disk(&dirs, |disk| {
+                for (wid, meta) in items {
+                    disk.dead_ids.remove(&wid);
+                    disk.items.insert(wid, meta);
+                }
+                true
+            });
         });
     }
 
     /// Runs silently after the UI is already interactive:
-    /// 1. Prunes metadata, dead IDs, and thumbnails for mods no longer needed anywhere.
-    /// 2. Gently refreshes a bounded batch of stale (>24h) cached metadata entries.
-    /// 3. Persists the trimmed cache atomically on the background thread.
+    /// 1. Single-flight guarded so rapid Refreshes never stack overlapping pruners.
+    /// 2. Sweeps orphaned `.tmp` files from prior crashed runs and prunes unneeded
+    ///    metadata/thumbnails safely via `MetadataCache::update_on_disk`.
+    /// 3. Gently refreshes stale (>24h) cached metadata in small 50-item chunks,
+    ///    checking the shutdown flag between chunks so closing the app stops cleanly.
     fn spawn_background_cache_maintenance(&self, raw_upstream_ids: HashSet<u64>) {
+        if MAINTENANCE_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let dirs = self.dirs.clone();
-        let mut cache = self.metadata_cache.clone();
         let tx = self.event_tx.clone();
+        let shutdown = self.shutdown.clone();
 
         let mut keep_ids: HashSet<u64> = self.upstream_live_ids.clone();
         keep_ids.extend(self.local_index.by_workshop_id.keys().copied());
@@ -321,52 +349,73 @@ impl ProgressionApp {
         let keep_dead_ids = raw_upstream_ids;
 
         thread::spawn(move || {
-            let (pruned_meta, pruned_thumbs) = cache.prune_unused(&dirs, &keep_ids, &keep_dead_ids);
-            if pruned_meta > 0 || pruned_thumbs > 0 {
-                tracing::info!(
-                    "Background cache prune: removed {pruned_meta} metadata entries and {pruned_thumbs} thumbnails"
-                );
+            let _guard = MaintenanceGuard;
+            if shutdown.load(Ordering::Relaxed) {
+                return;
             }
 
-            // Gently refresh up to 200 stale (>24h) items in the background
+            // 1. Prune unused entries/thumbnails & sweep crash-leftover `.tmp` files
+            //    atomically against the latest on-disk cache.
+            let mut stale_ids: Vec<u64> = Vec::new();
             let stale_cutoff = Utc::now() - ChronoDuration::hours(STALE_META_AGE_HOURS);
-            let stale_ids: Vec<u64> = keep_ids
-                .iter()
-                .copied()
-                .filter(|wid| {
-                    cache
-                        .items
-                        .get(wid)
-                        .is_some_and(|m| m.fetched_at < stale_cutoff)
-                })
-                .take(200)
-                .collect();
-
-            let mut updated_any = pruned_meta > 0;
-            if !stale_ids.is_empty()
-                && let Ok(client) = SteamWebClient::new()
-                && let Ok((live, dead)) = client.fetch_file_details(&stale_ids)
-            {
-                let now = Utc::now();
-                for wid in dead {
-                    cache.items.remove(&wid);
-                    cache.dead_ids.insert(wid, now);
-                    updated_any = true;
+            let _ = MetadataCache::update_on_disk(&dirs, |disk| {
+                let (pruned_meta, pruned_thumbs) =
+                    disk.prune_unused(&dirs, &keep_ids, &keep_dead_ids);
+                if pruned_meta > 0 || pruned_thumbs > 0 {
+                    tracing::info!(
+                        "Background cache prune: removed {pruned_meta} metadata entries and {pruned_thumbs} thumbnails"
+                    );
                 }
-                if !live.is_empty() {
-                    for (wid, meta) in &live {
-                        cache.items.insert(*wid, meta.clone());
+                stale_ids = keep_ids
+                    .iter()
+                    .copied()
+                    .filter(|wid| {
+                        disk.items
+                            .get(wid)
+                            .is_some_and(|m| m.fetched_at < stale_cutoff)
+                    })
+                    .take(200)
+                    .collect();
+                pruned_meta > 0
+            });
+
+            if stale_ids.is_empty() || shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+
+            // 2. Gently refresh stale items in small 50-item chunks, stopping cleanly on shutdown.
+            let Ok(client) = SteamWebClient::new() else {
+                return;
+            };
+            for chunk in stale_ids.chunks(50) {
+                if shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok((live, dead)) = client.fetch_file_details(chunk) else {
+                    break;
+                };
+                if live.is_empty() && dead.is_empty() {
+                    continue;
+                }
+                let live_for_ui = live.clone();
+                let now = Utc::now();
+                let _ = MetadataCache::update_on_disk(&dirs, |disk| {
+                    for wid in &dead {
+                        disk.items.remove(wid);
+                        disk.dead_ids.insert(*wid, now);
                     }
-                    updated_any = true;
+                    for (wid, meta) in live {
+                        disk.dead_ids.remove(&wid);
+                        disk.items.insert(wid, meta);
+                    }
+                    true
+                });
+                if !live_for_ui.is_empty() && !shutdown.load(Ordering::Relaxed) {
                     let _ = tx.send_blocking(WorkerEvent::MetaFetched {
-                        items: live,
+                        items: live_for_ui,
                         persist: false,
                     });
                 }
-            }
-
-            if updated_any {
-                let _ = cache.save(&dirs);
             }
         });
     }
@@ -546,7 +595,8 @@ impl ProgressionApp {
                     }
                 }
 
-                let mut cache_dirty = false;
+                let mut fetched_live: HashMap<u64, WorkshopItemMeta> = HashMap::new();
+                let mut fetched_dead: HashSet<u64> = HashSet::new();
                 if !ids_to_fetch.is_empty() {
                     let (live_map, dead_set) =
                         client.fetch_file_details_with_progress(&ids_to_fetch, |done, total| {
@@ -562,13 +612,13 @@ impl ProgressionApp {
                         })?;
                     for (wid, meta) in live_map {
                         cache.dead_ids.remove(&wid);
-                        cache.items.insert(wid, meta);
-                        cache_dirty = true;
+                        cache.items.insert(wid, meta.clone());
+                        fetched_live.insert(wid, meta);
                     }
                     for wid in dead_set {
                         cache.items.remove(&wid);
                         cache.dead_ids.insert(wid, now);
-                        cache_dirty = true;
+                        fetched_dead.insert(wid);
                     }
                 }
 
@@ -582,8 +632,18 @@ impl ProgressionApp {
                     }
                 }
 
-                if cache_dirty {
-                    let _ = cache.save(&dirs);
+                if !fetched_live.is_empty() || !fetched_dead.is_empty() {
+                    let _ = MetadataCache::update_on_disk(&dirs, |disk| {
+                        for (wid, meta) in fetched_live {
+                            disk.dead_ids.remove(&wid);
+                            disk.items.insert(wid, meta);
+                        }
+                        for wid in fetched_dead {
+                            disk.items.remove(&wid);
+                            disk.dead_ids.insert(wid, now);
+                        }
+                        true
+                    });
                 }
 
                 emit(0.98, "Computing delta…".into());

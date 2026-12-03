@@ -9,6 +9,7 @@ All notable user-facing changes to Progression Updater are documented here.
 - Replaced 80 ms UI polling with a reactive async channel and on-demand transient timers (0% idle CPU, instant event delivery), cached parsed preview BBCode so preview fades never re-parse descriptions per frame, and patched thumbnail/metadata arrivals in place instead of rebuilding the full 1,500+ mod snapshot.
 - Smoothed all UI animations for 100+ fps without increasing durations: GPU scale transform on checkbox toggles, fixed the clamped tab badge pulse animation, removed layout-reflowing margins on modal/toast/empty-state entrances, added a subtle enter animation on context menus, and added a sheen sweep on the loading bar.
 - Repositioned **Apply** to the right of **Entire List** and **Recent** on the left side of the bottom bar, with a smaller symmetrical layout placing the selection count directly beside the label.
+- Hardened every file write (`config.json`, `hidden.json`, `history.json`, `metadata.json`, `ModsConfig.xml`, and thumbnails) and background job against mid-run closes or forced kills: unique atomic temp files with `fsync`, serialized read-modify-write cache merges, single-flight shutdown-aware background pruning with automatic orphan `.tmp` cleanup, incremental per-mod checkpoints during Apply/Rollback/Delete, and a window-close guard while Steam sync is active.
 
 ## 0.2 - 2026-12-03
 

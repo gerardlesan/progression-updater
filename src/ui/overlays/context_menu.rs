@@ -107,7 +107,7 @@ impl ProgressionApp {
                     .get(GridKind::Disabled)
                     .rows
                     .iter()
-                    .filter(|r| self.selections.get(GridKind::Disabled).contains(&r.key))
+                    .filter(|r| self.selections.get(GridKind::Disabled).contains(r.key.as_ref()))
                     .any(|r| r.workshop_id.is_some());
                 let can_delete = selected_count > 0
                     && if selected_rows_have_workshop {

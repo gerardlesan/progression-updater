@@ -7,6 +7,10 @@ All notable user-facing changes to Progression Updater are documented here.
 ### Changed
 - Reworked the Apply **"Done!"** completion animation: replaced the reversing `bounce()` curve (which shrank the checkmark back to `0×0` and left `"Done!"` off-center) with a pop-and-settle checkmark, centered non-wrapping layout, smooth fade-in, and one-shot metallic gleam sweep.
 - Pipelined multi-mod installs, removals, and permanent Workshop deletes: subscriptions and unsubscriptions still pace safely so Steam never drops requests, while downloads and uninstall settling now overlap concurrently across the entire batch with live aggregate progress and immediate per-mod checkpoints.
+- Cut steady-state and multi-refresh RAM usage (~17–29 MB lower heap across refreshes on 1,500+ mod packs) by building mod previews on demand instead of eagerly duplicating preview data for every row, sharing `Arc` metadata and local mod records, streaming `metadata.json` reads/writes, reusing one HTTP client on a bounded 2-thread lazy fetch pool, and bounding decoded preview banners in an LRU image cache.
+
+### Fixed
+- Hardened Steamworks FFI and memory safety: moved `SteamAppId`/`SteamGameId` setup to single-threaded startup (scrubbed from child launches), fixed C `bool` FFI ABI return types and error buffer NUL-termination, resolved symbols before initializing Steam with an RAII shutdown guard and resident library handle, used checked arithmetic in the ELF symbol parser, capped thumbnail downloads at 10 MiB, and fixed UTF-8 byte-vs-char indexing when stripping BBCode `[img]` tags.
 
 ## 1.0 - 2026-12-03
 

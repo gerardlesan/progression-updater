@@ -24,12 +24,11 @@ impl ProgressionApp {
         let locked = row.locked;
         let src_idx = row.src_idx;
         let selection = self.selections.get(kind);
-        let selected = selection.contains(&row.key);
+        let selected = selection.contains(row.key.as_ref());
         let preview_state = self.preview_state(Self::slot_for(kind));
-        let preview_key = self.preview_for(kind, src_idx).map(|pv| pv.key.as_str());
-        let pinned = preview_key.is_some() && preview_state.pinned.as_deref() == preview_key;
-        let shown = preview_key.is_some()
-            && preview_state.shown.as_ref().map(|pv| pv.key.as_str()) == preview_key;
+        let preview_key = row.preview_key.as_ref();
+        let pinned = preview_state.pinned.as_deref() == Some(preview_key);
+        let shown = preview_state.shown.as_ref().map(|pv| pv.key.as_str()) == Some(preview_key);
         let failed = row
             .workshop_id
             .filter(|_| kind == GridKind::Delta)
@@ -82,7 +81,7 @@ impl ProgressionApp {
                 move |this, ev: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     if ev.click_count() >= 2 {
-                        this.double_click_row(kind, &key, locked, src_idx, cx);
+                        this.double_click_row(kind, key.as_ref(), locked, src_idx, cx);
                     } else {
                         this.click_row(kind, src_idx, cx);
                     }
@@ -94,7 +93,7 @@ impl ProgressionApp {
                     let key = key.clone();
                     move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.open_context_menu(kind, key.clone(), locked, ev.position, cx);
+                        this.open_context_menu(kind, key.to_string(), locked, ev.position, cx);
                     }
                 }),
             )
@@ -104,7 +103,7 @@ impl ProgressionApp {
                     if ev.pressed_button == Some(MouseButton::Left)
                         && this.selections.get(kind).is_painting()
                     {
-                        this.paint_check(kind, &key, cx);
+                        this.paint_check(kind, key.as_ref(), cx);
                     }
                 }
             }))
@@ -118,14 +117,14 @@ impl ProgressionApp {
         if kind.draggable() {
             let payload = DraggedRows {
                 from: kind,
-                grabbed: key.clone(),
+                grabbed: key.to_string(),
                 count: if selected { selection.len() } else { 1 },
-                title: row.title.clone(),
+                title: row.title.to_string(),
             };
             el = el.on_drag(payload, |drag: &DraggedRows, _, _, cx| cx.new(|_| drag.clone()));
         }
 
-        match self.fx.flash_gen(&key) {
+        match self.fx.flash_gen(key.as_ref()) {
             Some(generation) => {
                 let base_alpha = base_bg.a;
                 el.with_animation(
@@ -188,7 +187,13 @@ impl ProgressionApp {
                 })
                 .when(failed, |el| el.child(flat(icon::WARNING, px(13.), p.danger)))
                 .into_any_element(),
-            Column::Author => muted_text(row.author.clone()).into_any_element(),
+            Column::Author => div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(row.author.clone())
+                .into_any_element(),
             Column::Size => muted_text(row.size.map(format_bytes).unwrap_or_default())
                 .into_any_element(),
             Column::Updated => muted_text(row.updated.map(format_date).unwrap_or_default())
@@ -228,7 +233,7 @@ impl ProgressionApp {
         let state = if selected { CheckState::On } else { CheckState::Off };
         cell.id(ElementId::Name(format!("check-{}-{}", kind.slug(), row.key).into()))
             .cursor_pointer()
-            .child(check_box(state, self.fx.toggle_gen(&row.key)))
+            .child(check_box(state, self.fx.toggle_gen(row.key.as_ref())))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {

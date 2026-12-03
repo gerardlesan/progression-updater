@@ -110,41 +110,62 @@ fn extract_wrapped_tag(line: &str, tag: &str) -> Option<String> {
 }
 
 /// Strips Steam BBCode tags (`[b]`, `[i]`, `[u]`, `[url=...]text[/url]`, `[img]...[/img]`, etc.)
-/// while keeping human-readable text.
+/// while keeping human-readable text. Operates strictly on UTF-8 byte indices (never mixing
+/// byte offsets with char indices) and avoids intermediate `Vec<char>` allocations.
 pub fn strip_inline_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
+    let mut pos = 0usize;
+    let len = input.len();
 
-    while i < len {
-        if chars[i] == '['
-            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
-        {
-            let close_idx = i + 1 + close_rel;
-            let tag_inner: String = chars[i + 1..close_idx].iter().collect();
+    while pos < len {
+        let rest = &input[pos..];
+        let Some(open_rel) = rest.find('[') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..open_rel]);
+        let tag_start = pos + open_rel;
+        let after_open = &input[tag_start + 1..];
+
+        if let Some(close_rel) = after_open.find(']') {
+            let tag_inner = &after_open[..close_rel];
+            let after_close = tag_start + 1 + close_rel + 1;
             let tag_lower = tag_inner.to_ascii_lowercase();
 
-            // Skip [img]...[/img] blocks entirely
+            // Skip `[img]...[/img]` blocks entirely using byte offsets on the UTF-8 slice.
             if tag_lower == "img" {
-                let rest: String = chars[close_idx + 1..].iter().collect();
-                if let Some(end_img) = rest.to_ascii_lowercase().find("[/img]") {
-                    i = close_idx + 1 + end_img + 6;
+                let tail = &input[after_close..];
+                if let Some(end_img) = find_ascii_case_insensitive(tail, "[/img]") {
+                    pos = after_close + end_img + 6;
                     continue;
                 }
             }
 
             if is_known_bbcode_tag(&tag_lower) {
-                i = close_idx + 1;
+                pos = after_close;
                 continue;
             }
         }
-        out.push(chars[i]);
-        i += 1;
+
+        // Not a recognized BBCode tag: keep the literal `[` and advance by 1 byte.
+        out.push('[');
+        pos = tag_start + 1;
     }
 
     // Collapse excessive whitespace
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Finds an ASCII needle inside `haystack` case-insensitively, returning the exact
+/// UTF-8 byte offset without allocating a lowercased copy of `haystack`.
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
 fn is_known_bbcode_tag(tag_lower: &str) -> bool {
@@ -200,5 +221,11 @@ mod tests {
                 BbBlock::Quote("Works on 1.6".into()),
             ]
         );
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_inside_img_tags_without_corrupting_indices() {
+        let raw = "Before [img]https://example.com/日本語—🔥.png[/img] After [b]日本語[/b] — done";
+        assert_eq!(strip_inline_tags(raw), "Before After 日本語 — done");
     }
 }

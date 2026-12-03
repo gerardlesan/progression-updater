@@ -30,7 +30,12 @@ fn run_readonly_check() -> anyhow::Result<()> {
     let raw_upstream = client.fetch_collections_recursive(&cfg.collection_ids)?;
     let raw_upstream_ids: std::collections::HashSet<u64> = raw_upstream.iter().copied().collect();
     let (live_map, dead_set) = client.fetch_file_details(&raw_upstream)?;
-    let upstream_live_ids: std::collections::HashSet<u64> = live_map.keys().copied().collect();
+    let live_arc_map: std::collections::HashMap<u64, std::sync::Arc<state_store::WorkshopItemMeta>> =
+        live_map
+            .into_iter()
+            .map(|(wid, m)| (wid, std::sync::Arc::new(m)))
+            .collect();
+    let upstream_live_ids: std::collections::HashSet<u64> = live_arc_map.keys().copied().collect();
     let unlisted_installed = dead_set
         .iter()
         .filter(|wid| local_index.by_workshop_id.contains_key(wid))
@@ -44,7 +49,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
         &mods_cfg,
         &local_index,
         &hidden,
-        &live_map,
+        &live_arc_map,
         &dirs.thumbnails_dir,
     );
     let missing_active = snap
@@ -103,6 +108,9 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 }
 
 fn main() {
+    // Must run before `tracing` or GPUI spawns threads (POSIX `setenv` data-race safety).
+    steam_ugc::init_steam_app_id_env();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

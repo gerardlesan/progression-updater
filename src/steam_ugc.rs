@@ -2,9 +2,11 @@ use crate::app_meta::RIMWORLD_APP_ID;
 use crate::local_mods::find_about_xml;
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::{Library, Symbol};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,13 +17,35 @@ pub const ITEM_STATE_NEEDS_UPDATE: u32 = 8;
 pub const ITEM_STATE_DOWNLOADING: u32 = 16;
 pub const ITEM_STATE_DOWNLOAD_PENDING: u32 = 32;
 
+/// Serializes Steamworks Init/Shutdown so two sessions can never overlap in one process.
+static STEAM_SESSION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Loaded `libsteam_api.so` handles kept resident for the life of the process.
+/// Avoiding `dlclose` prevents segfaults if Steamworks IPC threads linger after
+/// `SteamAPI_Shutdown` or when a second Apply/Rollback opens a new session.
+static LOADED_LIBS: LazyLock<Mutex<HashMap<PathBuf, &'static Library>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Sets `SteamAppId` / `SteamGameId` once during single-threaded process startup
+/// (before `tracing` or GPUI spawns any threads), avoiding POSIX `setenv`/`getenv`
+/// data races when `SteamUgcSession::open` runs later on a worker thread.
+pub fn init_steam_app_id_env() {
+    let id = RIMWORLD_APP_ID.to_string();
+    // SAFETY: Called only at the very start of `main()` before any other thread exists.
+    unsafe {
+        std::env::set_var("SteamAppId", &id);
+        std::env::set_var("SteamGameId", &id);
+    }
+}
+
 type InitFlatFn = unsafe extern "C" fn(*mut c_char) -> c_int;
 type SteamUgcAccessorFn = unsafe extern "C" fn() -> *mut c_void;
 type SubscribeFn = unsafe extern "C" fn(*mut c_void, u64) -> u64;
 type UnsubscribeFn = unsafe extern "C" fn(*mut c_void, u64) -> u64;
-type DownloadItemFn = unsafe extern "C" fn(*mut c_void, u64, bool) -> bool;
+// Use `u8` for C `bool` returns so any non-0/1 byte from FFI can never cause Rust UB.
+type DownloadItemFn = unsafe extern "C" fn(*mut c_void, u64, u8) -> u8;
 type GetItemStateFn = unsafe extern "C" fn(*mut c_void, u64) -> u32;
-type GetItemDownloadInfoFn = unsafe extern "C" fn(*mut c_void, u64, *mut u64, *mut u64) -> bool;
+type GetItemDownloadInfoFn = unsafe extern "C" fn(*mut c_void, u64, *mut u64, *mut u64) -> u8;
 type RunCallbacksFn = unsafe extern "C" fn();
 type ShutdownFn = unsafe extern "C" fn();
 
@@ -82,8 +106,9 @@ fn parse_elf64_dynsym_for_ugc(data: &[u8]) -> Option<String> {
 
         let count = sh_size / sh_entsize;
         for sym_idx in 0..count {
-            let off = sh_offset + sym_idx * sh_entsize;
-            let sym = data.get(off..off + sh_entsize)?;
+            let off = sym_idx.checked_mul(sh_entsize)?.checked_add(sh_offset)?;
+            let end = off.checked_add(sh_entsize)?;
+            let sym = data.get(off..end)?;
             let st_name = u32::from_le_bytes(sym[0..4].try_into().ok()?) as usize;
             if st_name >= strtab.len() {
                 continue;
@@ -103,8 +128,43 @@ fn parse_elf64_dynsym_for_ugc(data: &[u8]) -> Option<String> {
     best
 }
 
+fn load_library_resident(so_path: &Path) -> Result<&'static Library> {
+    let key = fs::canonicalize(so_path).unwrap_or_else(|_| so_path.to_path_buf());
+    let mut cache = LOADED_LIBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&lib) = cache.get(&key) {
+        return Ok(lib);
+    }
+    let lib = unsafe {
+        Library::new(so_path)
+            .with_context(|| format!("failed dlopen({})", so_path.display()))?
+    };
+    let leaked: &'static Library = Box::leak(Box::new(lib));
+    cache.insert(key, leaked);
+    Ok(leaked)
+}
+
+/// Ensures `SteamAPI_Shutdown` runs if setup fails after `SteamAPI_InitFlat` succeeds.
+struct InitShutdownGuard {
+    shutdown_fn: ShutdownFn,
+    armed: bool,
+}
+
+impl InitShutdownGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InitShutdownGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe { (self.shutdown_fn)() };
+        }
+    }
+}
+
 pub struct SteamUgcSession {
-    _lib: Library,
+    _session_guard: MutexGuard<'static, ()>,
     ugc_ptr: *mut c_void,
     subscribe_fn: SubscribeFn,
     unsubscribe_fn: UnsubscribeFn,
@@ -121,69 +181,21 @@ impl SteamUgcSession {
             bail!("libsteam_api.so not found at {}", so_path.display());
         }
 
-        // Steamworks requires SteamAppId in the process environment before SteamAPI_InitFlat.
-        // SAFETY: Called only on the single sync worker thread before SteamAPI_InitFlat.
-        unsafe {
-            std::env::set_var("SteamAppId", RIMWORLD_APP_ID.to_string());
-            std::env::set_var("SteamGameId", RIMWORLD_APP_ID.to_string());
-        }
-
+        let session_guard = STEAM_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ugc_symbol = discover_steam_ugc_symbol(so_path).unwrap_or_else(|_| {
-            // Fallback probe
             "SteamAPI_SteamUGC_v021".to_string()
         });
 
-        let lib = unsafe {
-            Library::new(so_path)
-                .with_context(|| format!("failed dlopen({})", so_path.display()))?
-        };
+        let lib = load_library_resident(so_path)?;
 
+        // Resolve ALL required symbols BEFORE calling `SteamAPI_InitFlat` so a missing
+        // symbol never leaves Steamworks initialized without a matching `SteamAPI_Shutdown`.
         let init_flat: InitFlatFn = unsafe {
             let s: Symbol<InitFlatFn> = lib
                 .get(b"SteamAPI_InitFlat\0")
                 .context("missing SteamAPI_InitFlat")?;
             *s
         };
-
-        let mut err_buf = [0 as c_char; 1024];
-        let rc = unsafe { init_flat(err_buf.as_mut_ptr()) };
-        if rc != 0 {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            bail!("SteamAPI_InitFlat failed (code {rc}): {msg}");
-        }
-
-        let ugc_ptr = unsafe {
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            let primary = CString::new(ugc_symbol.as_str())?;
-            if let Ok(acc) = lib.get::<SteamUgcAccessorFn>(primary.as_bytes_with_nul()) {
-                ptr = (*acc)();
-            }
-            if ptr.is_null() {
-                // Probe version range as a fallback
-                for ver in (14..=25).rev() {
-                    let cand = CString::new(format!("SteamAPI_SteamUGC_v{ver:03}"))?;
-                    if let Ok(acc) = lib.get::<SteamUgcAccessorFn>(cand.as_bytes_with_nul()) {
-                        let p = (*acc)();
-                        if !p.is_null() {
-                            ptr = p;
-                            break;
-                        }
-                    }
-                }
-            }
-            if ptr.is_null() {
-                if let Ok(shutdown) = lib.get::<ShutdownFn>(b"SteamAPI_Shutdown\0") {
-                    (*shutdown)();
-                }
-                return Err(anyhow!(
-                    "could not acquire ISteamUGC pointer via {ugc_symbol}"
-                ));
-            }
-            ptr
-        };
-
         let subscribe_fn: SubscribeFn = unsafe {
             *lib.get::<SubscribeFn>(b"SteamAPI_ISteamUGC_SubscribeItem\0")
                 .context("missing SubscribeItem")?
@@ -213,8 +225,48 @@ impl SteamUgcSession {
                 .context("missing SteamAPI_Shutdown")?
         };
 
+        let mut ugc_accessor: Option<SteamUgcAccessorFn> = None;
+        let primary = CString::new(ugc_symbol.as_str())?;
+        if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(primary.as_bytes_with_nul()) } {
+            ugc_accessor = Some(*acc);
+        } else {
+            for ver in (14..=25).rev() {
+                let cand = CString::new(format!("SteamAPI_SteamUGC_v{ver:03}"))?;
+                if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(cand.as_bytes_with_nul()) }
+                {
+                    ugc_accessor = Some(*acc);
+                    break;
+                }
+            }
+        }
+        let ugc_accessor = ugc_accessor
+            .ok_or_else(|| anyhow!("could not locate ISteamUGC accessor ({ugc_symbol})"))?;
+
+        let mut err_buf = [0u8; 1024];
+        let rc = unsafe { init_flat(err_buf.as_mut_ptr().cast::<c_char>()) };
+        if rc != 0 {
+            err_buf[1023] = 0;
+            let msg = CStr::from_bytes_until_nul(&err_buf)
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            bail!("SteamAPI_InitFlat failed (code {rc}): {msg}");
+        }
+
+        let mut shutdown_guard = InitShutdownGuard {
+            shutdown_fn,
+            armed: true,
+        };
+
+        let ugc_ptr = unsafe { ugc_accessor() };
+        if ugc_ptr.is_null() {
+            return Err(anyhow!(
+                "could not acquire ISteamUGC pointer via {ugc_symbol}"
+            ));
+        }
+
+        shutdown_guard.disarm();
         Ok(Self {
-            _lib: lib,
+            _session_guard: session_guard,
             ugc_ptr,
             subscribe_fn,
             unsubscribe_fn,
@@ -253,7 +305,7 @@ impl SteamUgcSession {
     }
 
     pub fn trigger_download(&self, workshop_id: u64) -> bool {
-        unsafe { (self.download_fn)(self.ugc_ptr, workshop_id, true) }
+        unsafe { (self.download_fn)(self.ugc_ptr, workshop_id, 1) != 0 }
     }
 
     pub fn item_state(&self, workshop_id: u64) -> u32 {
@@ -269,7 +321,7 @@ impl SteamUgcSession {
                 workshop_id,
                 &mut downloaded as *mut u64,
                 &mut total as *mut u64,
-            )
+            ) != 0
         };
         if ok && total > 0 {
             Some((downloaded, total))
@@ -607,5 +659,23 @@ mod tests {
                 "unexpected symbol {sym}"
             );
         }
+    }
+
+    #[test]
+    fn elf_parser_rejects_overflowing_section_headers_without_panicking() {
+        let mut buf = vec![0u8; 128];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // 64-bit
+        buf[5] = 1; // little-endian
+        buf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff = 64
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+        buf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum = 1
+        // Section 0: SHT_DYNSYM with overflowing sh_offset / sh_size
+        buf[68..72].copy_from_slice(&11u32.to_le_bytes()); // SHT_DYNSYM
+        buf[88..96].copy_from_slice(&u64::MAX.to_le_bytes()); // sh_offset
+        buf[96..104].copy_from_slice(&1024u64.to_le_bytes()); // sh_size
+        buf[104..108].copy_from_slice(&0u32.to_le_bytes()); // sh_link
+        buf[120..128].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
+        assert_eq!(parse_elf64_dynsym_for_ugc(&buf), None);
     }
 }

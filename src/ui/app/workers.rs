@@ -14,13 +14,103 @@ use crate::sync::{
     execute_sync,
 };
 use crate::ui::state::Tone;
+use async_channel::Sender;
 use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Small bounded pool size for lazy metadata & thumbnail downloads.
+const FETCH_POOL_THREADS: usize = 2;
+
+pub(crate) enum FetchJob {
+    Meta { workshop_id: u64 },
+    Thumbnail {
+        workshop_id: u64,
+        url: String,
+        dest: PathBuf,
+    },
+}
+
+/// Spawns a tiny persistent pool sharing one `SteamWebClient` (one TLS store,
+/// one connection pool, one internal runtime) instead of spawning an OS thread
+/// + Tokio runtime on every hovered mod or thumbnail.
+pub(crate) fn spawn_fetch_pool(
+    client: Option<SteamWebClient>,
+    event_tx: Sender<WorkerEvent>,
+    shutdown: Arc<AtomicBool>,
+) -> Sender<FetchJob> {
+    let (tx, rx) = async_channel::unbounded::<FetchJob>();
+    for _ in 0..FETCH_POOL_THREADS {
+        let rx = rx.clone();
+        let client = client.clone();
+        let event_tx = event_tx.clone();
+        let shutdown = shutdown.clone();
+        thread::spawn(move || {
+            while let Ok(job) = rx.recv_blocking() {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(cli) = client.as_ref() else {
+                    match job {
+                        FetchJob::Meta { workshop_id } => {
+                            let _ = event_tx.send_blocking(WorkerEvent::MetaFailed { workshop_id });
+                        }
+                        FetchJob::Thumbnail { workshop_id, .. } => {
+                            let _ = event_tx.send_blocking(WorkerEvent::ThumbnailFinished {
+                                workshop_id,
+                                path: None,
+                            });
+                        }
+                    }
+                    continue;
+                };
+                match job {
+                    FetchJob::Meta { workshop_id } => {
+                        match cli.fetch_file_details(&[workshop_id]) {
+                            Ok((live, _)) if !live.is_empty() => {
+                                let mut live_arc: HashMap<u64, Arc<WorkshopItemMeta>> = live
+                                    .into_iter()
+                                    .map(|(w, m)| (w, Arc::new(m)))
+                                    .collect();
+                                let mut known = HashMap::new();
+                                cli.resolve_missing_authors(
+                                    &mut live_arc,
+                                    &[workshop_id],
+                                    &mut known,
+                                );
+                                let _ = event_tx.send_blocking(WorkerEvent::MetaFetched {
+                                    items: live_arc,
+                                    persist: true,
+                                });
+                            }
+                            _ => {
+                                let _ = event_tx
+                                    .send_blocking(WorkerEvent::MetaFailed { workshop_id });
+                            }
+                        }
+                    }
+                    FetchJob::Thumbnail {
+                        workshop_id,
+                        url,
+                        dest,
+                    } => {
+                        let path = cli.download_thumbnail(&url, &dest).ok().map(|()| dest);
+                        let _ = event_tx.send_blocking(WorkerEvent::ThumbnailFinished {
+                            workshop_id,
+                            path,
+                        });
+                    }
+                }
+            }
+        });
+    }
+    tx
+}
 
 static MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -45,12 +135,15 @@ pub(crate) enum WorkerEvent {
     RefreshProgress(RefreshProgress),
     RefreshComplete(Result<RefreshPayload, String>),
     MetaFetched {
-        items: HashMap<u64, WorkshopItemMeta>,
+        items: HashMap<u64, Arc<WorkshopItemMeta>>,
         persist: bool,
     },
-    ThumbnailReady {
+    MetaFailed {
         workshop_id: u64,
-        path: PathBuf,
+    },
+    ThumbnailFinished {
+        workshop_id: u64,
+        path: Option<PathBuf>,
     },
     SyncProgress(SyncProgress),
     SyncFinished {
@@ -198,11 +291,14 @@ impl ProgressionApp {
                     .snapshot
                     .pending
                     .iter()
-                    .filter(|p| p.preview.preview_image_path.is_none())
+                    .filter(|p| {
+                        !MetadataCache::thumbnail_path(&self.dirs, p.workshop_id).is_file()
+                    })
                     .filter_map(|p| {
-                        p.preview
-                            .preview_url
-                            .clone()
+                        self.metadata_cache
+                            .items
+                            .get(&p.workshop_id)
+                            .and_then(|m| m.preview_url.clone())
                             .map(|url| (p.workshop_id, url))
                     })
                     .collect();
@@ -238,10 +334,14 @@ impl ProgressionApp {
                     self.merge_metadata_cache_async(delta_items);
                 }
             }
-            WorkerEvent::ThumbnailReady { workshop_id, path } => {
+            WorkerEvent::MetaFailed { workshop_id } => {
+                self.loading_meta_wids.remove(&workshop_id);
+            }
+            WorkerEvent::ThumbnailFinished { workshop_id, path } => {
                 self.requested_thumb_wids.remove(&workshop_id);
-                self.snapshot.patch_thumbnail(workshop_id, &path);
-                self.patch_preview_thumbnail(workshop_id, &path);
+                if let Some(p) = path {
+                    self.patch_preview_thumbnail(workshop_id, &p);
+                }
             }
             WorkerEvent::SyncProgress(progress) => {
                 self.apply_state = ApplyState::Running(progress);
@@ -311,7 +411,7 @@ impl ProgressionApp {
 
     /// Merges newly fetched metadata into `metadata.json` strictly on a background
     /// thread under the cache lock so concurrent maintenance/pruning is never overwritten.
-    fn merge_metadata_cache_async(&self, items: HashMap<u64, WorkshopItemMeta>) {
+    fn merge_metadata_cache_async(&self, items: HashMap<u64, Arc<WorkshopItemMeta>>) {
         if items.is_empty() {
             return;
         }
@@ -343,6 +443,7 @@ impl ProgressionApp {
         let dirs = self.dirs.clone();
         let tx = self.event_tx.clone();
         let shutdown = self.shutdown.clone();
+        let shared_client = self.web_client.clone();
 
         let mut keep_ids: HashSet<u64> = self.upstream_live_ids.clone();
         keep_ids.extend(self.local_index.by_workshop_id.keys().copied());
@@ -390,7 +491,7 @@ impl ProgressionApp {
             }
 
             // 2. Gently refresh stale items in small 50-item chunks, stopping cleanly on shutdown.
-            let Ok(client) = SteamWebClient::new() else {
+            let Some(client) = shared_client.or_else(|| SteamWebClient::new().ok()) else {
                 return;
             };
             for chunk in stale_ids.chunks(50) {
@@ -403,14 +504,16 @@ impl ProgressionApp {
                 if live.is_empty() && dead.is_empty() {
                     continue;
                 }
-                let live_for_ui = live.clone();
+                let live_arc: HashMap<u64, Arc<WorkshopItemMeta>> =
+                    live.into_iter().map(|(w, m)| (w, Arc::new(m))).collect();
+                let live_for_ui = live_arc.clone();
                 let now = Utc::now();
                 let _ = MetadataCache::update_on_disk(&dirs, |disk| {
                     for wid in &dead {
                         disk.items.remove(wid);
                         disk.dead_ids.insert(*wid, now);
                     }
-                    for (wid, meta) in live {
+                    for (wid, meta) in live_arc {
                         disk.dead_ids.remove(&wid);
                         disk.items.insert(wid, meta);
                     }
@@ -509,6 +612,8 @@ impl ProgressionApp {
         let dirs = self.dirs.clone();
         let paths = self.paths.clone();
         let collection_ids = self.config.collection_ids.clone();
+        let shared_client = self.web_client.clone();
+        // Cloning `MetadataCache` now only bumps `Arc` refcounts (~37 KB instead of ~15 MB).
         let in_memory_cache = if self.metadata_cache.items.is_empty()
             && self.metadata_cache.dead_ids.is_empty()
         {
@@ -546,7 +651,10 @@ impl ProgressionApp {
                 })?;
 
                 emit(0.28, "Checking Steam Workshop collections…".into());
-                let client = SteamWebClient::new()?;
+                let client = match shared_client {
+                    Some(c) => c,
+                    None => SteamWebClient::new()?,
+                };
                 let raw_upstream = client.fetch_collections_recursive(&collection_ids)?;
                 let raw_upstream_set: HashSet<u64> = raw_upstream.iter().copied().collect();
 
@@ -601,7 +709,7 @@ impl ProgressionApp {
                     }
                 }
 
-                let mut fetched_live: HashMap<u64, WorkshopItemMeta> = HashMap::new();
+                let mut fetched_live: HashMap<u64, Arc<WorkshopItemMeta>> = HashMap::new();
                 let mut fetched_dead: HashSet<u64> = HashSet::new();
                 if !ids_to_fetch.is_empty() {
                     let (live_map, dead_set) =
@@ -617,9 +725,10 @@ impl ProgressionApp {
                             );
                         })?;
                     for (wid, meta) in live_map {
+                        let arc = Arc::new(meta);
                         cache.dead_ids.remove(&wid);
-                        cache.items.insert(wid, meta.clone());
-                        fetched_live.insert(wid, meta);
+                        cache.items.insert(wid, Arc::clone(&arc));
+                        fetched_live.insert(wid, arc);
                     }
                     for wid in dead_set {
                         cache.items.remove(&wid);
@@ -702,19 +811,7 @@ impl ProgressionApp {
             && !is_known_dead
             && self.loading_meta_wids.insert(wid)
         {
-            let tx = self.event_tx.clone();
-            thread::spawn(move || {
-                if let Ok(client) = SteamWebClient::new()
-                    && let Ok((mut live, _)) = client.fetch_file_details(&[wid])
-                {
-                    let mut known = HashMap::new();
-                    client.resolve_missing_authors(&mut live, &[wid], &mut known);
-                    let _ = tx.send_blocking(WorkerEvent::MetaFetched {
-                        items: live,
-                        persist: true,
-                    });
-                }
-            });
+            let _ = self.fetch_tx.send_blocking(FetchJob::Meta { workshop_id: wid });
         } else if preview.preview_image_path.is_none()
             && let Some(url) = preview.preview_url.clone()
         {
@@ -727,16 +824,10 @@ impl ProgressionApp {
         if dest.is_file() || !self.requested_thumb_wids.insert(workshop_id) {
             return;
         }
-        let tx = self.event_tx.clone();
-        thread::spawn(move || {
-            if let Ok(client) = SteamWebClient::new()
-                && client.download_thumbnail(&url, &dest).is_ok()
-            {
-                let _ = tx.send_blocking(WorkerEvent::ThumbnailReady {
-                    workshop_id,
-                    path: dest,
-                });
-            }
+        let _ = self.fetch_tx.send_blocking(FetchJob::Thumbnail {
+            workshop_id,
+            url,
+            dest,
         });
     }
 
@@ -804,7 +895,7 @@ impl ProgressionApp {
 /// most common non-empty author string per creator ID).
 fn build_known_creators(
     local_index: &LocalModIndex,
-    cached: &HashMap<u64, WorkshopItemMeta>,
+    cached: &HashMap<u64, Arc<WorkshopItemMeta>>,
 ) -> HashMap<String, String> {
     let mut known: HashMap<String, String> = HashMap::new();
     let mut vote_counts: HashMap<&str, HashMap<&str, usize>> = HashMap::new();

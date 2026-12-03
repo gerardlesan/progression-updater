@@ -27,8 +27,8 @@ impl ProgressionApp {
             .order
             .iter()
             .map(|&i| &data.rows[i])
-            .filter(|r| selection.contains(&r.key) && !r.locked)
-            .map(|r| r.key.clone())
+            .filter(|r| selection.contains(r.key.as_ref()) && !r.locked)
+            .map(|r| r.key.to_string())
             .collect();
         self.act_on_keys(kind, keys, cx);
     }
@@ -100,7 +100,7 @@ impl ProgressionApp {
             .filter_map(|row| {
                 Some(HiddenEntry {
                     workshop_id: row.workshop_id?,
-                    title: row.title.clone(),
+                    title: row.title.to_string(),
                     kind: row.change?,
                     hidden_at: Utc::now(),
                 })
@@ -233,7 +233,7 @@ impl ProgressionApp {
         data.order
             .iter()
             .map(|&i| &data.rows[i])
-            .filter(|r| selection.contains(&r.key) && !r.locked)
+            .filter(|r| selection.contains(r.key.as_ref()) && !r.locked)
             .filter_map(|r| r.package_id.as_ref())
             .filter(|pkg| !is_protected_package_id(pkg) && mods_cfg.contains(pkg))
             .cloned()
@@ -256,13 +256,13 @@ impl ProgressionApp {
             .order
             .iter()
             .map(|&i| &data.rows[i])
-            .filter(|r| selection.contains(&r.key))
+            .filter(|r| selection.contains(r.key.as_ref()))
             .filter_map(|r| {
                 let pkg = r.package_id.as_ref()?;
                 let local = self.local_index.by_package_id.get(pkg)?;
                 Some(DeleteTarget {
                     package_id: pkg.clone(),
-                    title: r.title.clone(),
+                    title: r.title.to_string(),
                     workshop_id: local.workshop_id,
                     folder_path: local.folder_path.clone(),
                 })

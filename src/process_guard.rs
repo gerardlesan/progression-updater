@@ -107,6 +107,8 @@ pub fn launch_rimworld(steam_bin: &str) -> Result<()> {
     let uri = format!("steam://rungameid/{RIMWORLD_APP_ID}");
     Command::new(steam_bin)
         .arg(&uri)
+        .env_remove("SteamAppId")
+        .env_remove("SteamGameId")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -118,6 +120,8 @@ pub fn launch_rimworld(steam_bin: &str) -> Result<()> {
 pub fn open_external_url(url: &str) -> Result<()> {
     Command::new("xdg-open")
         .arg(url)
+        .env_remove("SteamAppId")
+        .env_remove("SteamGameId")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -129,6 +133,8 @@ pub fn open_external_url(url: &str) -> Result<()> {
 pub fn open_local_folder(path: &std::path::Path) -> Result<()> {
     Command::new("xdg-open")
         .arg(path)
+        .env_remove("SteamAppId")
+        .env_remove("SteamGameId")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

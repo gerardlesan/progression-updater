@@ -52,40 +52,21 @@ pub fn fuzzy_filter_active_mods(active: &[ActiveModItem], query: &str) -> Vec<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::ModPreviewData;
     use crate::local_mods::ModSource;
 
     fn dummy_active(idx: usize, title: &str, pkg: &str, author: &str, wid: Option<u64>) -> ActiveModItem {
         ActiveModItem {
             load_order_index: idx,
             package_id: pkg.into(),
+            preview_key: pkg.into(),
             title: title.into(),
             author: author.into(),
             source: ModSource::Workshop,
             workshop_id: wid,
             can_disable: true,
             in_upstream_pack: true,
-            preview: ModPreviewData {
-                key: pkg.into(),
-                title: title.into(),
-                workshop_id: wid,
-                package_id: Some(pkg.into()),
-                author: Some(author.into()),
-                description: String::new(),
-                source_label: "Workshop".into(),
-                status_label: "Active".into(),
-                change_kind: None,
-                file_size: None,
-                time_updated: None,
-                subscriptions: None,
-                supported_versions: vec![],
-                tags: vec![],
-                dependencies: vec![],
-                warnings: vec![],
-                preview_image_path: None,
-                preview_url: None,
-                workshop_url: None,
-            },
+            time_updated: None,
+            warnings: vec![],
         }
     }
 

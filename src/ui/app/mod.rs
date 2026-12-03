@@ -16,9 +16,10 @@ use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
+use crate::steam_web::SteamWebClient;
 use crate::sync::{DeleteTarget, SyncProgress};
 use crate::ui::overlays::SettingsForm;
-use crate::ui::preview::{BbBlock, parse_bbcode};
+use crate::ui::preview::{BbBlock, PreviewImageCache, parse_bbcode};
 use crate::ui::state::{Feedback, GridData, GridKind, Selection, Tab, Toast, UndoStack};
 use crate::ui::theme::palette;
 use async_channel::{Receiver, Sender};
@@ -30,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use workers::WorkerEvent;
+use workers::{FetchJob, WorkerEvent};
 
 /// One value per grid, indexed by [`GridKind`].
 pub(crate) struct PerGrid<T>([T; 4]);
@@ -117,8 +118,10 @@ pub(crate) struct PreviewState {
     pub shown: Option<ModPreviewData>,
     pub pinned: Option<String>,
     pub parsed_description: Arc<Vec<BbBlock>>,
-    pub back_stack: Vec<ModPreviewData>,
-    pub forward_stack: Vec<ModPreviewData>,
+    /// Preview keys (`ws:<wid>` / `pkg:<pkg>`) rather than full cloned `ModPreviewData`
+    /// structs, keeping navigation history under ~2 KB.
+    pub back_stack: Vec<String>,
+    pub forward_stack: Vec<String>,
 }
 
 impl PreviewState {
@@ -152,41 +155,37 @@ impl PreviewState {
     }
 
     /// Navigates from the current preview to a dependency, pushing the current
-    /// preview onto the back stack and clearing forward history.
+    /// preview key onto the back stack and clearing forward history.
     pub(crate) fn navigate_to(&mut self, next: ModPreviewData) {
         if self.shown.as_ref().map(|p| p.key.as_str()) == Some(next.key.as_str()) {
             self.pinned = Some(next.key.clone());
             return;
         }
-        if let Some(current) = self.shown.clone() {
+        if let Some(current_key) = self.shown.as_ref().map(|p| p.key.clone()) {
             if self.back_stack.len() >= MAX_NAV_HISTORY {
                 self.back_stack.remove(0);
             }
-            self.back_stack.push(current);
+            self.back_stack.push(current_key);
         }
         self.forward_stack.clear();
         self.pinned = Some(next.key.clone());
         self.set_shown(Some(next));
     }
 
-    pub(crate) fn go_back(&mut self) -> Option<ModPreviewData> {
-        let prev = self.back_stack.pop()?;
-        if let Some(current) = self.shown.clone() {
-            self.forward_stack.push(current);
+    pub(crate) fn pop_back_key(&mut self) -> Option<String> {
+        let prev_key = self.back_stack.pop()?;
+        if let Some(current_key) = self.shown.as_ref().map(|p| p.key.clone()) {
+            self.forward_stack.push(current_key);
         }
-        self.pinned = Some(prev.key.clone());
-        self.set_shown(Some(prev.clone()));
-        Some(prev)
+        Some(prev_key)
     }
 
-    pub(crate) fn go_forward(&mut self) -> Option<ModPreviewData> {
-        let next = self.forward_stack.pop()?;
-        if let Some(current) = self.shown.clone() {
-            self.back_stack.push(current);
+    pub(crate) fn pop_forward_key(&mut self) -> Option<String> {
+        let next_key = self.forward_stack.pop()?;
+        if let Some(current_key) = self.shown.as_ref().map(|p| p.key.clone()) {
+            self.back_stack.push(current_key);
         }
-        self.pinned = Some(next.key.clone());
-        self.set_shown(Some(next.clone()));
-        Some(next)
+        Some(next_key)
     }
 }
 
@@ -216,6 +215,7 @@ pub struct ProgressionApp {
     // Previews
     pub(crate) main_preview: PreviewState,
     pub(crate) entire_preview: PreviewState,
+    pub(crate) preview_image_cache: Entity<PreviewImageCache>,
     pub(crate) loading_meta_wids: HashSet<u64>,
     pub(crate) requested_thumb_wids: HashSet<u64>,
 
@@ -242,6 +242,10 @@ pub struct ProgressionApp {
 
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
+    /// Shared HTTP client reused across refresh, maintenance, lazy metadata, and thumbnails.
+    pub(crate) web_client: Option<SteamWebClient>,
+    /// Bounded 2-thread worker pool for lazy metadata and thumbnail downloads.
+    pub(crate) fetch_tx: Sender<FetchJob>,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) transient_wake_task: Option<Task<()>>,
     pub(crate) focus_handle: FocusHandle,
@@ -274,9 +278,16 @@ impl ProgressionApp {
         )];
 
         let (event_tx, event_rx) = async_channel::unbounded();
+        let web_client = SteamWebClient::new().ok();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let fetch_tx = workers::spawn_fetch_pool(
+            web_client.clone(),
+            event_tx.clone(),
+            shutdown.clone(),
+        );
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let preview_image_cache = PreviewImageCache::new(cx);
 
         // Guard normal window close during an active Steam sync; otherwise signal
         // background maintenance threads to stop cleanly and close immediately.
@@ -329,6 +340,7 @@ impl ProgressionApp {
             failed_items: HashMap::new(),
             main_preview: PreviewState::default(),
             entire_preview: PreviewState::default(),
+            preview_image_cache,
             loading_meta_wids: HashSet::new(),
             requested_thumb_wids: HashSet::new(),
             modal: Modal::None,
@@ -349,6 +361,8 @@ impl ProgressionApp {
             fx: Feedback::default(),
             event_tx,
             event_rx,
+            web_client,
+            fetch_tx,
             shutdown,
             transient_wake_task: None,
             focus_handle,

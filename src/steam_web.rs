@@ -1,13 +1,17 @@
 use crate::app_meta::APP_VERSION;
 use crate::state_store::WorkshopItemMeta;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+
+const MAX_THUMBNAIL_BYTES: u64 = 10 * 1024 * 1024;
 
 const COLLECTION_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/";
@@ -161,7 +165,8 @@ impl SteamWebClient {
         Ok((live, dead))
     }
 
-    /// Downloads a preview image to `dest` atomically if not already cached.
+    /// Downloads a preview image to `dest` atomically if not already cached,
+    /// capped at 10 MiB to prevent unbounded memory growth on hostile/corrupt URLs.
     pub fn download_thumbnail(&self, url: &str, dest: &Path) -> Result<()> {
         if dest.is_file() {
             return Ok(());
@@ -169,15 +174,29 @@ impl SteamWebClient {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bytes = self
+        let resp = self
             .http
             .get(url)
             .send()
             .with_context(|| format!("failed fetching thumbnail {url}"))?
             .error_for_status()
-            .with_context(|| format!("thumbnail HTTP error for {url}"))?
-            .bytes()
+            .with_context(|| format!("thumbnail HTTP error for {url}"))?;
+        if let Some(len) = resp.content_length()
+            && len > MAX_THUMBNAIL_BYTES
+        {
+            bail!("thumbnail exceeds 10 MiB limit ({len} bytes)");
+        }
+        let mut bytes = Vec::with_capacity(
+            resp.content_length()
+                .map(|n| n.min(MAX_THUMBNAIL_BYTES) as usize)
+                .unwrap_or(64 * 1024),
+        );
+        resp.take(MAX_THUMBNAIL_BYTES + 1)
+            .read_to_end(&mut bytes)
             .context("failed reading thumbnail bytes")?;
+        if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+            bail!("thumbnail stream exceeded 10 MiB limit");
+        }
 
         crate::atomic_fs::atomic_write(dest, &bytes, false)
             .with_context(|| format!("failed saving thumbnail to {}", dest.display()))?;
@@ -212,7 +231,7 @@ impl SteamWebClient {
     /// Returns the Workshop IDs whose `creator_name` was newly populated.
     pub fn resolve_missing_authors(
         &self,
-        items: &mut HashMap<u64, WorkshopItemMeta>,
+        items: &mut HashMap<u64, Arc<WorkshopItemMeta>>,
         target_wids: &[u64],
         known_creators: &mut HashMap<String, String>,
     ) -> Vec<u64> {
@@ -246,7 +265,7 @@ impl SteamWebClient {
             if let Some(name) = resolved
                 && let Some(m) = items.get_mut(&wid)
             {
-                m.creator_name = Some(name);
+                Arc::make_mut(m).creator_name = Some(name);
                 updated.push(wid);
             }
         }

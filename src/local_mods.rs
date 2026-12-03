@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,9 +63,9 @@ impl LocalModInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalModIndex {
-    pub by_workshop_id: HashMap<u64, LocalModInfo>,
-    pub by_package_id: HashMap<String, LocalModInfo>,
-    pub all_installed: Vec<LocalModInfo>,
+    pub by_workshop_id: HashMap<u64, Arc<LocalModInfo>>,
+    pub by_package_id: HashMap<String, Arc<LocalModInfo>>,
+    pub all_installed: Vec<Arc<LocalModInfo>>,
 }
 
 impl LocalModIndex {
@@ -86,9 +87,10 @@ impl LocalModIndex {
         // 1. Official Data/ (Core + DLCs)
         if paths.rimworld_data_dir.is_dir() {
             for entry in read_dir_sorted(&paths.rimworld_data_dir) {
-                if let Some(info) =
+                if let Some(mut info) =
                     parse_mod_folder_for_version(&entry, ModSource::Dlc, None, target_version)
                 {
+                    info.description = String::new();
                     index.insert(info);
                 }
             }
@@ -101,6 +103,7 @@ impl LocalModIndex {
                     parse_mod_folder_for_version(&entry, ModSource::Local, None, target_version)
                 {
                     info.disk_size = dir_size_bytes(&entry);
+                    info.description = String::new();
                     index.insert(info);
                 }
             }
@@ -146,6 +149,9 @@ impl LocalModIndex {
                                             info.disk_time_updated = Some(acf.time_updated);
                                         }
                                     }
+                                    // Descriptions are loaded lazily from Steam cache or About.xml
+                                    // only for the single previewed mod, saving megabytes of RAM.
+                                    info.description = String::new();
                                     local_out.push(info);
                                 }
                             }
@@ -171,15 +177,30 @@ impl LocalModIndex {
     }
 
     pub fn insert(&mut self, info: LocalModInfo) {
-        if let Some(wid) = info.workshop_id {
-            self.by_workshop_id.insert(wid, info.clone());
+        let arc = Arc::new(info);
+        if let Some(wid) = arc.workshop_id {
+            self.by_workshop_id.insert(wid, Arc::clone(&arc));
         }
         // Prefer DLC > Local > Workshop if duplicate packageIds exist, or keep first non-empty
         self.by_package_id
-            .entry(info.package_id.clone())
-            .or_insert_with(|| info.clone());
-        self.all_installed.push(info);
+            .entry(arc.package_id.clone())
+            .or_insert_with(|| Arc::clone(&arc));
+        self.all_installed.push(arc);
     }
+}
+
+/// Reads only `<description>` from a mod's `About.xml` on demand when the
+/// Steam Workshop cache doesn't have a description (e.g., local or unlisted mods).
+pub fn read_about_description(mod_dir: &Path) -> String {
+    let Some(about_path) = find_about_xml(mod_dir) else {
+        return String::new();
+    };
+    let Ok(raw) = fs::read_to_string(&about_path) else {
+        return String::new();
+    };
+    parse_about_xml_for_version(&raw, ModSource::Local, None, mod_dir, None)
+        .map(|info| info.description)
+        .unwrap_or_default()
 }
 
 fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
@@ -943,5 +964,47 @@ mod tests {
         assert!(bottom.contains("sk.noambient"));
         assert!(bottom.contains("vr.missilegirl"));
         assert!(bottom.contains("taranchuk.performanceoptimizer"));
+    }
+
+    #[test]
+    fn scan_clears_descriptions_and_shares_arc_while_lazy_reader_fetches_text() {
+        let tmp = tempdir().unwrap();
+        let mods_dir = tmp.path().join("Mods");
+        let mod_dir = mods_dir.join("CustomMod");
+        fs::create_dir_all(mod_dir.join("About")).unwrap();
+        fs::write(
+            mod_dir.join("About").join("About.xml"),
+            r#"<ModMetaData>
+  <name>Custom Mod</name>
+  <packageId>me.custom</packageId>
+  <author>Me</author>
+  <description>Long mod description kept off the heap during bulk scans.</description>
+</ModMetaData>"#,
+        )
+        .unwrap();
+
+        let paths = ResolvedPaths {
+            mods_config_path: tmp.path().join("ModsConfig.xml"),
+            workshop_content_dir: tmp.path().join("workshop"),
+            local_mods_dir: mods_dir,
+            rimworld_data_dir: tmp.path().join("Data"),
+            rimworld_dir: tmp.path().to_path_buf(),
+            steam_api_so_path: tmp.path().join("libsteam_api.so"),
+            steam_bin: "steam".into(),
+        };
+        let index = LocalModIndex::scan_for_version(&paths, Some("1.7"));
+        let info = index.by_package_id.get("me.custom").unwrap();
+        assert!(
+            info.description.is_empty(),
+            "bulk scan should clear description to save RAM"
+        );
+        assert!(
+            Arc::ptr_eq(info, &index.all_installed[0]),
+            "maps should share a single Arc allocation per mod"
+        );
+        assert_eq!(
+            read_about_description(&info.folder_path),
+            "Long mod description kept off the heap during bulk scans."
+        );
     }
 }

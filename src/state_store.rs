@@ -1,12 +1,13 @@
-use crate::atomic_fs::{atomic_write, sweep_orphaned_tmps};
+use crate::atomic_fs::{atomic_write, atomic_write_with, sweep_orphaned_tmps};
 use crate::config::AppDirs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(test)]
 use uuid::Uuid;
 
@@ -241,7 +242,7 @@ pub struct WorkshopItemMeta {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetadataCache {
-    pub items: HashMap<u64, WorkshopItemMeta>,
+    pub items: HashMap<u64, Arc<WorkshopItemMeta>>,
     /// Workshop IDs verified dead/unlisted (`result != 1`) with the check timestamp,
     /// so warm startups skip re-querying dead entries on every launch.
     #[serde(default)]
@@ -254,9 +255,10 @@ impl MetadataCache {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed reading metadata cache {}", path.display()))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        let file = File::open(&path)
+            .with_context(|| format!("failed opening metadata cache {}", path.display()))?;
+        let reader = BufReader::new(file);
+        Ok(serde_json::from_reader(reader).unwrap_or_default())
     }
 
     /// Saves the cache atomically under `CACHE_IO_LOCK` so concurrent background
@@ -285,9 +287,13 @@ impl MetadataCache {
     fn save_unlocked(&self, dirs: &AppDirs) -> Result<()> {
         dirs.ensure_all()?;
         let path = dirs.metadata_cache_file();
-        let json = serde_json::to_string(self)?;
-        atomic_write(&path, json.as_bytes(), false)
-            .with_context(|| format!("failed writing metadata cache {}", path.display()))?;
+        atomic_write_with(&path, false, |file| {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+            Ok(())
+        })
+        .with_context(|| format!("failed writing metadata cache {}", path.display()))?;
         Ok(())
     }
 
@@ -432,7 +438,7 @@ mod tests {
         for wid in [10u64, 20u64] {
             cache.items.insert(
                 wid,
-                WorkshopItemMeta {
+                Arc::new(WorkshopItemMeta {
                     workshop_id: wid,
                     title: format!("Mod {wid}"),
                     description: String::new(),
@@ -445,7 +451,7 @@ mod tests {
                     creator_steam_id: None,
                     creator_name: None,
                     fetched_at: now,
-                },
+                }),
             );
             fs::write(MetadataCache::thumbnail_path(&dirs, wid), b"img").unwrap();
         }
@@ -499,19 +505,21 @@ mod tests {
 
         // Concurrent-style merge: initial item 100 on disk is preserved when update_on_disk adds 200
         let now = Utc::now();
-        let make_meta = |wid: u64| WorkshopItemMeta {
-            workshop_id: wid,
-            title: format!("Mod {wid}"),
-            description: String::new(),
-            preview_url: None,
-            file_size: 10,
-            time_updated: 1,
-            time_created: 1,
-            subscriptions: 1,
-            tags: vec![],
-            creator_steam_id: None,
-            creator_name: None,
-            fetched_at: now,
+        let make_meta = |wid: u64| {
+            Arc::new(WorkshopItemMeta {
+                workshop_id: wid,
+                title: format!("Mod {wid}"),
+                description: String::new(),
+                preview_url: None,
+                file_size: 10,
+                time_updated: 1,
+                time_created: 1,
+                subscriptions: 1,
+                tags: vec![],
+                creator_steam_id: None,
+                creator_name: None,
+                fetched_at: now,
+            })
         };
         let mut initial = MetadataCache::default();
         initial.items.insert(100, make_meta(100));

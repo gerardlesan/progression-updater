@@ -1,11 +1,15 @@
 use crate::app_meta::{is_protected_package_id, workshop_url};
-use crate::local_mods::{LocalModIndex, LocalModInfo, ModDependency, ModSource};
+use crate::local_mods::{
+    LocalModIndex, LocalModInfo, ModDependency, ModSource, read_about_description,
+};
 use crate::mods_config::ModsConfig;
 use crate::state_store::{ChangeKind, HiddenStore, WorkshopItemMeta};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Unified preview/detail model shared by Main List, Entire List, Hidden, Disabled, and History.
+/// Unified preview/detail model built **on demand** for the currently hovered or
+/// pinned mod (never eagerly materialized for all 1,550+ rows in `DiffSnapshot`).
 #[derive(Debug, Clone)]
 pub struct ModPreviewData {
     pub key: String,
@@ -33,42 +37,53 @@ pub struct ModPreviewData {
 pub struct PendingChange {
     pub workshop_id: u64,
     pub package_id: Option<String>,
+    pub preview_key: String,
     pub title: String,
+    pub author: String,
     pub kind: ChangeKind,
+    pub file_size: Option<u64>,
+    pub time_updated: Option<i64>,
     pub warnings: Vec<String>,
-    pub preview: ModPreviewData,
 }
 
 #[derive(Debug, Clone)]
 pub struct HiddenDisplayItem {
     pub workshop_id: u64,
+    pub package_id: Option<String>,
+    pub preview_key: String,
     pub title: String,
+    pub author: String,
     pub kind: ChangeKind,
     pub still_in_delta: bool,
-    pub preview: ModPreviewData,
+    pub time_updated: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct DisabledModItem {
     pub package_id: String,
+    pub preview_key: String,
     pub title: String,
+    pub author: String,
     pub source: ModSource,
     pub workshop_id: Option<u64>,
     pub in_upstream_pack: bool,
-    pub preview: ModPreviewData,
+    pub time_updated: Option<i64>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveModItem {
     pub load_order_index: usize,
     pub package_id: String,
+    pub preview_key: String,
     pub title: String,
     pub author: String,
     pub source: ModSource,
     pub workshop_id: Option<u64>,
     pub can_disable: bool,
     pub in_upstream_pack: bool,
-    pub preview: ModPreviewData,
+    pub time_updated: Option<i64>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -97,109 +112,271 @@ impl DiffSnapshot {
             .count()
     }
 
-    /// Patches the cached thumbnail path for a single Workshop ID in-place without
-    /// rebuilding the entire 1,500+ mod snapshot.
-    pub fn patch_thumbnail(&mut self, workshop_id: u64, path: &std::path::Path) -> bool {
-        let mut changed = false;
-        let p = Some(path.to_path_buf());
-        for item in &mut self.pending {
-            if item.workshop_id == workshop_id {
-                item.preview.preview_image_path = p.clone();
-                changed = true;
-            }
-        }
-        for item in &mut self.hidden {
-            if item.workshop_id == workshop_id {
-                item.preview.preview_image_path = p.clone();
-                changed = true;
-            }
-        }
-        for item in &mut self.disabled {
-            if item.workshop_id == Some(workshop_id) {
-                item.preview.preview_image_path = p.clone();
-                changed = true;
-            }
-        }
-        for item in &mut self.active {
-            if item.workshop_id == Some(workshop_id) {
-                item.preview.preview_image_path = p.clone();
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    /// Patches freshly fetched Workshop metadata for one Workshop ID in-place so
-    /// lazy hover fetches and background refreshes never rebuild the full snapshot.
+    /// Patches freshly fetched Workshop metadata for one Workshop ID into the
+    /// slim row fields in place so lazy fetches never rebuild the full snapshot.
     pub fn patch_metadata(&mut self, meta: &WorkshopItemMeta) -> bool {
         let mut changed = false;
-        let apply = |preview: &mut ModPreviewData| {
-            if !meta.title.trim().is_empty() {
-                preview.title = meta.title.clone();
-            }
-            if !meta.description.trim().is_empty() {
-                preview.description = meta.description.clone();
-            }
-            if meta.file_size > 0 {
-                preview.file_size = Some(meta.file_size);
-            }
-            if meta.time_updated > 0 {
-                preview.time_updated = Some(meta.time_updated);
-            }
-            if meta.subscriptions > 0 {
-                preview.subscriptions = Some(meta.subscriptions);
-            }
-            if !meta.tags.is_empty() {
-                preview.tags = meta.tags.clone();
-            }
-            if preview.author.is_none()
-                && let Some(name) = meta.creator_name.as_ref().filter(|a| !a.trim().is_empty())
-            {
-                preview.author = Some(name.clone());
-            }
-            if preview.preview_url.is_none() {
-                preview.preview_url = meta.preview_url.clone();
-            }
-        };
+        let fresh_title = (!meta.title.trim().is_empty()).then_some(meta.title.as_str());
+        let fresh_author = meta
+            .creator_name
+            .as_deref()
+            .filter(|a| !a.trim().is_empty());
 
         for item in &mut self.pending {
             if item.workshop_id == meta.workshop_id {
-                if !meta.title.trim().is_empty() {
-                    item.title = meta.title.clone();
+                if let Some(t) = fresh_title {
+                    item.title = t.to_string();
                 }
-                apply(&mut item.preview);
+                if item.author.is_empty()
+                    && let Some(a) = fresh_author
+                {
+                    item.author = a.to_string();
+                }
+                if meta.file_size > 0 {
+                    item.file_size = Some(meta.file_size);
+                }
+                if meta.time_updated > 0 {
+                    item.time_updated = Some(meta.time_updated);
+                }
                 changed = true;
             }
         }
         for item in &mut self.hidden {
             if item.workshop_id == meta.workshop_id {
-                if !meta.title.trim().is_empty() {
-                    item.title = meta.title.clone();
+                if let Some(t) = fresh_title {
+                    item.title = t.to_string();
                 }
-                apply(&mut item.preview);
+                if item.author.is_empty()
+                    && let Some(a) = fresh_author
+                {
+                    item.author = a.to_string();
+                }
+                if meta.time_updated > 0 {
+                    item.time_updated = Some(meta.time_updated);
+                }
                 changed = true;
             }
         }
         for item in &mut self.disabled {
             if item.workshop_id == Some(meta.workshop_id) {
-                if !meta.title.trim().is_empty() {
-                    item.title = meta.title.clone();
+                if let Some(t) = fresh_title {
+                    item.title = t.to_string();
                 }
-                apply(&mut item.preview);
+                if item.author.is_empty()
+                    && let Some(a) = fresh_author
+                {
+                    item.author = a.to_string();
+                }
+                if meta.time_updated > 0 {
+                    item.time_updated = Some(meta.time_updated);
+                }
                 changed = true;
             }
         }
         for item in &mut self.active {
             if item.workshop_id == Some(meta.workshop_id) {
-                if !meta.title.trim().is_empty() {
-                    item.title = meta.title.clone();
+                if let Some(t) = fresh_title {
+                    item.title = t.to_string();
                 }
-                apply(&mut item.preview);
+                if item.author.is_empty()
+                    && let Some(a) = fresh_author
+                {
+                    item.author = a.to_string();
+                }
+                if meta.time_updated > 0 {
+                    item.time_updated = Some(meta.time_updated);
+                }
                 changed = true;
             }
         }
         changed
     }
+
+    pub fn build_preview_for_pending(
+        &self,
+        item: &PendingChange,
+        local_index: &LocalModIndex,
+        metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
+        thumbnails_dir: &Path,
+    ) -> ModPreviewData {
+        let local = local_index
+            .by_workshop_id
+            .get(&item.workshop_id)
+            .map(Arc::as_ref);
+        let meta = metadata.get(&item.workshop_id).map(Arc::as_ref);
+        let status = match item.kind {
+            ChangeKind::Add => "Pending Addition",
+            ChangeKind::Remove => "Pending Removal",
+        };
+        build_preview(
+            local,
+            meta,
+            Some(item.workshop_id),
+            item.package_id.clone(),
+            "Workshop",
+            status,
+            Some(item.kind),
+            item.warnings.clone(),
+            thumbnails_dir,
+        )
+    }
+
+    pub fn build_preview_for_hidden(
+        &self,
+        item: &HiddenDisplayItem,
+        local_index: &LocalModIndex,
+        metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
+        thumbnails_dir: &Path,
+    ) -> ModPreviewData {
+        let local = local_index
+            .by_workshop_id
+            .get(&item.workshop_id)
+            .map(Arc::as_ref);
+        let meta = metadata.get(&item.workshop_id).map(Arc::as_ref);
+        let status = match item.kind {
+            ChangeKind::Add => "Hidden Addition",
+            ChangeKind::Remove => "Hidden Removal (Kept)",
+        };
+        build_preview(
+            local,
+            meta,
+            Some(item.workshop_id),
+            item.package_id.clone(),
+            "Workshop",
+            status,
+            Some(item.kind),
+            Vec::new(),
+            thumbnails_dir,
+        )
+    }
+
+    pub fn build_preview_for_disabled(
+        &self,
+        item: &DisabledModItem,
+        local_index: &LocalModIndex,
+        metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
+        thumbnails_dir: &Path,
+    ) -> ModPreviewData {
+        let local = local_index
+            .by_package_id
+            .get(&item.package_id)
+            .map(Arc::as_ref);
+        let meta = item
+            .workshop_id
+            .and_then(|wid| metadata.get(&wid))
+            .map(Arc::as_ref);
+        build_preview(
+            local,
+            meta,
+            item.workshop_id,
+            Some(item.package_id.clone()),
+            source_label(item.source, false),
+            "Disabled on disk",
+            None,
+            item.warnings.clone(),
+            thumbnails_dir,
+        )
+    }
+
+    pub fn build_preview_for_active(
+        &self,
+        item: &ActiveModItem,
+        local_index: &LocalModIndex,
+        metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
+        thumbnails_dir: &Path,
+    ) -> ModPreviewData {
+        let local = local_index
+            .by_package_id
+            .get(&item.package_id)
+            .map(Arc::as_ref);
+        let meta = item
+            .workshop_id
+            .and_then(|wid| metadata.get(&wid))
+            .map(Arc::as_ref);
+        let status = if item.source == ModSource::Missing {
+            "Active (missing)"
+        } else {
+            "Active"
+        };
+        build_preview(
+            local,
+            meta,
+            item.workshop_id,
+            Some(item.package_id.clone()),
+            source_label(item.source, true),
+            status,
+            None,
+            item.warnings.clone(),
+            thumbnails_dir,
+        )
+    }
+
+    /// Resolves any preview key (`ws:<wid>` or `pkg:<pkg>`) across all four views on demand.
+    pub fn build_preview_by_key(
+        &self,
+        key: &str,
+        local_index: &LocalModIndex,
+        metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
+        thumbnails_dir: &Path,
+    ) -> Option<ModPreviewData> {
+        if let Some(p) = self.pending.iter().find(|i| i.preview_key == key) {
+            return Some(self.build_preview_for_pending(p, local_index, metadata, thumbnails_dir));
+        }
+        if let Some(a) = self.active.iter().find(|i| i.preview_key == key) {
+            return Some(self.build_preview_for_active(a, local_index, metadata, thumbnails_dir));
+        }
+        if let Some(d) = self.disabled.iter().find(|i| i.preview_key == key) {
+            return Some(self.build_preview_for_disabled(d, local_index, metadata, thumbnails_dir));
+        }
+        if let Some(h) = self.hidden.iter().find(|i| i.preview_key == key) {
+            return Some(self.build_preview_for_hidden(h, local_index, metadata, thumbnails_dir));
+        }
+        None
+    }
+}
+
+pub fn make_preview_key(workshop_id: Option<u64>, package_id: Option<&str>, fallback: &str) -> String {
+    workshop_id
+        .map(|w| format!("ws:{w}"))
+        .or_else(|| package_id.map(|p| format!("pkg:{p}")))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn source_label(source: ModSource, active_view: bool) -> &'static str {
+    match source {
+        ModSource::Dlc if active_view => "Core / DLC",
+        ModSource::Dlc => "DLC",
+        ModSource::Local => "Local",
+        ModSource::Workshop => "Workshop",
+        ModSource::Missing => "Missing from disk",
+    }
+}
+
+fn resolve_author(local: Option<&LocalModInfo>, meta: Option<&WorkshopItemMeta>) -> String {
+    local
+        .map(|l| l.author.as_str())
+        .filter(|a| !a.trim().is_empty())
+        .or_else(|| {
+            meta.and_then(|m| m.creator_name.as_deref())
+                .filter(|a| !a.trim().is_empty())
+        })
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn resolve_file_size(local: Option<&LocalModInfo>, meta: Option<&WorkshopItemMeta>) -> Option<u64> {
+    meta.map(|m| m.file_size)
+        .filter(|&s| s > 0)
+        .or_else(|| local.and_then(|l| l.disk_size).filter(|&s| s > 0))
+}
+
+fn resolve_time_updated(
+    local: Option<&LocalModInfo>,
+    meta: Option<&WorkshopItemMeta>,
+) -> Option<i64> {
+    meta.map(|m| m.time_updated)
+        .filter(|&t| t > 0)
+        .or_else(|| local.and_then(|l| l.disk_time_updated).filter(|&t| t > 0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,20 +387,20 @@ pub fn compute_snapshot(
     mods_config: &ModsConfig,
     local_index: &LocalModIndex,
     hidden_store: &HiddenStore,
-    metadata: &HashMap<u64, WorkshopItemMeta>,
-    thumbnails_dir: &std::path::Path,
+    metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
+    _thumbnails_dir: &Path,
 ) -> DiffSnapshot {
-    let active_pkg_set: HashSet<String> = mods_config.active_mods.iter().cloned().collect();
+    let active_pkg_set: HashSet<&str> = mods_config.active_mods.iter().map(String::as_str).collect();
 
     // Reverse dependency map among currently active mods: dep_package_id -> list of active mod names depending on it
-    let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut reverse_deps: HashMap<&str, Vec<&str>> = HashMap::new();
     for pkg in &mods_config.active_mods {
         if let Some(info) = local_index.by_package_id.get(pkg) {
             for dep in &info.dependencies {
                 reverse_deps
-                    .entry(dep.package_id.clone())
+                    .entry(dep.package_id.as_str())
                     .or_default()
-                    .push(info.name.clone());
+                    .push(info.name.as_str());
             }
         }
     }
@@ -243,28 +420,22 @@ pub fn compute_snapshot(
             hidden_in_delta.insert(wid);
             continue;
         }
-        let meta = metadata.get(&wid);
+        let meta = metadata.get(&wid).map(Arc::as_ref);
         let title = meta
             .map(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| format!("Workshop #{wid}"));
-        let preview = build_preview(
-            None,
-            meta,
-            Some(wid),
-            None,
-            "Workshop",
-            "Pending Addition",
-            Some(ChangeKind::Add),
-            Vec::new(),
-            thumbnails_dir,
-        );
+        let preview_key = make_preview_key(Some(wid), None, &title);
         pending_adds.push(PendingChange {
             workshop_id: wid,
             package_id: None,
+            preview_key,
             title,
+            author: resolve_author(None, meta),
             kind: ChangeKind::Add,
+            file_size: resolve_file_size(None, meta),
+            time_updated: resolve_time_updated(None, meta),
             warnings: Vec::new(),
-            preview,
         });
     }
 
@@ -273,8 +444,9 @@ pub fn compute_snapshot(
     // Checking `raw_upstream_ids` (not just `upstream_live_ids`) keeps unlisted or
     // temporarily hidden collection items from being falsely flagged for removal when
     // Steam's anonymous Web API returns `result != 1` for them.
-    for (wid, local_info) in &local_index.by_workshop_id {
-        if !active_pkg_set.contains(&local_info.package_id) {
+    for (wid, local_arc) in &local_index.by_workshop_id {
+        let local_info = local_arc.as_ref();
+        if !active_pkg_set.contains(local_info.package_id.as_str()) {
             // Inactive on-disk Workshop mod -> untouched by Removal diff (lives in Disabled dropdown)
             continue;
         }
@@ -287,17 +459,17 @@ pub fn compute_snapshot(
         }
 
         let mut warnings = Vec::new();
-        if let Some(dependents) = reverse_deps.get(&local_info.package_id) {
-            // Filter out dependents that are themselves being removed
-            let staying_dependents: Vec<&String> = dependents
+        if let Some(dependents) = reverse_deps.get(local_info.package_id.as_str()) {
+            let staying_dependents: Vec<&str> = dependents
                 .iter()
-                .filter(|dep_name| *dep_name != &local_info.name)
+                .copied()
+                .filter(|dep_name| *dep_name != local_info.name.as_str())
                 .collect();
             if !staying_dependents.is_empty() {
                 let sample = staying_dependents
                     .iter()
                     .take(3)
-                    .map(|s| s.as_str())
+                    .copied()
                     .collect::<Vec<_>>()
                     .join(", ");
                 let more = if staying_dependents.len() > 3 {
@@ -309,30 +481,23 @@ pub fn compute_snapshot(
             }
         }
 
-        let meta = metadata.get(wid);
+        let meta = metadata.get(wid).map(Arc::as_ref);
         let title = meta
             .map(|m| m.title.clone())
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| local_info.name.clone());
+        let preview_key = make_preview_key(Some(*wid), Some(&local_info.package_id), &title);
 
-        let preview = build_preview(
-            Some(local_info),
-            meta,
-            Some(*wid),
-            Some(local_info.package_id.clone()),
-            "Workshop",
-            "Pending Removal",
-            Some(ChangeKind::Remove),
-            warnings.clone(),
-            thumbnails_dir,
-        );
         pending_removes.push(PendingChange {
             workshop_id: *wid,
             package_id: Some(local_info.package_id.clone()),
+            preview_key,
             title,
+            author: resolve_author(Some(local_info), meta),
             kind: ChangeKind::Remove,
+            file_size: resolve_file_size(Some(local_info), meta),
+            time_updated: resolve_time_updated(Some(local_info), meta),
             warnings,
-            preview,
         });
     }
 
@@ -348,53 +513,51 @@ pub fn compute_snapshot(
         .entries
         .values()
         .map(|entry| {
-            let local_info = local_index.by_workshop_id.get(&entry.workshop_id);
-            let meta = metadata.get(&entry.workshop_id);
+            let local_info = local_index
+                .by_workshop_id
+                .get(&entry.workshop_id)
+                .map(Arc::as_ref);
+            let meta = metadata.get(&entry.workshop_id).map(Arc::as_ref);
             let title = meta
                 .map(|m| m.title.clone())
+                .filter(|t| !t.trim().is_empty())
                 .or_else(|| local_info.map(|l| l.name.clone()))
                 .unwrap_or_else(|| entry.title.clone());
             let still_in_delta = hidden_in_delta.contains(&entry.workshop_id);
-            let status = match entry.kind {
-                ChangeKind::Add => "Hidden Addition",
-                ChangeKind::Remove => "Hidden Removal (Kept)",
-            };
-            let preview = build_preview(
-                local_info,
-                meta,
-                Some(entry.workshop_id),
-                local_info.map(|l| l.package_id.clone()),
-                "Workshop",
-                status,
-                Some(entry.kind),
-                Vec::new(),
-                thumbnails_dir,
-            );
+            let pkg = local_info.map(|l| l.package_id.clone());
+            let preview_key = make_preview_key(Some(entry.workshop_id), pkg.as_deref(), &title);
             HiddenDisplayItem {
                 workshop_id: entry.workshop_id,
+                package_id: pkg,
+                preview_key,
                 title,
+                author: resolve_author(local_info, meta),
                 kind: entry.kind,
                 still_in_delta,
-                preview,
+                time_updated: resolve_time_updated(local_info, meta),
             }
         })
         .collect();
     hidden.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
 
     // 4. Disabled mods: ALL installed mods on disk (Workshop + Local) NOT in ModsConfig.xml activeMods
-    let mut seen_disabled_pkg = HashSet::new();
+    let mut seen_disabled_pkg: HashSet<&str> = HashSet::new();
     let mut disabled: Vec<DisabledModItem> = Vec::new();
-    for info in &local_index.all_installed {
+    for info_arc in &local_index.all_installed {
+        let info = info_arc.as_ref();
         if info.source == ModSource::Dlc {
             continue;
         }
-        if active_pkg_set.contains(&info.package_id) {
+        if active_pkg_set.contains(info.package_id.as_str()) {
             continue;
         }
-        if !seen_disabled_pkg.insert(info.package_id.clone()) {
+        if !seen_disabled_pkg.insert(info.package_id.as_str()) {
             continue;
         }
-        let meta = info.workshop_id.and_then(|wid| metadata.get(&wid));
+        let meta = info
+            .workshop_id
+            .and_then(|wid| metadata.get(&wid))
+            .map(Arc::as_ref);
         let title = meta
             .map(|m| m.title.clone())
             .filter(|t| !t.trim().is_empty())
@@ -402,37 +565,24 @@ pub fn compute_snapshot(
         let in_upstream_pack = info
             .workshop_id
             .is_some_and(|wid| raw_upstream_ids.contains(&wid) || upstream_live_ids.contains(&wid));
-        let source_label = match info.source {
-            ModSource::Dlc => "DLC",
-            ModSource::Local => "Local",
-            ModSource::Workshop => "Workshop",
-            ModSource::Missing => "Missing from disk",
-        };
         let mut warnings = Vec::new();
         for dep in &info.dependencies {
-            if !active_pkg_set.contains(&dep.package_id) {
+            if !active_pkg_set.contains(dep.package_id.as_str()) {
                 let dep_label = dep.display_name.as_deref().unwrap_or(&dep.package_id);
                 warnings.push(format!("Requires inactive dependency: {dep_label}"));
             }
         }
-        let preview = build_preview(
-            Some(info),
-            meta,
-            info.workshop_id,
-            Some(info.package_id.clone()),
-            source_label,
-            "Disabled on disk",
-            None,
-            warnings,
-            thumbnails_dir,
-        );
+        let preview_key = make_preview_key(info.workshop_id, Some(&info.package_id), &title);
         disabled.push(DisabledModItem {
             package_id: info.package_id.clone(),
+            preview_key,
             title,
+            author: resolve_author(Some(info), meta),
             source: info.source,
             workshop_id: info.workshop_id,
             in_upstream_pack,
-            preview,
+            time_updated: resolve_time_updated(Some(info), meta),
+            warnings,
         });
     }
     disabled.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
@@ -440,9 +590,11 @@ pub fn compute_snapshot(
     // 5. Active mods: ALL entries from ModsConfig.xml (for the Entire List popup)
     let mut active: Vec<ActiveModItem> = Vec::with_capacity(mods_config.active_mods.len());
     for (idx, pkg) in mods_config.active_mods.iter().enumerate() {
-        let local_info = local_index.by_package_id.get(pkg);
+        let local_info = local_index.by_package_id.get(pkg).map(Arc::as_ref);
         let workshop_id = local_info.and_then(|l| l.workshop_id);
-        let meta = workshop_id.and_then(|wid| metadata.get(&wid));
+        let meta = workshop_id
+            .and_then(|wid| metadata.get(&wid))
+            .map(Arc::as_ref);
         let source = local_info.map(|l| l.source).unwrap_or_else(|| {
             if is_protected_package_id(pkg) {
                 ModSource::Dlc
@@ -455,27 +607,14 @@ pub fn compute_snapshot(
             .filter(|t| !t.trim().is_empty())
             .or_else(|| local_info.map(|l| l.name.clone()))
             .unwrap_or_else(|| pkg.clone());
-        let author = local_info
-            .map(|l| l.author.clone())
-            .unwrap_or_default();
+        let author = resolve_author(local_info, meta);
         let can_disable = !is_protected_package_id(pkg);
         let in_upstream_pack = workshop_id
             .is_some_and(|wid| raw_upstream_ids.contains(&wid) || upstream_live_ids.contains(&wid));
-        let source_label = match source {
-            ModSource::Dlc => "Core / DLC",
-            ModSource::Local => "Local",
-            ModSource::Workshop => "Workshop",
-            ModSource::Missing => "Missing from disk",
-        };
-        let status_label = if source == ModSource::Missing {
-            "Active (missing)"
-        } else {
-            "Active"
-        };
         let mut warnings = Vec::new();
         if let Some(info) = local_info {
             for dep in &info.dependencies {
-                if !active_pkg_set.contains(&dep.package_id) {
+                if !active_pkg_set.contains(dep.package_id.as_str()) {
                     let dep_label = dep.display_name.as_deref().unwrap_or(&dep.package_id);
                     warnings.push(format!("Missing dependency: {dep_label}"));
                 }
@@ -486,27 +625,19 @@ pub fn compute_snapshot(
                     .to_string(),
             );
         }
-        let preview = build_preview(
-            local_info,
-            meta,
-            workshop_id,
-            Some(pkg.clone()),
-            source_label,
-            status_label,
-            None,
-            warnings,
-            thumbnails_dir,
-        );
+        let preview_key = make_preview_key(workshop_id, Some(pkg), &title);
         active.push(ActiveModItem {
             load_order_index: idx + 1,
             package_id: pkg.clone(),
+            preview_key,
             title,
             author,
             source,
             workshop_id,
             can_disable,
             in_upstream_pack,
-            preview,
+            time_updated: resolve_time_updated(local_info, meta),
+            warnings,
         });
     }
 
@@ -531,7 +662,7 @@ fn build_preview(
     status_label: &str,
     change_kind: Option<ChangeKind>,
     warnings: Vec<String>,
-    thumbnails_dir: &std::path::Path,
+    thumbnails_dir: &Path,
 ) -> ModPreviewData {
     let title = meta
         .map(|m| m.title.clone())
@@ -544,44 +675,39 @@ fn build_preview(
     let description = meta
         .map(|m| m.description.clone())
         .filter(|d| !d.trim().is_empty())
-        .or_else(|| local.map(|l| l.description.clone()))
+        .or_else(|| {
+            local.map(|l| {
+                if !l.description.trim().is_empty() {
+                    l.description.clone()
+                } else {
+                    read_about_description(&l.folder_path)
+                }
+            })
+        })
         .unwrap_or_default();
 
     let cached_thumb = workshop_id
         .map(|wid| thumbnails_dir.join(format!("{wid}.img")))
         .filter(|p| p.is_file());
 
-    let preview_image_path = cached_thumb.or_else(|| local.and_then(|l| l.preview_image_path.clone()));
+    let preview_image_path =
+        cached_thumb.or_else(|| local.and_then(|l| l.preview_image_path.clone()));
 
-    let key = workshop_id
-        .map(|w| format!("ws:{w}"))
-        .or_else(|| package_id.as_ref().map(|p| format!("pkg:{p}")))
-        .unwrap_or_else(|| title.clone());
+    let key = make_preview_key(workshop_id, package_id.as_deref(), &title);
+    let author = resolve_author(local, meta);
 
     ModPreviewData {
         key,
         title,
         workshop_id,
         package_id,
-        author: local
-            .map(|l| l.author.clone())
-            .filter(|a| !a.is_empty())
-            .or_else(|| {
-                meta.and_then(|m| m.creator_name.clone())
-                    .filter(|a| !a.trim().is_empty())
-            }),
+        author: (!author.is_empty()).then_some(author),
         description,
         source_label: source_label.to_string(),
         status_label: status_label.to_string(),
         change_kind,
-        file_size: meta
-            .map(|m| m.file_size)
-            .filter(|&s| s > 0)
-            .or_else(|| local.and_then(|l| l.disk_size).filter(|&s| s > 0)),
-        time_updated: meta
-            .map(|m| m.time_updated)
-            .filter(|&t| t > 0)
-            .or_else(|| local.and_then(|l| l.disk_time_updated).filter(|&t| t > 0)),
+        file_size: resolve_file_size(local, meta),
+        time_updated: resolve_time_updated(local, meta),
         subscriptions: meta.map(|m| m.subscriptions).filter(|&s| s > 0),
         supported_versions: local.map(|l| l.supported_versions.clone()).unwrap_or_default(),
         tags: meta.map(|m| m.tags.clone()).unwrap_or_default(),
@@ -596,9 +722,14 @@ fn build_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
-    fn make_local(pkg: &str, name: &str, source: ModSource, wid: Option<u64>, deps: &[&str]) -> LocalModInfo {
+    fn make_local(
+        pkg: &str,
+        name: &str,
+        source: ModSource,
+        wid: Option<u64>,
+        deps: &[&str],
+    ) -> LocalModInfo {
         LocalModInfo {
             package_id: pkg.to_string(),
             name: name.to_string(),
@@ -660,11 +791,7 @@ mod tests {
             make_local("inactive.hugslib", "HugsLib", ModSource::Workshop, Some(888), &[]),
             make_local("local.custom", "Local Custom", ModSource::Local, None, &[]),
         ] {
-            if let Some(w) = info.workshop_id {
-                index.by_workshop_id.insert(w, info.clone());
-            }
-            index.by_package_id.insert(info.package_id.clone(), info.clone());
-            index.all_installed.push(info);
+            index.insert(info);
         }
 
         let mut hidden = HiddenStore::default();
@@ -682,36 +809,43 @@ mod tests {
             Path::new("/tmp"),
         );
 
-        // Pending: only 200 (Add) and 999 (Remove).
-        // 555 is unlisted (absent from `upstream` live set) yet still in `raw_upstream`, so MUST NOT be flagged as a Removal!
-        // 300 is disabled on disk, 400 & 761 are hidden, 888 is inactive on disk, local.custom is local!
         assert_eq!(snap.pending.len(), 2);
         assert_eq!(snap.pending[0].workshop_id, 200);
         assert_eq!(snap.pending[0].kind, ChangeKind::Add);
         assert_eq!(snap.pending[1].workshop_id, 999);
         assert_eq!(snap.pending[1].kind, ChangeKind::Remove);
-        // Reverse dependency warning detected because pack.kept depends on pack.removed!
         assert!(!snap.pending[1].warnings.is_empty());
 
-        // Disabled dropdown contains ALL inactive mods on disk (300 + 888)
-        let disabled_pkgs: HashSet<&str> = snap.disabled.iter().map(|d| d.package_id.as_str()).collect();
+        let disabled_pkgs: HashSet<&str> =
+            snap.disabled.iter().map(|d| d.package_id.as_str()).collect();
         assert!(disabled_pkgs.contains("pack.disabled"));
         assert!(disabled_pkgs.contains("inactive.hugslib"));
         assert_eq!(snap.disabled.len(), 2);
 
-        // Hidden contains 400 and 761
         assert_eq!(snap.hidden.len(), 2);
 
-        // Active contains all 7 mods from ModsConfig.xml, Core cannot be disabled
         assert_eq!(snap.active.len(), 7);
         assert!(!snap.active[0].can_disable);
         assert!(snap.active[1].can_disable);
-        // Unlisted pack mod keeps its in_upstream_pack badge
-        let unlisted = snap.active.iter().find(|a| a.package_id == "pack.unlisted").unwrap();
+        let unlisted = snap
+            .active
+            .iter()
+            .find(|a| a.package_id == "pack.unlisted")
+            .unwrap();
         assert!(unlisted.in_upstream_pack);
-        // Active ModsConfig entry with no files on disk is flagged as Missing (never Local!) with a warning
-        let missing = snap.active.iter().find(|a| a.package_id == "orphan.missing").unwrap();
+        let missing = snap
+            .active
+            .iter()
+            .find(|a| a.package_id == "orphan.missing")
+            .unwrap();
         assert_eq!(missing.source, ModSource::Missing);
-        assert!(!missing.preview.warnings.is_empty());
+        assert!(!missing.warnings.is_empty());
+
+        // On-demand preview resolution works cleanly across views
+        let pv = snap
+            .build_preview_by_key(&missing.preview_key, &index, &HashMap::new(), Path::new("/tmp"))
+            .unwrap();
+        assert_eq!(pv.source_label, "Missing from disk");
+        assert!(!pv.warnings.is_empty());
     }
 }

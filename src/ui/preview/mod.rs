@@ -15,7 +15,91 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
+
+const MAX_CACHED_BANNERS: usize = 3;
+
+struct CachedBanner {
+    item: ImageCacheItem,
+    last_used: u64,
+}
+
+/// Bounded LRU `ImageCache` for preview banners so scrolling through hundreds
+/// of mods (including 1080p DLC `Preview.png`s) never accumulates unbounded
+/// decoded RGBA bitmaps or GPU textures.
+pub(crate) struct PreviewImageCache {
+    entries: HashMap<u64, CachedBanner>,
+    clock: u64,
+}
+
+impl PreviewImageCache {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|_| Self {
+            entries: HashMap::with_capacity(MAX_CACHED_BANNERS + 1),
+            clock: 0,
+        });
+        cx.observe_release(&entity, |cache, cx| {
+            for (_, entry) in cache.entries.drain() {
+                if let Some(Ok(image)) = entry.item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        })
+        .detach();
+        entity
+    }
+}
+
+impl ImageCache for PreviewImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let mut hasher = DefaultHasher::new();
+        resource.hash(&mut hasher);
+        let key = hasher.finish();
+
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return entry.item.use_image(window);
+        }
+
+        while self.entries.len() >= MAX_CACHED_BANNERS {
+            let Some(&oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key)
+                && let Some(Ok(image)) = evicted.item.get()
+            {
+                cx.drop_image(image, Some(window));
+            }
+        }
+
+        let item = ImageCacheItem::new(resource, cx);
+        let result = item.use_image(window);
+        self.entries.insert(
+            key,
+            CachedBanner {
+                item,
+                last_used: tick,
+            },
+        );
+        result
+    }
+}
 
 impl ProgressionApp {
     pub(crate) fn render_preview(&self, slot: PreviewSlot, cx: &mut Context<Self>) -> impl IntoElement {
@@ -44,7 +128,7 @@ impl ProgressionApp {
             .overflow_y_scroll()
             .p_4()
             .gap_4()
-            .child(render_banner(data, loading))
+            .child(render_banner(data, loading, self.preview_image_cache.clone()))
             .child(self.render_title_row(slot, data, cx))
             .children(render_warnings(data))
             .child(render_properties(data))
@@ -170,7 +254,7 @@ impl ProgressionApp {
             .iter()
             .enumerate()
             .map(|(i, dep)| {
-                let in_app = self.find_preview_by_package(&dep.package_id).is_some();
+                let in_app = self.has_package(&dep.package_id);
                 let has_url = dep
                     .steam_workshop_url
                     .as_deref()
@@ -254,7 +338,11 @@ fn render_empty() -> impl IntoElement {
         )
 }
 
-fn render_banner(data: &ModPreviewData, loading: bool) -> AnyElement {
+fn render_banner(
+    data: &ModPreviewData,
+    loading: bool,
+    banner_cache: Entity<PreviewImageCache>,
+) -> AnyElement {
     let p = palette();
     let frame = div()
         .w_full()
@@ -267,7 +355,11 @@ fn render_banner(data: &ModPreviewData, loading: bool) -> AnyElement {
         .bg(p.surface_raised);
     match &data.preview_image_path {
         Some(path) => frame
-            .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+            .child(
+                image_cache(banner_cache)
+                    .size_full()
+                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover)),
+            )
             .into_any_element(),
         None => {
             let placeholder = frame

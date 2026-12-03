@@ -145,9 +145,10 @@ impl ProgressionApp {
             .filter(|i| !i.rolled_back)
             .map(|i| i.workshop_id)
             .collect();
-        let chosen = open
+        let chosen = self
+            .history_selected
             .iter()
-            .filter(|w| self.history_selected.contains(&(block_id.clone(), **w)))
+            .filter(|(bid, wid)| bid == &block_id && open.contains(wid))
             .count();
         let block_state = if !open.is_empty() && chosen == open.len() {
             CheckState::On

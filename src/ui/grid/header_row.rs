@@ -20,7 +20,7 @@ impl ProgressionApp {
             .iter()
             .map(|&i| &data.rows[i])
             .filter(|r| !r.locked)
-            .map(|r| r.key.as_str())
+            .map(|r| r.key.as_ref())
             .collect();
         let state = if selection.all_selected(&selectable) {
             CheckState::On

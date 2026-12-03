@@ -1,6 +1,7 @@
-use crate::diff::{DiffSnapshot, ModPreviewData};
+use crate::diff::DiffSnapshot;
 use crate::local_mods::ModSource;
 use crate::state_store::ChangeKind;
+use gpui_kit::SharedString;
 use std::cmp::Ordering;
 
 /// The three views of the main window, in tab order.
@@ -207,15 +208,18 @@ impl SortSpec {
 }
 
 /// One row of a grid, flattened from the diff snapshot.
+/// Uses `SharedString` for display fields so 100fps row rendering is zero-copy.
 #[derive(Debug, Clone)]
 pub struct GridRow {
     /// Selection identity: the Workshop ID for Delta and Hidden, the packageId otherwise.
-    pub key: String,
+    pub key: SharedString,
+    /// Preview pane identity (`ws:<wid>` or `pkg:<pkg>`), cached to avoid per-row lookups.
+    pub preview_key: SharedString,
     /// Index into the snapshot list the row came from.
     pub src_idx: usize,
-    pub title: String,
+    pub title: SharedString,
     pub title_lower: String,
-    pub author: String,
+    pub author: SharedString,
     pub change: Option<ChangeKind>,
     pub source: Option<ModSource>,
     pub in_pack: bool,
@@ -253,11 +257,11 @@ impl GridData {
     }
 
     pub fn visible_keys(&self) -> Vec<&str> {
-        self.order.iter().map(|&i| self.rows[i].key.as_str()).collect()
+        self.order.iter().map(|&i| self.rows[i].key.as_ref()).collect()
     }
 
     pub fn row_by_key(&self, key: &str) -> Option<&GridRow> {
-        self.rows.iter().find(|r| r.key == key)
+        self.rows.iter().find(|r| r.key.as_ref() == key)
     }
 
     pub fn sort_rows(&mut self) {
@@ -321,85 +325,103 @@ fn source_rank(s: Option<ModSource>) -> u8 {
     }
 }
 
-fn base_row(key: String, src_idx: usize, title: &str, preview: &ModPreviewData) -> GridRow {
-    GridRow {
-        key,
-        src_idx,
-        title: title.to_string(),
-        title_lower: title.to_lowercase(),
-        author: preview.author.clone().unwrap_or_default(),
-        change: preview.change_kind,
-        source: None,
-        in_pack: false,
-        load_order: None,
-        size: preview.file_size,
-        updated: preview.time_updated,
-        has_warning: !preview.warnings.is_empty(),
-        settled: false,
-        locked: false,
-        workshop_id: preview.workshop_id,
-        package_id: preview.package_id.clone(),
-    }
-}
-
-/// Builds the rows of one grid from the snapshot.
+/// Builds the rows of one grid from the slim diff snapshot.
 pub fn build_rows(kind: GridKind, snapshot: &DiffSnapshot) -> Vec<GridRow> {
     match kind {
         GridKind::Delta => snapshot
             .pending
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                let mut row = base_row(p.workshop_id.to_string(), i, &p.title, &p.preview);
-                row.change = Some(p.kind);
-                row.has_warning = !p.warnings.is_empty();
-                row.workshop_id = Some(p.workshop_id);
-                row.package_id = p.package_id.clone();
-                row
+            .map(|(i, p)| GridRow {
+                key: SharedString::from(p.workshop_id.to_string()),
+                preview_key: SharedString::from(p.preview_key.clone()),
+                src_idx: i,
+                title: SharedString::from(p.title.clone()),
+                title_lower: p.title.to_lowercase(),
+                author: SharedString::from(p.author.clone()),
+                change: Some(p.kind),
+                source: None,
+                in_pack: false,
+                load_order: None,
+                size: p.file_size,
+                updated: p.time_updated,
+                has_warning: !p.warnings.is_empty(),
+                settled: false,
+                locked: false,
+                workshop_id: Some(p.workshop_id),
+                package_id: p.package_id.clone(),
             })
             .collect(),
         GridKind::Hidden => snapshot
             .hidden
             .iter()
             .enumerate()
-            .map(|(i, h)| {
-                let mut row = base_row(h.workshop_id.to_string(), i, &h.title, &h.preview);
-                row.change = Some(h.kind);
-                row.settled = !h.still_in_delta;
-                row.workshop_id = Some(h.workshop_id);
-                row
+            .map(|(i, h)| GridRow {
+                key: SharedString::from(h.workshop_id.to_string()),
+                preview_key: SharedString::from(h.preview_key.clone()),
+                src_idx: i,
+                title: SharedString::from(h.title.clone()),
+                title_lower: h.title.to_lowercase(),
+                author: SharedString::from(h.author.clone()),
+                change: Some(h.kind),
+                source: None,
+                in_pack: false,
+                load_order: None,
+                size: None,
+                updated: h.time_updated,
+                has_warning: false,
+                settled: !h.still_in_delta,
+                locked: false,
+                workshop_id: Some(h.workshop_id),
+                package_id: h.package_id.clone(),
             })
             .collect(),
         GridKind::Disabled => snapshot
             .disabled
             .iter()
             .enumerate()
-            .map(|(i, d)| {
-                let mut row = base_row(d.package_id.clone(), i, &d.title, &d.preview);
-                row.source = Some(d.source);
-                row.in_pack = d.in_upstream_pack;
-                row.workshop_id = d.workshop_id;
-                row.package_id = Some(d.package_id.clone());
-                row
+            .map(|(i, d)| GridRow {
+                key: SharedString::from(d.package_id.clone()),
+                preview_key: SharedString::from(d.preview_key.clone()),
+                src_idx: i,
+                title: SharedString::from(d.title.clone()),
+                title_lower: d.title.to_lowercase(),
+                author: SharedString::from(d.author.clone()),
+                change: None,
+                source: Some(d.source),
+                in_pack: d.in_upstream_pack,
+                load_order: None,
+                size: None,
+                updated: d.time_updated,
+                has_warning: !d.warnings.is_empty(),
+                settled: false,
+                locked: false,
+                workshop_id: d.workshop_id,
+                package_id: Some(d.package_id.clone()),
             })
             .collect(),
         GridKind::Entire => snapshot
             .active
             .iter()
             .enumerate()
-            .map(|(i, a)| {
-                let mut row = base_row(a.package_id.clone(), i, &a.title, &a.preview);
-                if row.author.is_empty() {
-                    row.author = a.author.clone();
-                }
-                row.change = None;
-                row.source = Some(a.source);
-                row.in_pack = a.in_upstream_pack;
-                row.load_order = Some(a.load_order_index);
-                row.locked = !a.can_disable;
-                row.workshop_id = a.workshop_id;
-                row.package_id = Some(a.package_id.clone());
-                row
+            .map(|(i, a)| GridRow {
+                key: SharedString::from(a.package_id.clone()),
+                preview_key: SharedString::from(a.preview_key.clone()),
+                src_idx: i,
+                title: SharedString::from(a.title.clone()),
+                title_lower: a.title.to_lowercase(),
+                author: SharedString::from(a.author.clone()),
+                change: None,
+                source: Some(a.source),
+                in_pack: a.in_upstream_pack,
+                load_order: Some(a.load_order_index),
+                size: None,
+                updated: a.time_updated,
+                has_warning: !a.warnings.is_empty(),
+                settled: false,
+                locked: !a.can_disable,
+                workshop_id: a.workshop_id,
+                package_id: Some(a.package_id.clone()),
             })
             .collect(),
     }
@@ -411,11 +433,12 @@ mod tests {
 
     fn row(key: &str, title: &str, change: Option<ChangeKind>, size: Option<u64>) -> GridRow {
         GridRow {
-            key: key.into(),
+            key: SharedString::from(key.to_string()),
+            preview_key: SharedString::from(key.to_string()),
             src_idx: 0,
-            title: title.into(),
+            title: SharedString::from(title.to_string()),
             title_lower: title.to_lowercase(),
-            author: String::new(),
+            author: SharedString::default(),
             change,
             source: None,
             in_pack: false,

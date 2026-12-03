@@ -41,11 +41,11 @@ impl ProgressionApp {
     fn rebuild_grids(&mut self) {
         for kind in GridKind::ALL {
             let rows = build_rows(kind, &self.snapshot);
-            let keys: HashSet<String> = rows.iter().map(|r| r.key.clone()).collect();
-            self.grids.get_mut(kind).rows = rows;
+            let keys: HashSet<&str> = rows.iter().map(|r| r.key.as_ref()).collect();
             self.selections
                 .get_mut(kind)
                 .retain(|k| keys.contains(k));
+            self.grids.get_mut(kind).rows = rows;
         }
         for kind in [GridKind::Delta, GridKind::Hidden, GridKind::Disabled] {
             self.grids.get_mut(kind).sort_rows();
@@ -66,8 +66,7 @@ impl ProgressionApp {
                 .grids
                 .get(GridKind::Entire)
                 .visible_row(0)
-                .and_then(|r| self.preview_for(GridKind::Entire, r.src_idx))
-                .cloned();
+                .and_then(|r| self.preview_for(GridKind::Entire, r.src_idx));
             self.entire_preview.set_shown(first);
         }
     }
@@ -82,7 +81,6 @@ impl ProgressionApp {
                 let grid = self.grids.get(self.tab.grid());
                 grid.visible_row(0)
                     .and_then(|r| self.preview_for(self.tab.grid(), r.src_idx))
-                    .cloned()
             } else {
                 None
             };
@@ -96,25 +94,40 @@ impl ProgressionApp {
         }
     }
 
-    pub(crate) fn preview_for(&self, kind: GridKind, src_idx: usize) -> Option<&ModPreviewData> {
+    pub(crate) fn preview_for(&self, kind: GridKind, src_idx: usize) -> Option<ModPreviewData> {
+        let meta = &self.metadata_cache.items;
+        let thumbs = &self.dirs.thumbnails_dir;
         match kind {
-            GridKind::Delta => self.snapshot.pending.get(src_idx).map(|i| &i.preview),
-            GridKind::Hidden => self.snapshot.hidden.get(src_idx).map(|i| &i.preview),
-            GridKind::Disabled => self.snapshot.disabled.get(src_idx).map(|i| &i.preview),
-            GridKind::Entire => self.snapshot.active.get(src_idx).map(|i| &i.preview),
+            GridKind::Delta => self
+                .snapshot
+                .pending
+                .get(src_idx)
+                .map(|i| self.snapshot.build_preview_for_pending(i, &self.local_index, meta, thumbs)),
+            GridKind::Hidden => self
+                .snapshot
+                .hidden
+                .get(src_idx)
+                .map(|i| self.snapshot.build_preview_for_hidden(i, &self.local_index, meta, thumbs)),
+            GridKind::Disabled => self
+                .snapshot
+                .disabled
+                .get(src_idx)
+                .map(|i| self.snapshot.build_preview_for_disabled(i, &self.local_index, meta, thumbs)),
+            GridKind::Entire => self
+                .snapshot
+                .active
+                .get(src_idx)
+                .map(|i| self.snapshot.build_preview_for_active(i, &self.local_index, meta, thumbs)),
         }
     }
 
     fn find_preview(&self, key: &str) -> Option<ModPreviewData> {
-        let s = &self.snapshot;
-        s.pending
-            .iter()
-            .map(|i| &i.preview)
-            .chain(s.active.iter().map(|i| &i.preview))
-            .chain(s.disabled.iter().map(|i| &i.preview))
-            .chain(s.hidden.iter().map(|i| &i.preview))
-            .find(|p| p.key == key)
-            .cloned()
+        self.snapshot.build_preview_by_key(
+            key,
+            &self.local_index,
+            &self.metadata_cache.items,
+            &self.dirs.thumbnails_dir,
+        )
     }
 
     pub(crate) fn preview_state(&self, slot: PreviewSlot) -> &PreviewState {
@@ -165,8 +178,7 @@ impl ProgressionApp {
                 .grids
                 .get(kind)
                 .visible_row(0)
-                .and_then(|r| self.preview_for(kind, r.src_idx))
-                .cloned();
+                .and_then(|r| self.preview_for(kind, r.src_idx));
             self.main_preview.set_shown(first);
         }
         cx.notify();
@@ -207,7 +219,7 @@ impl ProgressionApp {
         let Some(src_idx) = self.grids.get(kind).visible_row(next_pos).map(|r| r.src_idx) else {
             return;
         };
-        let Some(preview) = self.preview_for(kind, src_idx).cloned() else {
+        let Some(preview) = self.preview_for(kind, src_idx) else {
             return;
         };
         self.scrolls
@@ -247,37 +259,54 @@ impl ProgressionApp {
         if locked {
             return;
         }
-        self.selections.get_mut(kind).toggle_single(&row_key);
-        self.fx.toggled([row_key.as_str()]);
+        self.selections.get_mut(kind).toggle_single(row_key.as_ref());
+        self.fx.toggled([row_key.as_ref()]);
         self.schedule_transient_wakeup(cx);
         cx.notify();
+    }
+
+    /// Cheap check used while rendering dependency pills so we don't construct
+    /// a full `ModPreviewData` for every pill on every paint frame.
+    pub(crate) fn has_package(&self, package_id: &str) -> bool {
+        let needle = package_id.trim().to_ascii_lowercase();
+        let s = &self.snapshot;
+        s.active.iter().any(|a| a.package_id == needle)
+            || s.disabled.iter().any(|d| d.package_id == needle)
+            || s.pending
+                .iter()
+                .any(|p| p.package_id.as_deref() == Some(needle.as_str()))
+            || s.hidden
+                .iter()
+                .any(|h| h.package_id.as_deref() == Some(needle.as_str()))
     }
 
     /// Looks up a dependency across active, disabled, pending, and hidden snapshots.
     pub(crate) fn find_preview_by_package(&self, package_id: &str) -> Option<ModPreviewData> {
         let needle = package_id.trim().to_ascii_lowercase();
         let s = &self.snapshot;
+        let meta = &self.metadata_cache.items;
+        let thumbs = &self.dirs.thumbnails_dir;
         s.active
             .iter()
             .find(|a| a.package_id == needle)
-            .map(|a| a.preview.clone())
+            .map(|a| s.build_preview_for_active(a, &self.local_index, meta, thumbs))
             .or_else(|| {
                 s.disabled
                     .iter()
                     .find(|d| d.package_id == needle)
-                    .map(|d| d.preview.clone())
+                    .map(|d| s.build_preview_for_disabled(d, &self.local_index, meta, thumbs))
             })
             .or_else(|| {
                 s.pending
                     .iter()
                     .find(|p| p.package_id.as_deref() == Some(needle.as_str()))
-                    .map(|p| p.preview.clone())
+                    .map(|p| s.build_preview_for_pending(p, &self.local_index, meta, thumbs))
             })
             .or_else(|| {
                 s.hidden
                     .iter()
-                    .find(|h| h.preview.package_id.as_deref() == Some(needle.as_str()))
-                    .map(|h| h.preview.clone())
+                    .find(|h| h.package_id.as_deref() == Some(needle.as_str()))
+                    .map(|h| s.build_preview_for_hidden(h, &self.local_index, meta, thumbs))
             })
     }
 
@@ -308,10 +337,13 @@ impl ProgressionApp {
         slot: PreviewSlot,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(prev) = self.preview_state_mut(slot).go_back() else {
+        let Some(prev_key) = self.preview_state_mut(slot).pop_back_key() else {
             return false;
         };
-        let refreshed = self.find_preview(&prev.key).unwrap_or(prev);
+        let Some(refreshed) = self.find_preview(&prev_key) else {
+            self.preview_state_mut(slot).forward_stack.pop();
+            return false;
+        };
         self.request_lazy_metadata(&refreshed);
         self.scroll_grid_to_preview_key(slot, &refreshed.key);
         let state = self.preview_state_mut(slot);
@@ -326,10 +358,13 @@ impl ProgressionApp {
         slot: PreviewSlot,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(next) = self.preview_state_mut(slot).go_forward() else {
+        let Some(next_key) = self.preview_state_mut(slot).pop_forward_key() else {
             return false;
         };
-        let refreshed = self.find_preview(&next.key).unwrap_or(next);
+        let Some(refreshed) = self.find_preview(&next_key) else {
+            self.preview_state_mut(slot).back_stack.pop();
+            return false;
+        };
         self.request_lazy_metadata(&refreshed);
         self.scroll_grid_to_preview_key(slot, &refreshed.key);
         let state = self.preview_state_mut(slot);
@@ -341,11 +376,9 @@ impl ProgressionApp {
 
     fn visible_pos_for_preview_key(&self, kind: GridKind, preview_key: &str) -> Option<usize> {
         let grid = self.grids.get(kind);
-        grid.order.iter().position(|&row_idx| {
-            let src_idx = grid.rows[row_idx].src_idx;
-            self.preview_for(kind, src_idx)
-                .is_some_and(|pv| pv.key == preview_key)
-        })
+        grid.order
+            .iter()
+            .position(|&row_idx| grid.rows[row_idx].preview_key.as_ref() == preview_key)
     }
 
     fn scroll_grid_to_preview_key(&self, slot: PreviewSlot, preview_key: &str) {
@@ -367,7 +400,7 @@ impl ProgressionApp {
         if self.preview_state(slot).pinned.is_some() {
             return;
         }
-        let Some(preview) = self.preview_for(kind, src_idx).cloned() else {
+        let Some(preview) = self.preview_for(kind, src_idx) else {
             return;
         };
         if self.preview_state(slot).shown.as_ref().map(|p| &p.key) == Some(&preview.key) {
@@ -382,7 +415,7 @@ impl ProgressionApp {
     pub(crate) fn click_row(&mut self, kind: GridKind, src_idx: usize, cx: &mut Context<Self>) {
         self.context_menu = None;
         let slot = Self::slot_for(kind);
-        let Some(preview) = self.preview_for(kind, src_idx).cloned() else {
+        let Some(preview) = self.preview_for(kind, src_idx) else {
             return;
         };
         let state = self.preview_state_mut(slot);
@@ -412,7 +445,7 @@ impl ProgressionApp {
             self.fx.toggled([key]);
         }
         let slot = Self::slot_for(kind);
-        if let Some(preview) = self.preview_for(kind, src_idx).cloned() {
+        if let Some(preview) = self.preview_for(kind, src_idx) {
             self.request_lazy_metadata(&preview);
             let state = self.preview_state_mut(slot);
             state.pinned = Some(preview.key.clone());
@@ -498,7 +531,7 @@ impl ProgressionApp {
             .iter()
             .map(|&i| &data.rows[i])
             .filter(|r| !r.locked)
-            .map(|r| r.key.as_str())
+            .map(|r| r.key.as_ref())
             .collect();
         self.selections.get_mut(kind).toggle_all(&keys);
         self.fx.toggled(keys);
@@ -524,9 +557,9 @@ impl ProgressionApp {
             let data = self.grids.get(kind);
             data.order
                 .iter()
-                .map(|&i| &data.rows[i].key)
+                .map(|&i| data.rows[i].key.as_ref())
                 .filter(|k| selection.contains(k))
-                .cloned()
+                .map(str::to_string)
                 .collect()
         } else {
             vec![grabbed.to_string()]
@@ -599,16 +632,22 @@ mod tests {
         assert!(st.can_go_back());
         assert!(!st.can_go_forward());
 
-        assert_eq!(st.go_back().unwrap().key, "mod.b");
-        assert_eq!(st.go_back().unwrap().key, "mod.a");
+        let back1 = st.pop_back_key().unwrap();
+        assert_eq!(back1, "mod.b");
+        st.set_shown(Some(sample_preview(&back1)));
+        let back2 = st.pop_back_key().unwrap();
+        assert_eq!(back2, "mod.a");
+        st.set_shown(Some(sample_preview(&back2)));
         assert!(!st.can_go_back());
         assert!(st.can_go_forward());
 
-        assert_eq!(st.go_forward().unwrap().key, "mod.b");
+        let fwd1 = st.pop_forward_key().unwrap();
+        assert_eq!(fwd1, "mod.b");
+        st.set_shown(Some(sample_preview(&fwd1)));
         // Navigating to a new dependency from B clears C from forward history
         st.navigate_to(sample_preview("mod.d"));
         assert!(!st.can_go_forward());
-        assert_eq!(st.go_back().unwrap().key, "mod.b");
+        assert_eq!(st.pop_back_key().unwrap(), "mod.b");
     }
 
     #[::core::prelude::v1::test]

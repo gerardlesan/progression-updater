@@ -33,7 +33,7 @@ impl ProgressionApp {
                     .rows
                     .iter()
                     .filter(|r| {
-                        r.change == Some(ChangeKind::Add) && selection.contains(&r.key)
+                        r.change == Some(ChangeKind::Add) && selection.contains(r.key.as_ref())
                     })
                     .filter_map(|r| r.size)
                     .sum();

@@ -249,7 +249,7 @@ impl SteamUgcSession {
         unsafe {
             (self.unsubscribe_fn)(self.ugc_ptr, workshop_id);
         }
-        self.pump_callbacks(Duration::from_millis(1500));
+        self.pump_callbacks(Duration::from_millis(600));
     }
 
     pub fn trigger_download(&self, workshop_id: u64) -> bool {
@@ -341,7 +341,11 @@ impl SteamUgcSession {
         }
     }
 
-    /// Waits for an unsubscribed Workshop item to lose the subscribed flag and be removed from disk.
+    /// Waits for an unsubscribed Workshop item to lose the subscribed flag cleanly.
+    /// Steam often delays deleting the on-disk folder until after the Steamworks session
+    /// closes, so once `!still_subscribed` has held steady for 1.5s (past any initial
+    /// subscription-list sync), we return immediately instead of waiting out the full
+    /// timeout for Steam's background folder garbage-collector.
     pub fn wait_for_uninstall(
         &self,
         workshop_id: u64,
@@ -350,6 +354,7 @@ impl SteamUgcSession {
     ) -> Result<()> {
         let mod_dir = workshop_content_dir.join(workshop_id.to_string());
         let start = Instant::now();
+        let mut unsubscribed_since: Option<Instant> = None;
         let mut retried = false;
 
         loop {
@@ -357,19 +362,27 @@ impl SteamUgcSession {
             let state = self.item_state(workshop_id);
             let still_subscribed = (state & ITEM_STATE_SUBSCRIBED) != 0;
 
-            if !still_subscribed && !mod_dir.exists() {
-                return Ok(());
+            if !still_subscribed {
+                if !mod_dir.exists() {
+                    return Ok(());
+                }
+                let since = *unsubscribed_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(1500) {
+                    return Ok(());
+                }
+            } else {
+                unsubscribed_since = None;
             }
 
-            // Steam sometimes lags deleting the folder even after unsubscribing; after 8s if unsubscribed, retry or accept unsubscribed
-            if !retried && start.elapsed() > Duration::from_secs(8) && still_subscribed {
+            // If Steam's initial subscription-list sync raced and re-flipped the item
+            // back to subscribed, retry once after 4s instead of waiting 8s.
+            if !retried && start.elapsed() > Duration::from_secs(4) && still_subscribed {
                 retried = true;
                 self.unsubscribe_sequential(workshop_id);
             }
 
             if start.elapsed() > timeout {
                 if !still_subscribed {
-                    // Unsubscribed cleanly in Steam; folder deletion may finish asynchronously
                     return Ok(());
                 }
                 bail!(
@@ -377,14 +390,14 @@ impl SteamUgcSession {
                 );
             }
 
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(150));
         }
     }
 }
 
 impl Drop for SteamUgcSession {
     fn drop(&mut self) {
-        self.pump_callbacks(Duration::from_secs(3));
+        self.pump_callbacks(Duration::from_secs(1));
         unsafe {
             (self.shutdown_fn)();
         }

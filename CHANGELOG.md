@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Changed
+- Reworked the Apply **"Done!"** completion animation: replaced the reversing `bounce()` curve (which shrank the checkmark back to `0×0` and left `"Done!"` off-center) with a pop-and-settle checkmark, centered non-wrapping layout, smooth fade-in, and one-shot metallic gleam sweep.
+- Sped up Workshop mod removals and permanent deletes from up to ~45s down to ~2–3s by confirming unsubscription settles cleanly (1.5s) and removing the unsubscribed folder directly instead of waiting out Steam's deferred disk cleanup timeout.
+
 ## 1.0 - 2026-12-03
 
 Install: download `progressionupdt-1.0-linux-x86_64.sh` and run `bash progressionupdt-1.0-linux-x86_64.sh`. Needs Linux x86_64 with Vulkan, Steam and RimWorld.

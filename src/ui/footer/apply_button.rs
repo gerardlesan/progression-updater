@@ -204,30 +204,99 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
         .into_any_element()
 }
 
+/// Smooth pop-in scale that overshoots gently (~1.12x) and settles at exactly 1.0,
+/// unlike `bounce(...)` which returns back to 0.0 and hides the icon.
+fn pop_settle_scale(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    // Cubic ease-out-back from 0.55 -> 1.0
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    let u = t - 1.0;
+    let eased = 1.0 + C3 * u * u * u + C1 * u * u;
+    0.55 + 0.45 * eased
+}
+
 fn render_apply_done(generation: u64) -> AnyElement {
     let p = palette();
+    let anim_gen = generation as usize;
     div()
+        .id("apply-done")
         .relative()
         .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_2()
         .rounded(px(8.))
         .overflow_hidden()
         .bg(metal_fill())
         .border_1()
         .border_color(p.silver)
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.on_silver)
+        // One-shot metallic gleam sweeping inside the clipped inner track.
         .child(
-            flat(icon::CHECK, px(16.), p.on_silver).with_animation(
-                ("apply-check", generation as usize),
-                Animation::new(Duration::from_millis(420)).with_easing(bounce(ease_out_quint())),
-                |svg, t| svg.with_transformation(Transformation::scale(size(t, t))),
-            ),
+            div()
+                .absolute()
+                .inset(px(1.))
+                .rounded(px(7.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(52.))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
+                            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.35), 1.0),
+                        ))
+                        .with_animation(
+                            ("apply-done-gleam", anim_gen),
+                            Animation::new(Duration::from_millis(620)).with_easing(ease_out_quint()),
+                            |el, t| {
+                                el.left(px(-52. + (DONE_WIDTH + 60.) * t))
+                                    .opacity(1.0 - t * 0.85)
+                            },
+                        ),
+                ),
         )
-        .child("Done!")
+        // Centered icon + label row that stays mathematically aligned at every frame.
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.on_silver)
+                .child(
+                    flat(icon::CHECK, px(15.), p.on_silver).with_animation(
+                        ("apply-check", anim_gen),
+                        Animation::new(Duration::from_millis(340)),
+                        |svg, t| {
+                            let s = pop_settle_scale(t);
+                            svg.with_transformation(Transformation::scale(size(s, s)))
+                        },
+                    ),
+                )
+                .child(div().whitespace_nowrap().child("Done!"))
+                .with_animation(
+                    ("apply-done-content", anim_gen),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(0.25 + 0.75 * t),
+                ),
+        )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pop_settle_scale;
+
+    #[::core::prelude::v1::test]
+    fn done_check_scale_overshoots_and_settles_at_one() {
+        assert!((pop_settle_scale(0.0) - 0.55).abs() < 1e-4);
+        assert!(pop_settle_scale(0.55) > 1.0);
+        assert!((pop_settle_scale(1.0) - 1.0).abs() < 1e-4);
+    }
 }

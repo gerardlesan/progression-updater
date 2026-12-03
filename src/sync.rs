@@ -218,6 +218,13 @@ where
                 );
                 match res {
                     Ok(()) => {
+                        // Steam often defers deleting the unsubscribed Workshop folder until
+                        // after the session closes; remove it ourselves so the UI reflects the
+                        // removal immediately without waiting on Steam's background GC.
+                        let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
+                        if mod_dir.exists() {
+                            let _ = std::fs::remove_dir_all(&mod_dir);
+                        }
                         let pkg = removal_pkg_ids.get(&item.workshop_id).cloned();
                         if let Some(pkg_id) = &pkg
                             && mods_cfg.remove_package(pkg_id).unwrap_or(false)

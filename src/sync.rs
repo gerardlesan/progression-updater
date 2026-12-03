@@ -1,6 +1,8 @@
 use crate::config::{AppDirs, ResolvedPaths};
-use crate::local_mods::{ModSource, parse_mod_folder};
-use crate::mods_config::ModsConfig;
+use crate::local_mods::{
+    LocalModIndex, ModSource, parse_mod_folder, parse_mod_folder_for_version,
+};
+use crate::mods_config::{LoadOrderContext, ModsConfig};
 use crate::process_guard::RuntimeGuardStatus;
 use crate::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
 use crate::steam_ugc::SteamUgcSession;
@@ -93,6 +95,16 @@ where
         .context("could not initialize Steamworks UGC session")?;
 
     let mut mods_cfg = ModsConfig::load(&paths.mods_config_path)?;
+    let target_ver = mods_cfg.major_minor();
+    let has_activations = items
+        .iter()
+        .any(|i| i.action == ChangeKind::Add && i.activate_on_add);
+    let mut order_ctx = if has_activations {
+        let local_index = LocalModIndex::scan_for_version(paths, target_ver.as_deref());
+        LoadOrderContext::build(&mods_cfg, &local_index)
+    } else {
+        LoadOrderContext::default()
+    };
     let mut history = HistoryStore::load(dirs).unwrap_or_default();
     let run_block_id = Uuid::new_v4().to_string();
     let mut backup_path: Option<String> = None;
@@ -153,12 +165,16 @@ where
                 match res {
                     Ok(()) => {
                         let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
-                        let parsed =
-                            parse_mod_folder(&mod_dir, ModSource::Workshop, Some(item.workshop_id));
+                        let parsed = parse_mod_folder_for_version(
+                            &mod_dir,
+                            ModSource::Workshop,
+                            Some(item.workshop_id),
+                            target_ver.as_deref(),
+                        );
                         let pkg = parsed.as_ref().map(|p| p.package_id.clone());
                         if item.activate_on_add
                             && let Some(info) = &parsed
-                            && mods_cfg.insert_with_anchors(&info.order_hints())
+                            && mods_cfg.insert_with_context(&info.order_hints(), &mut order_ctx)
                         {
                             save_mods_cfg(&mods_cfg)?;
                         }
@@ -410,18 +426,21 @@ pub fn disable_mods_in_config(paths: &ResolvedPaths, package_ids: &[String]) -> 
     Ok(())
 }
 
-/// Re-enables disabled on-disk mods into `ModsConfig.xml` in one write, using loadAfter/loadBefore anchors.
+/// Re-enables disabled on-disk mods into `ModsConfig.xml` in one write, using
+/// full forward + reverse `About.xml` rules, `LoadThemLast` bounds, and tiered placement.
 pub fn reenable_mods_in_config(
     paths: &ResolvedPaths,
     hints: &[crate::mods_config::ModOrderHints],
+    local_index: &LocalModIndex,
 ) -> Result<()> {
     let guard = RuntimeGuardStatus::probe();
     if let Some(reason) = guard.block_reason_for_config() {
         bail!("{reason}");
     }
     let mut cfg = ModsConfig::load(&paths.mods_config_path)?;
+    let mut ctx = LoadOrderContext::build(&cfg, local_index);
     for hint in hints {
-        cfg.insert_with_anchors(hint);
+        cfg.insert_with_context(hint, &mut ctx);
     }
     cfg.save_with_backup(&paths.mods_config_path)?;
     Ok(())

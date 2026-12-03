@@ -10,6 +10,11 @@ All notable user-facing changes to Progression Updater are documented here.
 - Smoothed all UI animations for 100+ fps without increasing durations: GPU scale transform on checkbox toggles, fixed the clamped tab badge pulse animation, removed layout-reflowing margins on modal/toast/empty-state entrances, added a subtle enter animation on context menus, and added a sheen sweep on the loading bar.
 - Repositioned **Apply** to the right of **Entire List** and **Recent** on the left side of the bottom bar, with a smaller symmetrical layout placing the selection count directly beside the label.
 - Hardened every file write (`config.json`, `hidden.json`, `history.json`, `metadata.json`, `ModsConfig.xml`, and thumbnails) and background job against mid-run closes or forced kills: unique atomic temp files with `fsync`, serialized read-modify-write cache merges, single-flight shutdown-aware background pruning with automatic orphan `.tmp` cleanup, incremental per-mod checkpoints during Apply/Rollback/Delete, and a window-close guard while Steam sync is active.
+- Upgraded load-order insertion when adding or re-enabling mods to match RimWorld's native ordering rules: parses version-matched `*ByVersion` blocks plus `forceLoadAfter`/`forceLoadBefore` and `modDependencies`, honors reverse constraints from already-active mods, keeps mods after Core/DLCs and ahead of `ferny.loadthemlast` `<loadLast>` and bottom-tier performance mods, and places mods alphabetically within their topological tier.
+
+### Fixed
+- Fixed unlisted or hidden Steam Workshop mods that are still present in the Progression collections (where Steam's anonymous Web API returns `result != 1`) being falsely flagged as Pending Removals and losing their Pack badge.
+- Fixed active `ModsConfig.xml` entries whose files are missing from disk (such as unsubscribed mods still referenced in `ModsConfig.xml`) misleadingly displaying a **Local** folder icon in **Entire List**; they now display a warning icon, `"Missing from disk"` source label, and an explanation warning in the preview pane.
 
 ## 0.2 - 2026-12-03
 

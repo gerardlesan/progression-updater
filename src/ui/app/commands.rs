@@ -150,7 +150,8 @@ impl ProgressionApp {
                             .ok_or_else(|| format!("Mod files for {pkg} are no longer on disk"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                reenable_mods_in_config(&self.paths, &hints).map_err(|e| format!("{e:#}"))?;
+                reenable_mods_in_config(&self.paths, &hints, &self.local_index)
+                    .map_err(|e| format!("{e:#}"))?;
                 self.reload_mods_config();
                 packages.clone()
             }

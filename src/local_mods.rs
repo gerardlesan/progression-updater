@@ -4,7 +4,7 @@ use anyhow::Result;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,8 @@ pub enum ModSource {
     Dlc,
     Local,
     Workshop,
+    /// Listed in `ModsConfig.xml`, but no mod folder was found on disk.
+    Missing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,9 +45,16 @@ pub struct LocalModInfo {
 
 impl LocalModInfo {
     pub fn order_hints(&self) -> ModOrderHints {
+        let mut load_after = Vec::with_capacity(self.dependencies.len() + self.load_after.len());
+        for dep in &self.dependencies {
+            load_after.push(dep.package_id.clone());
+        }
+        load_after.extend(self.load_after.iter().cloned());
+        dedup_preserve(&mut load_after);
         ModOrderHints {
             package_id: self.package_id.clone(),
-            load_after: self.load_after.clone(),
+            name: Some(self.name.clone()),
+            load_after,
             load_before: self.load_before.clone(),
         }
     }
@@ -59,7 +68,12 @@ pub struct LocalModIndex {
 }
 
 impl LocalModIndex {
+    #[allow(dead_code)]
     pub fn scan(paths: &ResolvedPaths) -> Self {
+        Self::scan_for_version(paths, None)
+    }
+
+    pub fn scan_for_version(paths: &ResolvedPaths, target_version: Option<&str>) -> Self {
         let mut index = Self::default();
         let acf_meta = paths
             .workshop_content_dir
@@ -72,7 +86,9 @@ impl LocalModIndex {
         // 1. Official Data/ (Core + DLCs)
         if paths.rimworld_data_dir.is_dir() {
             for entry in read_dir_sorted(&paths.rimworld_data_dir) {
-                if let Some(info) = parse_mod_folder(&entry, ModSource::Dlc, None) {
+                if let Some(info) =
+                    parse_mod_folder_for_version(&entry, ModSource::Dlc, None, target_version)
+                {
                     index.insert(info);
                 }
             }
@@ -81,7 +97,9 @@ impl LocalModIndex {
         // 2. Local RimWorld/Mods/
         if paths.local_mods_dir.is_dir() {
             for entry in read_dir_sorted(&paths.local_mods_dir) {
-                if let Some(mut info) = parse_mod_folder(&entry, ModSource::Local, None) {
+                if let Some(mut info) =
+                    parse_mod_folder_for_version(&entry, ModSource::Local, None, target_version)
+                {
                     info.disk_size = dir_size_bytes(&entry);
                     index.insert(info);
                 }
@@ -114,9 +132,12 @@ impl LocalModIndex {
                         handles.push(scope.spawn(move || {
                             let mut local_out = Vec::with_capacity(chunk.len());
                             for (entry, wid) in chunk {
-                                if let Some(mut info) =
-                                    parse_mod_folder(entry, ModSource::Workshop, Some(*wid))
-                                {
+                                if let Some(mut info) = parse_mod_folder_for_version(
+                                    entry,
+                                    ModSource::Workshop,
+                                    Some(*wid),
+                                    target_version,
+                                ) {
                                     if let Some(acf) = acf_ref.get(wid) {
                                         if acf.size > 0 {
                                             info.disk_size = Some(acf.size);
@@ -149,7 +170,7 @@ impl LocalModIndex {
         index
     }
 
-    fn insert(&mut self, info: LocalModInfo) {
+    pub fn insert(&mut self, info: LocalModInfo) {
         if let Some(wid) = info.workshop_id {
             self.by_workshop_id.insert(wid, info.clone());
         }
@@ -213,9 +234,19 @@ pub fn parse_mod_folder(
     source: ModSource,
     workshop_id: Option<u64>,
 ) -> Option<LocalModInfo> {
+    parse_mod_folder_for_version(mod_dir, source, workshop_id, None)
+}
+
+pub fn parse_mod_folder_for_version(
+    mod_dir: &Path,
+    source: ModSource,
+    workshop_id: Option<u64>,
+    target_version: Option<&str>,
+) -> Option<LocalModInfo> {
     let about_path = find_about_xml(mod_dir)?;
     let raw = fs::read_to_string(&about_path).ok()?;
-    let mut info = parse_about_xml(&raw, source, workshop_id, mod_dir).ok()?;
+    let mut info =
+        parse_about_xml_for_version(&raw, source, workshop_id, mod_dir, target_version).ok()?;
     info.preview_image_path = find_preview_image(mod_dir);
     info.disk_time_updated = file_mtime_unix(&about_path).or_else(|| file_mtime_unix(mod_dir));
     Some(info)
@@ -344,11 +375,22 @@ fn dir_size_bytes(dir: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
+#[allow(dead_code)]
 pub fn parse_about_xml(
     raw: &str,
     source: ModSource,
     workshop_id: Option<u64>,
     folder_path: &Path,
+) -> Result<LocalModInfo> {
+    parse_about_xml_for_version(raw, source, workshop_id, folder_path, None)
+}
+
+pub fn parse_about_xml_for_version(
+    raw: &str,
+    source: ModSource,
+    workshop_id: Option<u64>,
+    folder_path: &Path,
+    target_version: Option<&str>,
 ) -> Result<LocalModInfo> {
     let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut reader = Reader::from_str(content);
@@ -363,12 +405,16 @@ pub fn parse_about_xml(
     let mut supported_versions = Vec::new();
     let mut load_after = Vec::new();
     let mut load_before = Vec::new();
+    let mut versioned_load_after: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut versioned_load_before: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut dependencies: Vec<ModDependency> = Vec::new();
+    let mut versioned_dependencies: BTreeMap<String, Vec<ModDependency>> = BTreeMap::new();
 
     let mut cur_dep_pkg = String::new();
     let mut cur_dep_name = String::new();
     let mut cur_dep_url = String::new();
     let mut in_dep_li = false;
+    let mut cur_dep_version: Option<String> = None;
 
     let mut buf = Vec::new();
 
@@ -376,11 +422,14 @@ pub fn parse_about_xml(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "li" && is_inside_deps(&path_stack) {
-                    in_dep_li = true;
-                    cur_dep_pkg.clear();
-                    cur_dep_name.clear();
-                    cur_dep_url.clear();
+                if tag == "li" {
+                    if let Some(ver) = dep_container_version(&path_stack) {
+                        in_dep_li = true;
+                        cur_dep_version = ver;
+                        cur_dep_pkg.clear();
+                        cur_dep_name.clear();
+                        cur_dep_url.clear();
+                    }
                 }
                 path_stack.push(tag);
             }
@@ -389,14 +438,23 @@ pub fn parse_about_xml(
                 if tag == "li" && in_dep_li {
                     in_dep_li = false;
                     let pkg = cur_dep_pkg.trim().to_ascii_lowercase();
-                    if !pkg.is_empty() && !dependencies.iter().any(|d| d.package_id == pkg) {
-                        dependencies.push(ModDependency {
+                    if !pkg.is_empty() {
+                        let dep = ModDependency {
                             package_id: pkg,
                             display_name: (!cur_dep_name.trim().is_empty())
                                 .then(|| cur_dep_name.trim().to_string()),
                             steam_workshop_url: (!cur_dep_url.trim().is_empty())
                                 .then(|| cur_dep_url.trim().to_string()),
-                        });
+                        };
+                        let target_list = match cur_dep_version.take() {
+                            Some(ver) => versioned_dependencies.entry(ver).or_default(),
+                            None => &mut dependencies,
+                        };
+                        if !target_list.iter().any(|d| d.package_id == dep.package_id) {
+                            target_list.push(dep);
+                        }
+                    } else {
+                        cur_dep_version = None;
                     }
                 }
                 if let Some(pos) = path_stack.iter().rposition(|t| t == &tag) {
@@ -443,13 +501,29 @@ pub fn parse_about_xml(
                     if has_ancestor(&path_stack, "supportedversions") {
                         supported_versions.push(trimmed.to_string());
                     } else if has_ancestor(&path_stack, "loadafter")
-                        || has_ancestor(&path_stack, "loadafterbyversion")
+                        || has_ancestor(&path_stack, "forceloadafter")
                     {
                         load_after.push(trimmed.to_ascii_lowercase());
+                    } else if let Some(ver) =
+                        version_child_of(&path_stack, "loadafterbyversion")
+                            .or_else(|| version_child_of(&path_stack, "forceloadafterbyversion"))
+                    {
+                        versioned_load_after
+                            .entry(ver)
+                            .or_default()
+                            .push(trimmed.to_ascii_lowercase());
                     } else if has_ancestor(&path_stack, "loadbefore")
-                        || has_ancestor(&path_stack, "loadbeforebyversion")
+                        || has_ancestor(&path_stack, "forceloadbefore")
                     {
                         load_before.push(trimmed.to_ascii_lowercase());
+                    } else if let Some(ver) =
+                        version_child_of(&path_stack, "loadbeforebyversion")
+                            .or_else(|| version_child_of(&path_stack, "forceloadbeforebyversion"))
+                    {
+                        versioned_load_before
+                            .entry(ver)
+                            .or_default()
+                            .push(trimmed.to_ascii_lowercase());
                     }
                 }
             }
@@ -467,6 +541,20 @@ pub fn parse_about_xml(
             _ => {}
         }
         buf.clear();
+    }
+
+    if let Some(ver_deps) = pick_version_bucket(&versioned_dependencies, target_version) {
+        for dep in ver_deps {
+            if !dependencies.iter().any(|d| d.package_id == dep.package_id) {
+                dependencies.push(dep.clone());
+            }
+        }
+    }
+    if let Some(ver_after) = pick_version_bucket(&versioned_load_after, target_version) {
+        load_after.extend(ver_after.iter().cloned());
+    }
+    if let Some(ver_before) = pick_version_bucket(&versioned_load_before, target_version) {
+        load_before.extend(ver_before.iter().cloned());
     }
 
     if package_id.is_empty() {
@@ -503,9 +591,176 @@ pub fn parse_about_xml(
     })
 }
 
-fn is_inside_deps(stack: &[String]) -> bool {
-    stack.last().map(String::as_str) == Some("moddependencies")
-        || (stack.len() >= 2 && stack[stack.len() - 2] == "moddependenciesbyversion")
+/// Returns `Some(None)` inside `<modDependencies>`, `Some(Some("v1.7"))` inside
+/// `<modDependenciesByVersion><v1.7>`, and `None` elsewhere.
+fn dep_container_version(stack: &[String]) -> Option<Option<String>> {
+    if stack.last().map(String::as_str) == Some("moddependencies") {
+        return Some(None);
+    }
+    if stack.len() >= 2 && stack[stack.len() - 2] == "moddependenciesbyversion" {
+        return Some(Some(stack[stack.len() - 1].clone()));
+    }
+    None
+}
+
+/// Given a stack ending in `li`, returns the version tag directly under `container`
+/// (e.g. `["modmetadata", "loadafterbyversion", "v1.7", "li"]` -> `Some("v1.7")`).
+fn version_child_of(stack: &[String], container: &str) -> Option<String> {
+    let idx = stack.iter().position(|t| t == container)?;
+    let ver = stack.get(idx + 1)?;
+    if ver == "li" {
+        None
+    } else {
+        Some(ver.clone())
+    }
+}
+
+fn parse_version_key(tag: &str) -> (u32, u32) {
+    let stripped = tag.trim().trim_start_matches(['v', 'V']);
+    let mut parts = stripped.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor)
+}
+
+/// Selects the `*ByVersion` entry matching `target_version` (e.g. `"1.7"` -> `"v1.7"`),
+/// falling back to the highest available version block (matching RimWorld's fallback).
+fn pick_version_bucket<'a, T>(
+    buckets: &'a BTreeMap<String, Vec<T>>,
+    target_version: Option<&str>,
+) -> Option<&'a Vec<T>> {
+    if buckets.is_empty() {
+        return None;
+    }
+    if let Some(target) = target_version {
+        let target_key = parse_version_key(target);
+        if let Some((_, list)) = buckets
+            .iter()
+            .find(|(k, _)| parse_version_key(k) == target_key)
+        {
+            return Some(list);
+        }
+        // RimWorld falls back to the highest version <= target_version if available.
+        if let Some((_, list)) = buckets
+            .iter()
+            .filter(|(k, _)| parse_version_key(k) <= target_key)
+            .max_by_key(|(k, _)| parse_version_key(k))
+        {
+            return Some(list);
+        }
+    }
+    buckets
+        .iter()
+        .max_by_key(|(k, _)| parse_version_key(k))
+        .map(|(_, list)| list)
+}
+
+/// Reads `<loadLast>` package IDs from `ferny.loadthemlast`'s `Settings.xml` (if installed),
+/// combined with well-known end-of-list performance finalizers so newly added mods never
+/// get placed behind mods that must load last.
+pub fn load_last_packages(
+    local_index: &LocalModIndex,
+    target_version: Option<&str>,
+) -> HashSet<String> {
+    let mut bottom: HashSet<String> = [
+        "vr.missilegirl",
+        "krkr.rocketman",
+        "notooshabby.rocketman",
+        "taranchuk.performanceoptimizer",
+        "dubwise.dubsperformanceanalyzer.steam",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    if let Some(ltl) = local_index.by_package_id.get("ferny.loadthemlast") {
+        if let Some(settings_path) = find_load_them_last_settings(&ltl.folder_path, target_version)
+            && let Ok(raw) = fs::read_to_string(&settings_path)
+        {
+            for pkg in parse_load_last_xml(&raw) {
+                bottom.insert(pkg);
+            }
+        }
+    }
+
+    bottom
+}
+
+fn find_load_them_last_settings(mod_dir: &Path, target_version: Option<&str>) -> Option<PathBuf> {
+    if let Some(ver) = target_version {
+        let exact = mod_dir.join(ver).join("Settings.xml");
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+    // Fall back to the highest numeric version subfolder (e.g. `1.6/Settings.xml` on RimWorld 1.7)
+    let mut version_dirs: Vec<((u32, u32), PathBuf)> = read_dir_sorted(mod_dir)
+        .into_iter()
+        .filter_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            let key = parse_version_key(name);
+            if key == (0, 0) {
+                return None;
+            }
+            let cand = dir.join("Settings.xml");
+            cand.is_file().then_some((key, cand))
+        })
+        .collect();
+    version_dirs.sort_by_key(|(k, _)| *k);
+    if let Some(target) = target_version {
+        let target_key = parse_version_key(target);
+        if let Some((_, path)) = version_dirs
+            .iter()
+            .rev()
+            .find(|(k, _)| *k <= target_key)
+        {
+            return Some(path.clone());
+        }
+    }
+    if let Some((_, path)) = version_dirs.pop() {
+        return Some(path);
+    }
+    let root = mod_dir.join("Settings.xml");
+    root.is_file().then_some(root)
+}
+
+fn parse_load_last_xml(raw: &str) -> Vec<String> {
+    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut reader = Reader::from_str(content);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if let Some(pos) = stack.iter().rposition(|t| t == &tag) {
+                    stack.truncate(pos);
+                } else {
+                    stack.pop();
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if stack.last().map(String::as_str) == Some("li")
+                    && has_ancestor(&stack, "loadlast")
+                    && let Ok(text) = e.unescape()
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
 }
 
 fn has_ancestor(stack: &[String], tag: &str) -> bool {
@@ -614,5 +869,79 @@ mod tests {
         assert_eq!(parsed[&2920418046].size, 402654);
         assert_eq!(parsed[&2920418046].time_updated, 1674145427);
         assert_eq!(parsed[&3798550391].time_updated, 1740000000);
+    }
+
+    #[test]
+    fn parses_force_load_tags_and_selects_matching_version_bucket() {
+        let xml = r#"<ModMetaData>
+  <name>Versioned Mod</name>
+  <packageId>Test.Versioned</packageId>
+  <forceLoadAfter><li>force.after</li></forceLoadAfter>
+  <forceLoadBefore><li>force.before</li></forceLoadBefore>
+  <loadAfterByVersion>
+    <v1.5><li>old.v15.only</li></v1.5>
+    <v1.7><li>current.v17</li></v1.7>
+  </loadAfterByVersion>
+  <modDependenciesByVersion>
+    <v1.5><li><packageId>old.dep</packageId></li></v1.5>
+    <v1.7><li><packageId>new.dep</packageId><displayName>New Dep</displayName></li></v1.7>
+  </modDependenciesByVersion>
+</ModMetaData>"#;
+
+        let info = parse_about_xml_for_version(
+            xml,
+            ModSource::Workshop,
+            Some(123),
+            Path::new("/tmp/123"),
+            Some("1.7"),
+        )
+        .unwrap();
+
+        assert!(info.load_after.contains(&"force.after".to_string()));
+        assert!(info.load_after.contains(&"current.v17".to_string()));
+        assert!(!info.load_after.contains(&"old.v15.only".to_string()));
+        assert_eq!(info.load_before, vec!["force.before"]);
+        assert_eq!(info.dependencies.len(), 1);
+        assert_eq!(info.dependencies[0].package_id, "new.dep");
+        // order_hints merges dependencies into load_after
+        let hints = info.order_hints();
+        assert!(hints.load_after.contains(&"new.dep".to_string()));
+        assert!(hints.load_after.contains(&"current.v17".to_string()));
+    }
+
+    #[test]
+    fn reads_load_them_last_settings_with_version_fallback() {
+        let tmp = tempdir().unwrap();
+        let ltl_dir = tmp.path().join("3714307386");
+        fs::create_dir_all(ltl_dir.join("1.6")).unwrap();
+        fs::write(
+            ltl_dir.join("1.6").join("Settings.xml"),
+            "<Settings><loadLast><li>sk.noambient</li><li>vr.missilegirl</li></loadLast></Settings>",
+        )
+        .unwrap();
+
+        let mut index = LocalModIndex::default();
+        index.insert(LocalModInfo {
+            package_id: "ferny.loadthemlast".into(),
+            name: "Load Them Last".into(),
+            author: "ferny".into(),
+            description: String::new(),
+            supported_versions: vec!["1.6".into(), "1.7".into()],
+            dependencies: vec![],
+            load_after: vec![],
+            load_before: vec!["ludeon.rimworld".into()],
+            source: ModSource::Workshop,
+            workshop_id: Some(3714307386),
+            folder_path: ltl_dir,
+            preview_image_path: None,
+            disk_size: None,
+            disk_time_updated: None,
+        });
+
+        // Running on RimWorld 1.7 falls back to 1.6/Settings.xml just like RimWorld does
+        let bottom = load_last_packages(&index, Some("1.7"));
+        assert!(bottom.contains("sk.noambient"));
+        assert!(bottom.contains("vr.missilegirl"));
+        assert!(bottom.contains("taranchuk.performanceoptimizer"));
     }
 }

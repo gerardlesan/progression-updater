@@ -154,16 +154,12 @@ impl ProgressionApp {
                 Some(kind) => change_icon(kind, px(16.)).into_any_element(),
                 None => div().into_any_element(),
             },
-            Column::Source => metal(
-                match row.source {
-                    Some(ModSource::Local) => icon::LOCAL,
-                    Some(ModSource::Dlc) => icon::DLC,
-                    _ => icon::WORKSHOP,
-                },
-                px(15.),
-            )
-            .opacity(0.85)
-            .into_any_element(),
+            Column::Source => match row.source {
+                Some(ModSource::Missing) => flat(icon::WARNING, px(14.), p.warning).into_any_element(),
+                Some(ModSource::Local) => metal(icon::LOCAL, px(15.)).opacity(0.85).into_any_element(),
+                Some(ModSource::Dlc) => metal(icon::DLC, px(15.)).opacity(0.85).into_any_element(),
+                _ => metal(icon::WORKSHOP, px(15.)).opacity(0.85).into_any_element(),
+            },
             Column::Pack => {
                 if row.in_pack {
                     metal(icon::PACK, px(14.)).opacity(0.8).into_any_element()

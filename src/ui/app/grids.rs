@@ -15,6 +15,7 @@ impl ProgressionApp {
         };
         self.snapshot = compute_snapshot(
             &self.upstream_live_ids,
+            &self.raw_upstream_ids,
             self.dead_upstream_count,
             mods_cfg,
             &self.local_index,

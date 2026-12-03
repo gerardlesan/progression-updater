@@ -150,7 +150,7 @@ impl Column {
         match self {
             Column::LoadOrder => "Load order",
             Column::Change => "Addition or removal",
-            Column::Source => "Workshop, local or DLC",
+            Column::Source => "Workshop, local, DLC, or missing",
             Column::Title => "Title",
             Column::Author => "Author",
             Column::Pack => "Part of the Progression pack",
@@ -316,7 +316,8 @@ fn source_rank(s: Option<ModSource>) -> u8 {
         Some(ModSource::Dlc) => 0,
         Some(ModSource::Workshop) => 1,
         Some(ModSource::Local) => 2,
-        None => 3,
+        Some(ModSource::Missing) => 3,
+        None => 4,
     }
 }
 

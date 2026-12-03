@@ -186,6 +186,7 @@ impl ProgressionApp {
                 };
                 self.refresh_error = None;
                 self.upstream_live_ids = payload.upstream_live_ids;
+                self.raw_upstream_ids = payload.raw_upstream_ids.clone();
                 self.dead_upstream_count = payload.dead_upstream_count;
                 self.mods_config = Some(payload.mods_config);
                 self.local_index = payload.local_index;
@@ -520,23 +521,23 @@ impl ProgressionApp {
             };
             let res = (|| -> anyhow::Result<RefreshPayload> {
                 emit(0.10, "Reading ModsConfig.xml & cache…".into());
-                let (mods_config, local_index, mut cache) = std::thread::scope(|s| {
-                    let h_cfg = s.spawn(|| ModsConfig::load(&paths.mods_config_path));
-                    let h_local = s.spawn(|| LocalModIndex::scan(&paths));
+                let mods_config = ModsConfig::load(&paths.mods_config_path)?;
+                let target_ver = mods_config.major_minor();
+                let (local_index, mut cache) = std::thread::scope(|s| {
+                    let h_local = s.spawn(|| {
+                        LocalModIndex::scan_for_version(&paths, target_ver.as_deref())
+                    });
                     let h_cache = s.spawn(|| {
                         in_memory_cache
                             .unwrap_or_else(|| MetadataCache::load(&dirs).unwrap_or_default())
                     });
-                    let cfg = h_cfg
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("ModsConfig worker panicked"))??;
                     let local = h_local
                         .join()
                         .map_err(|_| anyhow::anyhow!("local scan worker panicked"))?;
                     let cache = h_cache
                         .join()
                         .map_err(|_| anyhow::anyhow!("cache load worker panicked"))?;
-                    Ok::<_, anyhow::Error>((cfg, local, cache))
+                    Ok::<_, anyhow::Error>((local, cache))
                 })?;
 
                 emit(0.28, "Checking Steam Workshop collections…".into());
@@ -627,7 +628,9 @@ impl ProgressionApp {
                 for &wid in &raw_upstream {
                     if cache.items.contains_key(&wid) {
                         upstream_live_ids.insert(wid);
-                    } else if cache.dead_ids.contains_key(&wid) {
+                    } else if cache.dead_ids.contains_key(&wid)
+                        && !local_index.by_workshop_id.contains_key(&wid)
+                    {
                         dead_upstream_count += 1;
                     }
                 }

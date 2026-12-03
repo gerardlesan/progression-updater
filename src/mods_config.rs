@@ -1,4 +1,5 @@
 use crate::app_meta::is_protected_package_id;
+use crate::local_mods::{LocalModIndex, load_last_packages};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use quick_xml::Reader;
@@ -17,8 +18,186 @@ pub struct ModsConfig {
 #[derive(Debug, Clone, Default)]
 pub struct ModOrderHints {
     pub package_id: String,
+    pub name: Option<String>,
     pub load_after: Vec<String>,
     pub load_before: Vec<String>,
+}
+
+/// Precomputed ordering context over the active modlist so inserting new mods
+/// respects forward + reverse `About.xml` rules (`modDependencies`, `loadAfter`,
+/// `forceLoadAfter`, `loadBefore`, `forceLoadBefore`), official Core/DLC ordering,
+/// `ferny.loadthemlast` `<loadLast>` rules, and RimWorld's topological tier +
+/// alphabetical placement.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOrderContext {
+    /// Display name (lowercased) by packageId for alphabetical tie-breaking inside a tier.
+    names_lower: HashMap<String, String>,
+    /// Forward `must_after` edges for known mods: pkg -> set of packageIds it must load after.
+    forward_after: HashMap<String, HashSet<String>>,
+    /// Forward `must_before` edges for known mods: pkg -> set of packageIds it must load before.
+    forward_before: HashMap<String, HashSet<String>>,
+    /// Reverse index: target -> mods that declare `loadAfter`/`dependencies` on target (so target must load BEFORE them).
+    rev_before: HashMap<String, HashSet<String>>,
+    /// Reverse index: target -> mods that declare `loadBefore` on target (so target must load AFTER them).
+    rev_after: HashMap<String, HashSet<String>>,
+    /// PackageIds that must stay at the very end (`ferny.loadthemlast` `<loadLast>` + bottom performance mods).
+    load_bottom: HashSet<String>,
+    /// Active Core + official DLC packageIds (`ludeon.rimworld*`) that normal mods must load after.
+    core_dlcs: Vec<String>,
+}
+
+impl LoadOrderContext {
+    pub fn build(mods_config: &ModsConfig, local_index: &LocalModIndex) -> Self {
+        let ver = mods_config.major_minor();
+        let load_bottom = load_last_packages(local_index, ver.as_deref());
+        let core_dlcs: Vec<String> = mods_config
+            .active_mods
+            .iter()
+            .filter(|pkg| is_protected_package_id(pkg))
+            .cloned()
+            .collect();
+        let mut ctx = Self {
+            load_bottom,
+            core_dlcs,
+            ..Self::default()
+        };
+        for info in local_index.by_package_id.values() {
+            ctx.register_hints(&info.order_hints());
+        }
+        ctx
+    }
+
+    /// Registers (or updates) one mod's ordering metadata so subsequent insertions
+    /// in the same batch see its forward and reverse constraints.
+    pub fn register_hints(&mut self, hints: &ModOrderHints) {
+        let pkg = hints.package_id.trim().to_ascii_lowercase();
+        if pkg.is_empty() {
+            return;
+        }
+        let name_lower = hints
+            .name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&pkg)
+            .to_ascii_lowercase();
+        self.names_lower.insert(pkg.clone(), name_lower);
+
+        let after_set = self.forward_after.entry(pkg.clone()).or_default();
+        for a in &hints.load_after {
+            let al = a.trim().to_ascii_lowercase();
+            if !al.is_empty() && al != pkg {
+                after_set.insert(al.clone());
+                self.rev_before.entry(al).or_default().insert(pkg.clone());
+            }
+        }
+
+        let before_set = self.forward_before.entry(pkg.clone()).or_default();
+        for b in &hints.load_before {
+            let bl = b.trim().to_ascii_lowercase();
+            if !bl.is_empty() && bl != pkg {
+                before_set.insert(bl.clone());
+                self.rev_after.entry(bl).or_default().insert(pkg.clone());
+            }
+        }
+    }
+
+    fn display_name_lower<'a>(&'a self, pkg: &'a str) -> &'a str {
+        self.names_lower
+            .get(pkg)
+            .map(String::as_str)
+            .unwrap_or(pkg)
+    }
+
+    fn must_after(&self, pkg: &str, extra_after: &[String], extra_before: &[String]) -> HashSet<String> {
+        let mut out: HashSet<String> = HashSet::new();
+        if let Some(s) = self.forward_after.get(pkg) {
+            out.extend(s.iter().cloned());
+        }
+        for a in extra_after {
+            let al = a.trim().to_ascii_lowercase();
+            if !al.is_empty() {
+                out.insert(al);
+            }
+        }
+        if let Some(s) = self.rev_after.get(pkg) {
+            out.extend(s.iter().cloned());
+        }
+
+        // Check if this mod explicitly loads before Core or any official DLC.
+        let loads_before_core = self
+            .forward_before
+            .get(pkg)
+            .is_some_and(|s| s.iter().any(|b| is_protected_package_id(b)))
+            || extra_before
+                .iter()
+                .any(|b| is_protected_package_id(&b.trim().to_ascii_lowercase()))
+            || self
+                .rev_before
+                .get(pkg)
+                .is_some_and(|s| s.iter().any(|b| is_protected_package_id(b)));
+
+        if !is_protected_package_id(pkg) && !loads_before_core {
+            if self.core_dlcs.is_empty() {
+                out.insert("ludeon.rimworld".to_string());
+            } else {
+                for core_pkg in &self.core_dlcs {
+                    out.insert(core_pkg.clone());
+                }
+            }
+        }
+        out.remove(pkg);
+        out
+    }
+
+    fn must_before(
+        &self,
+        pkg: &str,
+        must_after: &HashSet<String>,
+        extra_before: &[String],
+    ) -> HashSet<String> {
+        let mut out: HashSet<String> = HashSet::new();
+        if let Some(s) = self.forward_before.get(pkg) {
+            out.extend(s.iter().cloned());
+        }
+        for b in extra_before {
+            let bl = b.trim().to_ascii_lowercase();
+            if !bl.is_empty() {
+                out.insert(bl);
+            }
+        }
+        if let Some(s) = self.rev_before.get(pkg) {
+            out.extend(s.iter().cloned());
+        }
+
+        // Keep regular mods ahead of `LoadThemLast` / bottom-tier performance mods
+        // unless this mod itself belongs at the bottom or explicitly loads after one.
+        if !self.load_bottom.contains(pkg) {
+            for b in &self.load_bottom {
+                if !must_after.contains(b) {
+                    out.insert(b.clone());
+                }
+            }
+        }
+        out.remove(pkg);
+        out
+    }
+
+    /// Computes longest-path topological depth in one left-to-right pass over the
+    /// current active load order (cycles automatically break along existing order).
+    fn active_depths(&self, active_mods: &[String]) -> HashMap<String, usize> {
+        let mut depths: HashMap<String, usize> = HashMap::with_capacity(active_mods.len());
+        for pkg in active_mods {
+            let mut d = 0usize;
+            let ma = self.must_after(pkg, &[], &[]);
+            for a in &ma {
+                if let Some(&ad) = depths.get(a) {
+                    d = d.max(ad + 1);
+                }
+            }
+            depths.insert(pkg.clone(), d);
+        }
+        depths
+    }
 }
 
 impl ModsConfig {
@@ -171,6 +350,15 @@ impl ModsConfig {
         Ok(())
     }
 
+    /// Extracts `"major.minor"` (e.g. `"1.7"`) from `<version>1.7.5021 rev1365</version>`.
+    pub fn major_minor(&self) -> Option<String> {
+        let first = self.version.split_whitespace().next()?;
+        let mut parts = first.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        Some(format!("{major}.{minor}"))
+    }
+
     pub fn contains(&self, package_id: &str) -> bool {
         let lower = package_id.to_ascii_lowercase();
         self.active_mods.iter().any(|m| m == &lower)
@@ -186,8 +374,99 @@ impl ModsConfig {
         Ok(self.active_mods.len() < before)
     }
 
+    /// Inserts a packageId using full forward + reverse `About.xml` constraints,
+    /// Core/DLC + `LoadThemLast` bounds, and RimWorld's topological-tier alphabetical
+    /// placement, without reordering any existing mod.
+    /// Returns true if inserted, false if already active.
+    pub fn insert_with_context(
+        &mut self,
+        hints: &ModOrderHints,
+        ctx: &mut LoadOrderContext,
+    ) -> bool {
+        let pkg = hints.package_id.trim().to_ascii_lowercase();
+        if pkg.is_empty() || self.contains(&pkg) {
+            return false;
+        }
+
+        let index_map: HashMap<&str, usize> = self
+            .active_mods
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
+
+        let must_after = ctx.must_after(&pkg, &hints.load_after, &hints.load_before);
+        let must_before = ctx.must_before(&pkg, &must_after, &hints.load_before);
+
+        let lo = must_after
+            .iter()
+            .filter_map(|a| index_map.get(a.as_str()).copied())
+            .max()
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+
+        let hi = must_before
+            .iter()
+            .filter_map(|b| index_map.get(b.as_str()).copied())
+            .min()
+            .unwrap_or(self.active_mods.len());
+
+        let insert_at = if lo > hi {
+            // Rare conflicting rules: prefer satisfying `loadAfter`/dependencies (`lo`).
+            lo.min(self.active_mods.len())
+        } else {
+            let depths = ctx.active_depths(&self.active_mods);
+            let my_depth = must_after
+                .iter()
+                .filter_map(|a| depths.get(a).copied())
+                .max()
+                .map(|d| d + 1)
+                .unwrap_or(0);
+            let my_name = hints
+                .name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&pkg)
+                .to_ascii_lowercase();
+
+            // Place alphabetically among existing mods in the same topological tier within `[lo, hi)`.
+            let mut last_same_tier: Option<usize> = None;
+            let mut alpha_slot: Option<usize> = None;
+            let mut first_deeper: Option<usize> = None;
+
+            for i in lo..hi {
+                let other = &self.active_mods[i];
+                let d = depths.get(other).copied().unwrap_or(0);
+                if d == my_depth {
+                    last_same_tier = Some(i);
+                    if alpha_slot.is_none() && ctx.display_name_lower(other) > my_name.as_str() {
+                        alpha_slot = Some(i);
+                    }
+                } else if d > my_depth && first_deeper.is_none() {
+                    first_deeper = Some(i);
+                }
+            }
+
+            if let Some(pos) = alpha_slot {
+                pos
+            } else if let Some(last) = last_same_tier {
+                (last + 1).min(hi)
+            } else if let Some(deeper) = first_deeper {
+                deeper
+            } else {
+                hi
+            }
+        };
+
+        let clamped = insert_at.min(self.active_mods.len());
+        self.active_mods.insert(clamped, pkg);
+        ctx.register_hints(hints);
+        true
+    }
+
     /// Inserts a packageId respecting `loadAfter` and `loadBefore` anchors when present.
     /// Returns true if inserted, false if already active.
+    #[allow(dead_code)]
     pub fn insert_with_anchors(&mut self, hints: &ModOrderHints) -> bool {
         let pkg = hints.package_id.trim().to_ascii_lowercase();
         if pkg.is_empty() || self.contains(&pkg) {
@@ -270,9 +549,11 @@ mod tests {
     #[test]
     fn anchor_insertion_respects_load_after_and_before() {
         let mut cfg = ModsConfig::parse_xml(SAMPLE_XML).unwrap();
+        assert_eq!(cfg.major_minor().as_deref(), Some("1.6"));
 
         assert!(cfg.insert_with_anchors(&ModOrderHints {
             package_id: "Example.AfterCore".into(),
+            name: None,
             load_after: vec!["ludeon.rimworld".into(), "brrainz.harmony".into()],
             load_before: vec![],
         }));
@@ -291,6 +572,7 @@ mod tests {
         // Load before performanceoptimizer
         assert!(cfg.insert_with_anchors(&ModOrderHints {
             package_id: "example.beforeperf".into(),
+            name: None,
             load_after: vec![],
             load_before: vec!["taranchuk.performanceoptimizer".into()],
         }));
@@ -309,10 +591,138 @@ mod tests {
         // No anchors -> appends at end
         assert!(cfg.insert_with_anchors(&ModOrderHints {
             package_id: "example.tail".into(),
+            name: None,
             load_after: vec!["nonexistent.mod".into()],
             load_before: vec![],
         }));
         assert_eq!(cfg.active_mods.last().unwrap(), "example.tail");
+    }
+
+    #[test]
+    fn context_insertion_honors_reverse_constraints_load_last_and_alphabetical_tier() {
+        let mut cfg = ModsConfig {
+            version: "1.7.5021 rev1365".into(),
+            active_mods: vec![
+                "brrainz.harmony".into(),
+                "ludeon.rimworld".into(),
+                "ludeon.rimworld.biotech".into(),
+                "alpha.animals".into(),
+                "zebra.hats".into(),
+                "ferny.betterarchitect".into(),
+                "taranchuk.performanceoptimizer".into(),
+                "vr.missilegirl".into(),
+            ],
+            known_expansions: vec![],
+        };
+
+        let mut ctx = LoadOrderContext {
+            load_bottom: [
+                "taranchuk.performanceoptimizer".to_string(),
+                "vr.missilegirl".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            core_dlcs: vec![
+                "ludeon.rimworld".to_string(),
+                "ludeon.rimworld.biotech".to_string(),
+            ],
+            ..LoadOrderContext::default()
+        };
+        ctx.register_hints(&ModOrderHints {
+            package_id: "brrainz.harmony".into(),
+            name: Some("Harmony".into()),
+            load_after: vec![],
+            load_before: vec!["ludeon.rimworld".into()],
+        });
+        ctx.register_hints(&ModOrderHints {
+            package_id: "alpha.animals".into(),
+            name: Some("Alpha Animals".into()),
+            load_after: vec!["ludeon.rimworld".into()],
+            load_before: vec![],
+        });
+        ctx.register_hints(&ModOrderHints {
+            package_id: "zebra.hats".into(),
+            name: Some("Zebra Hats".into()),
+            load_after: vec!["ludeon.rimworld".into()],
+            load_before: vec![],
+        });
+        // Existing mod `ferny.betterarchitect` declares loadAfter on `ferny.progressionverticality`!
+        ctx.register_hints(&ModOrderHints {
+            package_id: "ferny.betterarchitect".into(),
+            name: Some("Better Architect Menu".into()),
+            load_after: vec!["ludeon.rimworld".into(), "ferny.progressionverticality".into()],
+            load_before: vec![],
+        });
+
+        // 1. Regular mod with no explicit anchors still goes AFTER Biotech, BEFORE bottom mods,
+        //    and alphabetically between "Alpha Animals" and "Zebra Hats"!
+        assert!(cfg.insert_with_context(
+            &ModOrderHints {
+                package_id: "mod.middle".into(),
+                name: Some("Middle Mod".into()),
+                load_after: vec![],
+                load_before: vec![],
+            },
+            &mut ctx
+        ));
+        let pos_alpha = cfg.active_mods.iter().position(|x| x == "alpha.animals").unwrap();
+        let pos_mid = cfg.active_mods.iter().position(|x| x == "mod.middle").unwrap();
+        let pos_zebra = cfg.active_mods.iter().position(|x| x == "zebra.hats").unwrap();
+        assert!(pos_alpha < pos_mid && pos_mid < pos_zebra);
+
+        // 2. Mod referenced by an existing mod's `loadAfter` (`Better Architect Menu`) MUST land before it,
+        //    and before Performance Optimizer / MissileGirl!
+        assert!(cfg.insert_with_context(
+            &ModOrderHints {
+                package_id: "ferny.progressionverticality".into(),
+                name: Some("Progression: Verticality".into()),
+                load_after: vec!["ludeon.rimworld".into()],
+                load_before: vec![],
+            },
+            &mut ctx
+        ));
+        let pos_vert = cfg
+            .active_mods
+            .iter()
+            .position(|x| x == "ferny.progressionverticality")
+            .unwrap();
+        let pos_arch = cfg
+            .active_mods
+            .iter()
+            .position(|x| x == "ferny.betterarchitect")
+            .unwrap();
+        let pos_perf = cfg
+            .active_mods
+            .iter()
+            .position(|x| x == "taranchuk.performanceoptimizer")
+            .unwrap();
+        assert!(pos_vert < pos_arch && pos_arch < pos_perf);
+
+        // 3. Out-of-order batch: dependent added first, then its dependency -> reverse constraint places dependency BEFORE dependent!
+        assert!(cfg.insert_with_context(
+            &ModOrderHints {
+                package_id: "batch.child".into(),
+                name: Some("Aardvark Patch".into()),
+                load_after: vec!["batch.parent".into()],
+                load_before: vec![],
+            },
+            &mut ctx
+        ));
+        assert!(cfg.insert_with_context(
+            &ModOrderHints {
+                package_id: "batch.parent".into(),
+                name: Some("Zeta Library".into()),
+                load_after: vec![],
+                load_before: vec![],
+            },
+            &mut ctx
+        ));
+        let pos_parent = cfg.active_mods.iter().position(|x| x == "batch.parent").unwrap();
+        let pos_child = cfg.active_mods.iter().position(|x| x == "batch.child").unwrap();
+        assert!(pos_parent < pos_child);
+
+        // 4. Bottom-tier `LoadThemLast` mods remain at the very end.
+        assert_eq!(cfg.active_mods.last().unwrap(), "vr.missilegirl");
     }
 
     #[test]

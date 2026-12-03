@@ -22,23 +22,36 @@ fn run_readonly_check() -> anyhow::Result<()> {
     let paths = cfg.resolve_paths();
     let hidden = state_store::HiddenStore::load(&dirs).unwrap_or_default();
     let mods_cfg = mods_config::ModsConfig::load(&paths.mods_config_path)?;
-    let local_index = local_mods::LocalModIndex::scan(&paths);
+    let target_ver = mods_cfg.major_minor();
+    let local_index = local_mods::LocalModIndex::scan_for_version(&paths, target_ver.as_deref());
     let guard = process_guard::RuntimeGuardStatus::probe();
 
     let client = steam_web::SteamWebClient::new()?;
     let raw_upstream = client.fetch_collections_recursive(&cfg.collection_ids)?;
+    let raw_upstream_ids: std::collections::HashSet<u64> = raw_upstream.iter().copied().collect();
     let (live_map, dead_set) = client.fetch_file_details(&raw_upstream)?;
     let upstream_live_ids: std::collections::HashSet<u64> = live_map.keys().copied().collect();
+    let unlisted_installed = dead_set
+        .iter()
+        .filter(|wid| local_index.by_workshop_id.contains_key(wid))
+        .count();
+    let dead_unreachable = dead_set.len().saturating_sub(unlisted_installed);
 
     let snap = diff::compute_snapshot(
         &upstream_live_ids,
-        dead_set.len(),
+        &raw_upstream_ids,
+        dead_unreachable,
         &mods_cfg,
         &local_index,
         &hidden,
         &live_map,
         &dirs.thumbnails_dir,
     );
+    let missing_active = snap
+        .active
+        .iter()
+        .filter(|a| a.source == local_mods::ModSource::Missing)
+        .count();
 
     println!(
         "{} v{} — Read-Only Check",
@@ -51,14 +64,17 @@ fn run_readonly_check() -> anyhow::Result<()> {
         guard.steam_running, guard.rimworld_running, guard.rimsort_running
     );
     println!(
-        "Upstream collections ({}): {} live, {} dead skipped",
+        "Upstream collections ({}): {} total ({} public, {} unlisted on disk, {} dead skipped)",
         cfg.collection_ids.len(),
+        snap.raw_upstream_ids.len(),
         snap.upstream_live_ids.len(),
+        unlisted_installed,
         snap.dead_upstream_count
     );
     println!(
-        "Local state: {} active, {} disabled on disk, {} hidden",
+        "Local state: {} active ({} missing on disk), {} disabled on disk, {} hidden",
         snap.active.len(),
+        missing_active,
         snap.disabled.len(),
         snap.hidden.len()
     );

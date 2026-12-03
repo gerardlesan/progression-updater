@@ -74,6 +74,7 @@ pub struct ActiveModItem {
 #[derive(Debug, Clone, Default)]
 pub struct DiffSnapshot {
     pub upstream_live_ids: HashSet<u64>,
+    pub raw_upstream_ids: HashSet<u64>,
     pub dead_upstream_count: usize,
     pub pending: Vec<PendingChange>,
     pub hidden: Vec<HiddenDisplayItem>,
@@ -196,8 +197,10 @@ impl DiffSnapshot {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_snapshot(
     upstream_live_ids: &HashSet<u64>,
+    raw_upstream_ids: &HashSet<u64>,
     dead_upstream_count: usize,
     mods_config: &ModsConfig,
     local_index: &LocalModIndex,
@@ -261,13 +264,16 @@ pub fn compute_snapshot(
     }
 
     // 2. Removals: Workshop mods that are BOTH on disk AND active in ModsConfig.xml,
-    // and NOT in the upstream collections.
+    // and NOT listed in the upstream collections (`raw_upstream_ids`).
+    // Checking `raw_upstream_ids` (not just `upstream_live_ids`) keeps unlisted or
+    // temporarily hidden collection items from being falsely flagged for removal when
+    // Steam's anonymous Web API returns `result != 1` for them.
     for (wid, local_info) in &local_index.by_workshop_id {
         if !active_pkg_set.contains(&local_info.package_id) {
             // Inactive on-disk Workshop mod -> untouched by Removal diff (lives in Disabled dropdown)
             continue;
         }
-        if upstream_live_ids.contains(wid) {
+        if raw_upstream_ids.contains(wid) || upstream_live_ids.contains(wid) {
             continue;
         }
         if hidden_store.is_hidden(*wid) {
@@ -390,11 +396,12 @@ pub fn compute_snapshot(
             .unwrap_or_else(|| info.name.clone());
         let in_upstream_pack = info
             .workshop_id
-            .is_some_and(|wid| upstream_live_ids.contains(&wid));
+            .is_some_and(|wid| raw_upstream_ids.contains(&wid) || upstream_live_ids.contains(&wid));
         let source_label = match info.source {
             ModSource::Dlc => "DLC",
             ModSource::Local => "Local",
             ModSource::Workshop => "Workshop",
+            ModSource::Missing => "Missing from disk",
         };
         let mut warnings = Vec::new();
         for dep in &info.dependencies {
@@ -435,7 +442,7 @@ pub fn compute_snapshot(
             if is_protected_package_id(pkg) {
                 ModSource::Dlc
             } else {
-                ModSource::Local
+                ModSource::Missing
             }
         });
         let title = meta
@@ -447,11 +454,18 @@ pub fn compute_snapshot(
             .map(|l| l.author.clone())
             .unwrap_or_default();
         let can_disable = !is_protected_package_id(pkg);
-        let in_upstream_pack = workshop_id.is_some_and(|wid| upstream_live_ids.contains(&wid));
+        let in_upstream_pack = workshop_id
+            .is_some_and(|wid| raw_upstream_ids.contains(&wid) || upstream_live_ids.contains(&wid));
         let source_label = match source {
             ModSource::Dlc => "Core / DLC",
             ModSource::Local => "Local",
             ModSource::Workshop => "Workshop",
+            ModSource::Missing => "Missing from disk",
+        };
+        let status_label = if source == ModSource::Missing {
+            "Active (missing)"
+        } else {
+            "Active"
         };
         let mut warnings = Vec::new();
         if let Some(info) = local_info {
@@ -461,6 +475,11 @@ pub fn compute_snapshot(
                     warnings.push(format!("Missing dependency: {dep_label}"));
                 }
             }
+        } else if source == ModSource::Missing {
+            warnings.push(
+                "Listed in ModsConfig.xml, but no mod folder was found on disk. RimWorld skips missing mods until downloaded or disabled."
+                    .to_string(),
+            );
         }
         let preview = build_preview(
             local_info,
@@ -468,7 +487,7 @@ pub fn compute_snapshot(
             workshop_id,
             Some(pkg.clone()),
             source_label,
-            "Active",
+            status_label,
             None,
             warnings,
             thumbnails_dir,
@@ -488,6 +507,7 @@ pub fn compute_snapshot(
 
     DiffSnapshot {
         upstream_live_ids: upstream_live_ids.clone(),
+        raw_upstream_ids: raw_upstream_ids.clone(),
         dead_upstream_count,
         pending,
         hidden,
@@ -601,14 +621,19 @@ mod tests {
         upstream.insert(300); // disabled pack mod (on disk, NOT active) -> must NOT appear in Additions!
         upstream.insert(400); // hidden pack addition
 
+        let mut raw_upstream = upstream.clone();
+        raw_upstream.insert(555); // unlisted mod still in collection (result != 1, so absent from `upstream` live set)
+
         let mods_config = ModsConfig {
             version: "1.6".into(),
             active_mods: vec![
                 "ludeon.rimworld".into(),
                 "pack.kept".into(),
+                "pack.unlisted".into(),
                 "personal.allowtool".into(),
                 "pack.removed".into(),
                 "local.custom".into(),
+                "orphan.missing".into(),
             ],
             known_expansions: vec![],
         };
@@ -617,6 +642,7 @@ mod tests {
         for info in [
             make_local("ludeon.rimworld", "Core", ModSource::Dlc, None, &[]),
             make_local("pack.kept", "Pack Kept", ModSource::Workshop, Some(100), &["pack.removed"]),
+            make_local("pack.unlisted", "Unlisted Pack Mod", ModSource::Workshop, Some(555), &[]),
             make_local("pack.disabled", "Pack Disabled", ModSource::Workshop, Some(300), &[]),
             make_local("personal.allowtool", "Allow Tool", ModSource::Workshop, Some(761), &[]),
             make_local("pack.removed", "Removed Mod", ModSource::Workshop, Some(999), &[]),
@@ -636,6 +662,7 @@ mod tests {
 
         let snap = compute_snapshot(
             &upstream,
+            &raw_upstream,
             2,
             &mods_config,
             &index,
@@ -644,7 +671,9 @@ mod tests {
             Path::new("/tmp"),
         );
 
-        // Pending: only 200 (Add) and 999 (Remove). 300 is disabled on disk, 400 & 761 are hidden, 888 is inactive on disk, local.custom is local!
+        // Pending: only 200 (Add) and 999 (Remove).
+        // 555 is unlisted (absent from `upstream` live set) yet still in `raw_upstream`, so MUST NOT be flagged as a Removal!
+        // 300 is disabled on disk, 400 & 761 are hidden, 888 is inactive on disk, local.custom is local!
         assert_eq!(snap.pending.len(), 2);
         assert_eq!(snap.pending[0].workshop_id, 200);
         assert_eq!(snap.pending[0].kind, ChangeKind::Add);
@@ -662,9 +691,16 @@ mod tests {
         // Hidden contains 400 and 761
         assert_eq!(snap.hidden.len(), 2);
 
-        // Active contains all 5 mods from ModsConfig.xml, Core cannot be disabled
-        assert_eq!(snap.active.len(), 5);
+        // Active contains all 7 mods from ModsConfig.xml, Core cannot be disabled
+        assert_eq!(snap.active.len(), 7);
         assert!(!snap.active[0].can_disable);
         assert!(snap.active[1].can_disable);
+        // Unlisted pack mod keeps its in_upstream_pack badge
+        let unlisted = snap.active.iter().find(|a| a.package_id == "pack.unlisted").unwrap();
+        assert!(unlisted.in_upstream_pack);
+        // Active ModsConfig entry with no files on disk is flagged as Missing (never Local!) with a warning
+        let missing = snap.active.iter().find(|a| a.package_id == "orphan.missing").unwrap();
+        assert_eq!(missing.source, ModSource::Missing);
+        assert!(!missing.preview.warnings.is_empty());
     }
 }

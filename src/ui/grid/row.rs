@@ -1,0 +1,222 @@
+//! One grid row: cells, hover-to-preview, click-to-pin, checkbox with
+//! Shift ranges and drag painting, drag and drop onto tabs, and a flash when
+//! the row has just arrived.
+
+use super::{CHECK_COLUMN_WIDTH, DraggedRows, ROW_HEIGHT, cell};
+use crate::local_mods::ModSource;
+use crate::ui::app::ProgressionApp;
+use crate::ui::preview::{format_bytes, format_date};
+use crate::ui::state::{Column, GridKind, GridRow};
+use crate::ui::theme::{change_icon, flat, icon, metal, palette};
+use crate::ui::widgets::{CheckState, check_box};
+use gpui_kit::component::h_flex;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::time::Duration;
+
+impl ProgressionApp {
+    pub(super) fn render_grid_row(&self, kind: GridKind, pos: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let Some(row) = self.grids.get(kind).visible_row(pos) else {
+            return div().into_any_element();
+        };
+        let key = row.key.clone();
+        let src_idx = row.src_idx;
+        let selection = self.selections.get(kind);
+        let selected = selection.contains(&row.key);
+        let preview_state = self.preview_state(Self::slot_for(kind));
+        let preview_key = self.preview_for(kind, src_idx).map(|pv| pv.key.as_str());
+        let pinned = preview_key.is_some() && preview_state.pinned.as_deref() == preview_key;
+        let shown = preview_key.is_some()
+            && preview_state.shown.as_ref().map(|pv| pv.key.as_str()) == preview_key;
+        let failed = row
+            .workshop_id
+            .filter(|_| kind == GridKind::Delta)
+            .and_then(|wid| self.failed_items.get(&wid))
+            .is_some();
+
+        let base_bg = if pinned {
+            p.wash_pinned
+        } else if selected {
+            p.wash_selected
+        } else {
+            p.wash_hover.opacity(0.0)
+        };
+
+        let mut el = h_flex()
+            .id(ElementId::Name(format!("row-{}-{}", kind.slug(), row.key).into()))
+            .relative()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px_3()
+            .items_center()
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .bg(base_bg)
+            .when(!selected && !pinned, |el| el.hover(|s| s.bg(p.wash_hover)))
+            // The row in the preview pane gets a silver edge.
+            .when(shown, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(p.silver),
+                )
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hover_row(kind, src_idx, cx);
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.click_row(kind, src_idx, cx)))
+            .on_mouse_move(cx.listener({
+                let key = key.clone();
+                move |this, ev: &MouseMoveEvent, _, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && this.selections.get(kind).is_painting()
+                    {
+                        this.paint_check(kind, &key, cx);
+                    }
+                }
+            }))
+            .children(
+                kind.columns()
+                    .iter()
+                    .map(|&column| self.render_cell(column, row, pinned, failed)),
+            )
+            .child(self.render_check_cell(kind, pos, row, selected, cx));
+
+        if kind.draggable() {
+            let payload = DraggedRows {
+                from: kind,
+                grabbed: key.clone(),
+                count: if selected { selection.len() } else { 1 },
+                title: row.title.clone(),
+            };
+            el = el.on_drag(payload, |drag: &DraggedRows, _, _, cx| cx.new(|_| drag.clone()));
+        }
+
+        match self.fx.flash_gen(&key) {
+            Some(generation) => {
+                let base_alpha = base_bg.a;
+                el.with_animation(
+                    ElementId::Name(format!("row-flash-{generation}-{key}").into()),
+                    Animation::new(Duration::from_millis(900)).with_easing(ease_out_quint()),
+                    move |el, t| el.bg(hsla(0.0, 0.0, 1.0, base_alpha + 0.22 * (1.0 - t))),
+                )
+                .into_any_element()
+            }
+            None => el.into_any_element(),
+        }
+    }
+
+    fn render_cell(&self, column: Column, row: &GridRow, pinned: bool, failed: bool) -> Div {
+        let p = palette();
+        let muted_text = |text: String| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(text)
+        };
+        let content: AnyElement = match column {
+            Column::Change => match row.change {
+                Some(kind) => change_icon(kind, px(16.)).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Column::Source => metal(
+                match row.source {
+                    Some(ModSource::Local) => icon::LOCAL,
+                    Some(ModSource::Dlc) => icon::DLC,
+                    _ => icon::WORKSHOP,
+                },
+                px(15.),
+            )
+            .opacity(0.85)
+            .into_any_element(),
+            Column::Pack => {
+                if row.in_pack {
+                    metal(icon::PACK, px(14.)).opacity(0.8).into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+            Column::Title => h_flex()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(if row.settled || row.locked {
+                            p.text_subtle
+                        } else {
+                            p.text
+                        })
+                        .child(row.title.clone()),
+                )
+                .when(row.has_warning, |el| {
+                    el.child(flat(icon::WARNING, px(13.), p.warning))
+                })
+                .when(failed, |el| el.child(flat(icon::WARNING, px(13.), p.danger)))
+                .when(pinned, |el| el.child(metal(icon::PIN, px(13.))))
+                .into_any_element(),
+            Column::Author => muted_text(row.author.clone()).into_any_element(),
+            Column::Size => muted_text(row.size.map(format_bytes).unwrap_or_default())
+                .into_any_element(),
+            Column::Updated => muted_text(row.updated.map(format_date).unwrap_or_default())
+                .into_any_element(),
+            Column::LoadOrder => div()
+                .text_xs()
+                .text_color(p.text_subtle)
+                .child(row.load_order.map(|n| n.to_string()).unwrap_or_default())
+                .into_any_element(),
+            Column::Status => div()
+                .text_xs()
+                .text_color(if row.settled { p.text_subtle } else { p.text_muted })
+                .child(if row.settled { "Settled" } else { "Pending" })
+                .into_any_element(),
+        };
+        cell(column).child(content)
+    }
+
+    fn render_check_cell(
+        &self,
+        kind: GridKind,
+        pos: usize,
+        row: &GridRow,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cell = div()
+            .w(px(CHECK_COLUMN_WIDTH))
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center();
+        if row.locked {
+            return cell.into_any_element();
+        }
+        let state = if selected { CheckState::On } else { CheckState::Off };
+        cell.id(ElementId::Name(format!("check-{}-{}", kind.slug(), row.key).into()))
+            .cursor_pointer()
+            .child(check_box(state, self.fx.toggle_gen(&row.key)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    // Keep the press away from the row's click (pin) and drag handlers.
+                    cx.stop_propagation();
+                    this.press_check(kind, pos, ev.modifiers.shift, cx);
+                }),
+            )
+            .into_any_element()
+    }
+}

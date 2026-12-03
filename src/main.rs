@@ -12,31 +12,8 @@ mod ui;
 
 use app_meta::APP_NAME;
 use gpui_kit::*;
-use std::borrow::Cow;
 use ui::ProgressionApp;
-use ui::theme::apply_dark_pinkish_purple_theme;
-
-const APP_LOGO_SVG: &[u8] = include_bytes!("../assets/progressionupdticon-dark.svg");
-
-/// Composite asset source combining our app logo with GPUI Kit's bundled icons.
-struct AppAssets;
-
-impl AssetSource for AppAssets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "app/logo.svg" {
-            return Ok(Some(Cow::Borrowed(APP_LOGO_SVG)));
-        }
-        gpui_kit::assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_kit::assets::Assets.list(path)?;
-        if "app/logo.svg".starts_with(path) {
-            items.push("app/logo.svg".into());
-        }
-        Ok(items)
-    }
-}
+use ui::theme::{MetalAssets, apply_theme};
 
 fn run_readonly_check() -> anyhow::Result<()> {
     let dirs = config::AppDirs::discover()?;
@@ -117,10 +94,11 @@ fn main() {
     }
 
     gpui_kit::application()
-        .with_assets(AppAssets)
+        .with_assets(MetalAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            apply_dark_pinkish_purple_theme(cx);
+            apply_theme(cx);
+            ui::bind_keys(cx);
 
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(

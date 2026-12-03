@@ -1,0 +1,159 @@
+//! Metallic dark theme: palette, GPUI Kit theme wiring, and the icon set.
+
+mod icons;
+pub(crate) mod palette;
+
+pub use icons::{MetalAssets, flat, glow, logo, metal};
+pub use palette::{
+    chrome_fill, graphite_fill, metal_fill, metal_fill_hover, palette, progress_fill,
+};
+
+use crate::state_store::ChangeKind;
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{App, Img, Pixels, hsla, px};
+
+/// Green plus or red minus with a soft glow: the marker for an addition or a removal.
+pub fn change_icon(kind: ChangeKind, size: Pixels) -> Img {
+    match kind {
+        ChangeKind::Add => glow(icon::ADD, palette::ADD_HEX, size),
+        ChangeKind::Remove => glow(icon::REMOVE, palette::REMOVE_HEX, size),
+    }
+}
+
+/// Lucide icon names used by the interface, in one place so a test can check
+/// they all exist. All are official Lucide 1.43.0 icons (checked byte for byte
+/// against github.com/lucide-icons/lucide at that tag).
+pub mod icon {
+    pub const ADD: &str = "plus";
+    pub const REMOVE: &str = "minus";
+    pub const DELTA: &str = "git-compare-arrows";
+    pub const HIDE: &str = "eye-off";
+    pub const UNHIDE: &str = "eye";
+    pub const DISABLED: &str = "power-off";
+    pub const ENABLE: &str = "power";
+    pub const UNDO: &str = "undo-2";
+    pub const REDO: &str = "redo-2";
+    pub const LIST: &str = "rows-3";
+    pub const RECENT: &str = "clock";
+    pub const ROLLBACK: &str = "rotate-ccw";
+    pub const PLAY: &str = "play";
+    pub const REFRESH: &str = "refresh-cw";
+    pub const SETTINGS: &str = "settings-2";
+    pub const PIN: &str = "pin";
+    pub const EXTERNAL: &str = "external-link";
+    pub const WARNING: &str = "triangle-alert";
+    pub const SIZE: &str = "hard-drive";
+    pub const CALENDAR: &str = "calendar";
+    pub const SUBSCRIBERS: &str = "users";
+    pub const AUTHOR: &str = "user-round";
+    pub const VERSIONS: &str = "tag";
+    pub const ID: &str = "hash";
+    pub const WORKSHOP: &str = "package";
+    pub const LOCAL: &str = "folder-open";
+    pub const DLC: &str = "box";
+    pub const PACK: &str = "layers";
+    pub const SEARCH: &str = "search";
+    pub const CLOSE: &str = "x";
+    pub const CHECK: &str = "check";
+    pub const DASH: &str = "minus";
+    pub const SORT_UP: &str = "chevron-up";
+    pub const SORT_DOWN: &str = "chevron-down";
+    pub const DONE: &str = "circle-check";
+    pub const IMAGE_MISSING: &str = "image-off";
+    pub const DEPENDENCIES: &str = "puzzle";
+    pub const DESCRIPTION: &str = "file-text";
+    pub const SPARKLES: &str = "sparkles";
+}
+
+#[cfg(test)]
+pub(crate) const ICONS_IN_USE: &[&str] = &[
+    icon::ADD,
+    icon::REMOVE,
+    icon::DELTA,
+    icon::HIDE,
+    icon::UNHIDE,
+    icon::DISABLED,
+    icon::ENABLE,
+    icon::UNDO,
+    icon::REDO,
+    icon::LIST,
+    icon::RECENT,
+    icon::ROLLBACK,
+    icon::PLAY,
+    icon::REFRESH,
+    icon::SETTINGS,
+    icon::PIN,
+    icon::EXTERNAL,
+    icon::WARNING,
+    icon::SIZE,
+    icon::CALENDAR,
+    icon::SUBSCRIBERS,
+    icon::AUTHOR,
+    icon::VERSIONS,
+    icon::ID,
+    icon::WORKSHOP,
+    icon::LOCAL,
+    icon::DLC,
+    icon::PACK,
+    icon::SEARCH,
+    icon::CLOSE,
+    icon::CHECK,
+    icon::DASH,
+    icon::SORT_UP,
+    icon::SORT_DOWN,
+    icon::DONE,
+    icon::IMAGE_MISSING,
+    icon::DEPENDENCIES,
+    icon::DESCRIPTION,
+    icon::SPARKLES,
+];
+
+/// Starts from GPUI Kit's bundled dark theme (neutral, white primary) and
+/// tunes it to the metallic palette so kit components (inputs, tooltips,
+/// scrollbars) match the custom views.
+pub fn apply_theme(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    let p = palette();
+    let theme = Theme::global_mut(cx);
+    theme.radius = px(6.);
+    theme.radius_lg = px(10.);
+
+    let c = &mut theme.colors;
+    c.background = p.canvas;
+    c.foreground = p.text;
+    c.border = p.border;
+    c.input = p.border;
+    c.ring = p.border_strong;
+    c.muted = p.surface_raised;
+    c.muted_foreground = p.text_muted;
+    c.popover = p.surface_raised;
+    c.popover_foreground = p.text;
+    c.secondary = p.surface_raised;
+    c.secondary_hover = p.surface_hover;
+    c.secondary_active = p.border;
+    c.secondary_foreground = p.text;
+    c.accent = p.surface_hover;
+    c.accent_foreground = p.text;
+
+    c.primary = p.silver;
+    c.primary_hover = p.silver_hover;
+    c.primary_active = p.silver;
+    c.primary_foreground = p.on_silver;
+    c.button_primary = p.silver;
+    c.button_primary_hover = p.silver_hover;
+    c.button_primary_active = p.silver;
+    c.button_primary_foreground = p.on_silver;
+
+    c.list = p.canvas;
+    c.list_even = p.canvas;
+    c.list_hover = p.wash_hover;
+    c.list_active = p.wash_selected;
+    c.list_active_border = p.border_strong;
+    c.list_head = p.surface;
+
+    c.warning = p.warning;
+    c.danger = p.danger;
+    c.scrollbar = hsla(0.0, 0.0, 0.0, 0.0);
+    c.scrollbar_thumb = hsla(0.0, 0.0, 1.0, 0.14);
+    c.scrollbar_thumb_hover = hsla(0.0, 0.0, 1.0, 0.26);
+}

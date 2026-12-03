@@ -1,0 +1,445 @@
+//! The preview pane: thumbnail, title, properties, dependencies and the
+//! Workshop description of the hovered or pinned mod.
+
+mod bbcode;
+
+use crate::diff::ModPreviewData;
+use crate::process_guard::open_external_url;
+use crate::ui::app::{PreviewSlot, ProgressionApp};
+use crate::ui::theme::{change_icon, flat, icon, metal, palette};
+use crate::ui::widgets::icon_button;
+use bbcode::{BbBlock, parse_bbcode};
+use chrono::{DateTime, Utc};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::time::Duration;
+
+impl ProgressionApp {
+    pub(crate) fn render_preview(&self, slot: PreviewSlot, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let state = self.preview_state(slot);
+        let pane = v_flex()
+            .size_full()
+            .bg(p.surface)
+            .border_l_1()
+            .border_color(p.border_subtle);
+        let Some(data) = state.shown.as_ref() else {
+            return pane.child(render_empty()).into_any_element();
+        };
+        let pinned = state.pinned.is_some();
+        let loading = data
+            .workshop_id
+            .is_some_and(|w| self.loading_meta_wids.contains(&w));
+        let slug = match slot {
+            PreviewSlot::Main => "main",
+            PreviewSlot::Entire => "entire",
+        };
+
+        let content = v_flex()
+            .id(ElementId::Name(format!("preview-scroll-{slug}").into()))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_4()
+            .child(render_banner(data, loading))
+            .child(self.render_title_row(slot, data, pinned, cx))
+            .children(render_warnings(data))
+            .child(render_properties(data))
+            .children(render_dependencies(data))
+            .child(render_description(data, loading))
+            // Content eases in when the previewed mod changes; the pane itself stays put.
+            .with_animation(
+                ElementId::Name(format!("preview-{slug}-{}", data.key).into()),
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(0.45 + 0.55 * t),
+            );
+        pane.child(content).into_any_element()
+    }
+
+    fn render_title_row(
+        &self,
+        slot: PreviewSlot,
+        data: &ModPreviewData,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = palette();
+        let change = data.change_kind;
+        let pin = icon_button(
+            ElementId::Name(format!("preview-pin-{slot:?}").into()),
+            icon::PIN,
+            if pinned {
+                "Unpin preview"
+            } else {
+                "Pin preview (or click a row)"
+            },
+            None,
+            true,
+        )
+        .when(pinned, |el| {
+            el.bg(p.wash_pinned).border_1().border_color(p.border_strong)
+        })
+        .when(!pinned, |el| el.opacity(0.7))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(slot, cx)));
+
+        let workshop = data.workshop_url.clone().map(|url| {
+            icon_button(
+                ElementId::Name(format!("preview-open-{slot:?}").into()),
+                icon::EXTERNAL,
+                "Open on the Steam Workshop",
+                None,
+                true,
+            )
+            .on_click(move |_, _, _| {
+                let _ = open_external_url(&url);
+            })
+        });
+
+        v_flex()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pt_1()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(data.title.clone()),
+                    )
+                    .child(h_flex().gap_0p5().child(pin).children(workshop)),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .when_some(change, |el, kind| el.child(change_icon(kind, px(14.))))
+                    .child(data.status_label.clone())
+                    .child(div().text_color(p.text_subtle).child("·"))
+                    .child(data.source_label.clone()),
+            )
+    }
+}
+
+fn render_empty() -> impl IntoElement {
+    let p = palette();
+    v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_6()
+        .child(metal(icon::SPARKLES, px(28.)).opacity(0.8))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child("Hover a mod to preview it"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_center()
+                .text_color(p.text_muted)
+                .child("Click a row to keep its preview while you look around"),
+        )
+}
+
+fn render_banner(data: &ModPreviewData, loading: bool) -> AnyElement {
+    let p = palette();
+    let frame = div()
+        .w_full()
+        .h(px(172.))
+        .flex_none()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface_raised);
+    match &data.preview_image_path {
+        Some(path) => frame
+            .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None => {
+            let placeholder = frame
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(metal(icon::IMAGE_MISSING, px(22.)).opacity(0.5))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_subtle)
+                        .child(if loading { "Loading preview" } else { "No preview image" }),
+                );
+            if loading {
+                placeholder
+                    .with_animation(
+                        "banner-loading",
+                        Animation::new(Duration::from_millis(1200))
+                            .repeat()
+                            .with_easing(pulsating_between(0.5, 1.0)),
+                        |el, t| el.opacity(t),
+                    )
+                    .into_any_element()
+            } else {
+                placeholder.into_any_element()
+            }
+        }
+    }
+}
+
+fn render_warnings(data: &ModPreviewData) -> Option<impl IntoElement> {
+    if data.warnings.is_empty() {
+        return None;
+    }
+    let p = palette();
+    Some(
+        v_flex()
+            .gap_1p5()
+            .p_3()
+            .rounded(px(8.))
+            .bg(p.warning_wash)
+            .children(data.warnings.iter().map(move |w| {
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(flat(icon::WARNING, px(13.), p.warning).mt(px(2.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.warning)
+                            .child(w.clone()),
+                    )
+            })),
+    )
+}
+
+fn render_properties(data: &ModPreviewData) -> impl IntoElement {
+    let p = palette();
+    let mut props: Vec<(&'static str, &'static str, String)> = Vec::new();
+    if let Some(author) = data.author.as_ref().filter(|a| !a.is_empty()) {
+        props.push((icon::AUTHOR, "Author", author.clone()));
+    }
+    if let Some(size) = data.file_size {
+        props.push((icon::SIZE, "Size", format_bytes(size)));
+    }
+    if let Some(ts) = data.time_updated {
+        props.push((icon::CALENDAR, "Updated", format_date(ts)));
+    }
+    if let Some(subs) = data.subscriptions {
+        props.push((icon::SUBSCRIBERS, "Subscribers", format_compact_count(subs)));
+    }
+    if !data.supported_versions.is_empty() {
+        props.push((icon::VERSIONS, "RimWorld", data.supported_versions.join(", ")));
+    }
+    if let Some(wid) = data.workshop_id {
+        props.push((icon::ID, "Workshop ID", wid.to_string()));
+    }
+    if let Some(pkg) = &data.package_id {
+        props.push((icon::WORKSHOP, "Package", pkg.clone()));
+    }
+    if !data.tags.is_empty() {
+        let tags: Vec<&str> = data.tags.iter().take(6).map(String::as_str).collect();
+        props.push((icon::VERSIONS, "Tags", tags.join(", ")));
+    }
+    v_flex()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border_subtle)
+        .children(props.into_iter().enumerate().map(move |(i, (glyph, label, value))| {
+            h_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
+                .child(metal(glyph, px(13.)).opacity(0.75))
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(p.text_subtle)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.text)
+                        .child(value),
+                )
+        }))
+}
+
+fn section_title(glyph: &'static str, title: &'static str) -> impl IntoElement {
+    let p = palette();
+    h_flex()
+        .gap_1p5()
+        .items_center()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text_muted)
+        .child(metal(glyph, px(12.)).opacity(0.75))
+        .child(title)
+}
+
+fn render_dependencies(data: &ModPreviewData) -> Option<impl IntoElement> {
+    if data.dependencies.is_empty() {
+        return None;
+    }
+    let p = palette();
+    Some(
+        v_flex()
+            .gap_2()
+            .child(section_title(icon::DEPENDENCIES, "Dependencies"))
+            .child(h_flex().flex_wrap().gap_1().children(data.dependencies.iter().map(
+                move |dep| {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(
+                            dep.display_name
+                                .clone()
+                                .unwrap_or_else(|| dep.package_id.clone()),
+                        )
+                },
+            ))),
+    )
+}
+
+fn render_description(data: &ModPreviewData, loading: bool) -> impl IntoElement {
+    let p = palette();
+    let blocks = parse_bbcode(&data.description);
+    let body = if blocks.is_empty() {
+        vec![
+            div()
+                .text_xs()
+                .text_color(p.text_subtle)
+                .child(if loading {
+                    "Fetching the description from the Workshop"
+                } else {
+                    "No description"
+                })
+                .into_any_element(),
+        ]
+    } else {
+        blocks
+            .into_iter()
+            .take(60)
+            .map(|block| match block {
+                BbBlock::Heading(h) => div()
+                    .pt_1()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(h)
+                    .into_any_element(),
+                BbBlock::Paragraph(text) => div()
+                    .text_xs()
+                    .line_height(relative(1.5))
+                    .text_color(p.text_muted)
+                    .child(text)
+                    .into_any_element(),
+                BbBlock::Bullet(text) => h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().mt(px(7.)).size(px(3.)).rounded_full().bg(p.text_subtle))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(p.text_muted)
+                            .child(text),
+                    )
+                    .into_any_element(),
+                BbBlock::Quote(text) => div()
+                    .pl_2()
+                    .border_l_2()
+                    .border_color(p.border_strong)
+                    .text_xs()
+                    .text_color(p.text_subtle)
+                    .child(text)
+                    .into_any_element(),
+                BbBlock::Divider => div()
+                    .h(px(1.))
+                    .w_full()
+                    .my_1()
+                    .bg(p.border_subtle)
+                    .into_any_element(),
+            })
+            .collect()
+    };
+    v_flex()
+        .gap_2()
+        .child(section_title(icon::DESCRIPTION, "Description"))
+        .children(body)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_date(unix_seconds: i64) -> String {
+    DateTime::<Utc>::from_timestamp(unix_seconds, 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_bytes, format_compact_count, format_date};
+
+    #[test]
+    fn formats_sizes_dates_and_counts() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
+        assert_eq!(format_date(0), "1970-01-01");
+        assert_eq!(format_compact_count(15_300), "15.3k");
+    }
+}

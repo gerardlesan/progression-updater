@@ -1,4 +1,4 @@
-use crate::state_store::{BlockKind, ChangeKind, HistoryStore};
+use crate::state_store::{ChangeKind, HistoryStore};
 use crate::sync::SyncActionItem;
 use std::collections::HashSet;
 
@@ -36,13 +36,6 @@ pub fn build_rollback_plan(
     }
 
     actions
-}
-
-pub fn block_kind_label(kind: BlockKind) -> &'static str {
-    match kind {
-        BlockKind::Apply => "Update Applied",
-        BlockKind::Rollback => "Rollback",
-    }
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@ impl HiddenStore {
         self.entries.contains_key(&workshop_id)
     }
 
+    #[cfg(test)]
     pub fn hide(&mut self, workshop_id: u64, title: String, kind: ChangeKind) {
         self.entries.insert(
             workshop_id,
@@ -65,6 +66,11 @@ impl HiddenStore {
 
     pub fn unhide(&mut self, workshop_id: u64) -> Option<HiddenEntry> {
         self.entries.remove(&workshop_id)
+    }
+
+    /// Puts back an entry exactly as it was, keeping its original `hidden_at` (used by undo).
+    pub fn restore(&mut self, entry: HiddenEntry) {
+        self.entries.insert(entry.workshop_id, entry);
     }
 }
 

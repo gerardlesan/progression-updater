@@ -4,13 +4,17 @@ A fast native Linux desktop app (Rust + GPUI Kit) for keeping your RimWorld **Pr
 
 ## Features
 
-- **Live Collection Diff**: Compares the 3 Progression Steam Workshop collections (configurable in Settings) against your active Workshop mods and highlights `+` Additions and `−` Removals.
-- **Fast Multi-Select**: Toggle mods via the right-side checkbox column with click, drag-paint, `Shift+Click` range selection, or **Select All**.
-- **Live Preview Sidebar**: Pass over any mod (or click to pin) to inspect its Workshop thumbnail, formatted description, file size, last update date, dependencies, and warnings.
-- **Hidden & Disabled Dropdowns**: Hide personal mods or unwanted pack additions from the main list and Select All; browse and re-enable any installed-but-inactive mod on disk from the top **Disabled** dropdown.
+![Progression Updater](assets/screenshot.png)
+
+- **Live Collection Diff**: Compares the 3 Progression Steam Workshop collections (configurable in Settings) against your active Workshop mods. Additions show a green plus, removals a red minus.
+- **A real grid**: Title, author, size and update date in sortable columns (click a header).
+- **Delta / Hidden / Disabled tabs**: The pill selector at the top switches views. Select rows and press the toolbar icon to hide, unhide or re-enable them, or drag them onto the Hidden (or Delta) tab. Hidden changes are never part of Apply.
+- **Fast Multi-Select**: Click, drag down the checkbox column, `Shift+Click` for a range, or the header checkbox (`Ctrl+A`) for everything.
+- **Undo**: `Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo hiding, unhiding, disabling and re-enabling.
+- **Live Preview**: Hover any mod (or click its row to pin it) to see its Workshop thumbnail, description, size, update date, versions, dependencies and warnings.
 - **In-Place Apply with Live Progress**: Talks directly to your running Steam client via RimWorld's `libsteam_api.so` with real download progress, automatic `ModsConfig.xml` backups, `loadAfter`/`loadBefore` anchor insertion, and celebratory sparks on completion.
-- **Entire List (Fuzzy Search)**: Browse and fuzzy-search all active mods (~1,500+) in an in-app popup with quick Workshop links and safe **Disable** (Core & DLCs protected).
-- **Recent Additions / Removals**: Roll back an entire Update Block or cherry-pick individual mods right inside the app.
+- **Entire List (Fuzzy Search)**: Browse and fuzzy-search all active mods (~1,500+) in the same grid, and disable a selection (Core & DLCs protected). `Ctrl+F` opens it.
+- **Recent Additions / Removals**: Roll back an entire Update Block or cherry-pick individual mods right inside the app (`Ctrl+E`).
 - **Launch RimWorld**: Launch directly via Steam from the bottom-right button.
 
 ## Building & Installing (Linux)

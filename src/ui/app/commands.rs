@@ -1,0 +1,283 @@
+//! User commands: hide, unhide, disable, re-enable (all undoable), Apply,
+//! rollback, modals, launching the game, and feedback toasts.
+
+use super::{Modal, ProgressionApp};
+use crate::mods_config::ModsConfig;
+use crate::process_guard::launch_rimworld;
+use crate::state_store::HiddenEntry;
+use crate::sync::{SyncActionItem, disable_mods_in_config, reenable_mods_in_config};
+use crate::ui::overlays::build_rollback_plan;
+use crate::ui::state::{GridKind, Toast, Tone, UndoOp};
+use chrono::Utc;
+use gpui_kit::*;
+use std::time::Instant;
+
+impl ProgressionApp {
+    // ─── Undoable selection commands ───
+
+    /// The toolbar's main command for a grid: hide (Delta), unhide (Hidden),
+    /// re-enable (Disabled) or disable (Entire List) the selected rows.
+    pub(crate) fn act_on_selection(&mut self, kind: GridKind, cx: &mut Context<Self>) {
+        let data = self.grids.get(kind);
+        let selection = self.selections.get(kind);
+        let keys: Vec<String> = data
+            .order
+            .iter()
+            .map(|&i| &data.rows[i])
+            .filter(|r| selection.contains(&r.key) && !r.locked)
+            .map(|r| r.key.clone())
+            .collect();
+        self.act_on_keys(kind, keys, cx);
+    }
+
+    pub(crate) fn act_on_keys(&mut self, kind: GridKind, keys: Vec<String>, cx: &mut Context<Self>) {
+        if keys.is_empty() {
+            return;
+        }
+        let op = match kind {
+            GridKind::Delta => UndoOp::Hide(self.hidden_entries_for(&keys)),
+            GridKind::Hidden => UndoOp::Unhide(
+                keys.iter()
+                    .filter_map(|k| k.parse::<u64>().ok())
+                    .filter_map(|wid| self.hidden_store.entries.get(&wid).cloned())
+                    .collect(),
+            ),
+            GridKind::Disabled => UndoOp::Enable(keys),
+            GridKind::Entire => UndoOp::Disable(keys),
+        };
+        match self.run_op(&op) {
+            Ok(()) => {
+                self.show_toast(op.summary(), Tone::Success, true);
+                self.undo.record(op);
+            }
+            Err(err) => self.show_toast(err, Tone::Error, false),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn undo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(op) = self.undo.take_undo() else {
+            return;
+        };
+        let inverse = op.inverse();
+        match self.run_op(&inverse) {
+            Ok(()) => {
+                self.show_toast(format!("Undone: {}", op.summary()), Tone::Info, false);
+                self.undo.undone(op);
+            }
+            Err(err) => {
+                self.undo.undo_failed(op);
+                self.show_toast(format!("Could not undo: {err}"), Tone::Error, false);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn redo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(op) = self.undo.take_redo() else {
+            return;
+        };
+        match self.run_op(&op) {
+            Ok(()) => {
+                self.show_toast(format!("Redone: {}", op.summary()), Tone::Info, false);
+                self.undo.redone(op);
+            }
+            Err(err) => {
+                self.undo.redo_failed(op);
+                self.show_toast(format!("Could not redo: {err}"), Tone::Error, false);
+            }
+        }
+        cx.notify();
+    }
+
+    fn hidden_entries_for(&self, keys: &[String]) -> Vec<HiddenEntry> {
+        let delta = self.grids.get(GridKind::Delta);
+        keys.iter()
+            .filter_map(|k| delta.row_by_key(k))
+            .filter_map(|row| {
+                Some(HiddenEntry {
+                    workshop_id: row.workshop_id?,
+                    title: row.title.clone(),
+                    kind: row.change?,
+                    hidden_at: Utc::now(),
+                })
+            })
+            .collect()
+    }
+
+    /// Runs one operation against the stores, then rebuilds and flashes the
+    /// affected rows wherever they now appear.
+    fn run_op(&mut self, op: &UndoOp) -> Result<(), String> {
+        if self.is_syncing() {
+            return Err("Wait for the running sync to finish".into());
+        }
+        if op.touches_mods_config()
+            && let Some(reason) = self.guard_status.block_reason_for_config()
+        {
+            return Err(reason);
+        }
+        let keys: Vec<String> = match op {
+            UndoOp::Hide(entries) => {
+                for entry in entries {
+                    self.hidden_store.restore(entry.clone());
+                }
+                self.save_hidden()?;
+                wid_keys(entries)
+            }
+            UndoOp::Unhide(entries) => {
+                for entry in entries {
+                    self.hidden_store.unhide(entry.workshop_id);
+                }
+                self.save_hidden()?;
+                wid_keys(entries)
+            }
+            UndoOp::Disable(packages) => {
+                disable_mods_in_config(&self.paths, packages).map_err(|e| format!("{e:#}"))?;
+                self.reload_mods_config();
+                packages.clone()
+            }
+            UndoOp::Enable(packages) => {
+                let hints = packages
+                    .iter()
+                    .map(|pkg| {
+                        self.local_index
+                            .by_package_id
+                            .get(pkg)
+                            .map(|info| info.order_hints())
+                            .ok_or_else(|| format!("Mod files for {pkg} are no longer on disk"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                reenable_mods_in_config(&self.paths, &hints).map_err(|e| format!("{e:#}"))?;
+                self.reload_mods_config();
+                packages.clone()
+            }
+        };
+        self.rebuild_snapshot();
+        self.fx.flash(keys.iter().map(String::as_str));
+        Ok(())
+    }
+
+    fn save_hidden(&self) -> Result<(), String> {
+        self.hidden_store
+            .save(&self.dirs)
+            .map_err(|e| format!("Could not save the hidden list: {e:#}"))
+    }
+
+    fn reload_mods_config(&mut self) {
+        if let Ok(cfg) = ModsConfig::load(&self.paths.mods_config_path) {
+            self.mods_config = Some(cfg);
+        }
+    }
+
+    // ─── Steam sync ───
+
+    pub(crate) fn apply_selected(&mut self, cx: &mut Context<Self>) {
+        if self.is_syncing() {
+            return;
+        }
+        if let Some(reason) = self.guard_status.block_reason_for_sync() {
+            self.show_toast(reason, Tone::Error, false);
+            cx.notify();
+            return;
+        }
+        let selection = self.selections.get(GridKind::Delta);
+        let items: Vec<SyncActionItem> = self
+            .snapshot
+            .pending
+            .iter()
+            .filter(|c| selection.contains(&c.workshop_id.to_string()))
+            .map(|c| SyncActionItem {
+                workshop_id: c.workshop_id,
+                title: c.title.clone(),
+                action: c.kind,
+                source_block_id: None,
+            })
+            .collect();
+        if !items.is_empty() {
+            self.launch_sync_worker(items, false, cx);
+        }
+    }
+
+    pub(crate) fn rollback_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_syncing() {
+            return;
+        }
+        if let Some(reason) = self.guard_status.block_reason_for_sync() {
+            self.show_toast(reason, Tone::Error, false);
+            cx.notify();
+            return;
+        }
+        let items = build_rollback_plan(&self.history_store, &self.history_selected);
+        if items.is_empty() {
+            return;
+        }
+        self.history_selected.clear();
+        self.close_modal(window, cx);
+        self.launch_sync_worker(items, true, cx);
+    }
+
+    pub(crate) fn launch_game(&mut self, cx: &mut Context<Self>) {
+        match launch_rimworld(&self.paths.steam_bin) {
+            Ok(()) => self.show_toast("Launching RimWorld through Steam", Tone::Info, false),
+            Err(e) => self.show_toast(format!("Could not launch RimWorld: {e}"), Tone::Error, false),
+        }
+        cx.notify();
+    }
+
+    // ─── Modals ───
+
+    pub(crate) fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal == modal {
+            return;
+        }
+        self.modal = modal;
+        self.modal_generation += 1;
+        if modal == Modal::EntireList {
+            self.refilter_entire();
+            self.entire_search_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Modal::None;
+        self.end_drag_paint();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings.read(cx) {
+            Ok(config) => {
+                self.config = config;
+                self.paths = self.config.resolve_paths();
+                if let Err(e) = self.config.save(&self.dirs) {
+                    self.show_toast(format!("Could not save settings: {e}"), Tone::Error, false);
+                } else {
+                    self.close_modal(window, cx);
+                    self.show_toast("Settings saved", Tone::Success, false);
+                    self.trigger_refresh(cx);
+                }
+            }
+            Err(message) => self.show_toast(message, Tone::Error, false),
+        }
+        cx.notify();
+    }
+
+    // ─── Feedback ───
+
+    pub(crate) fn show_toast(&mut self, text: impl Into<String>, tone: Tone, undoable: bool) {
+        self.toast = Some(Toast {
+            id: self.fx.next_gen(),
+            text: text.into(),
+            tone,
+            undoable,
+            shown_at: Instant::now(),
+        });
+    }
+}
+
+fn wid_keys(entries: &[HiddenEntry]) -> Vec<String> {
+    entries.iter().map(|e| e.workshop_id.to_string()).collect()
+}

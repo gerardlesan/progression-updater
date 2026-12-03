@@ -233,29 +233,33 @@ where
     })
 }
 
-/// Immediately disables an active mod in `ModsConfig.xml` (keeps files & Steam subscription on disk).
-pub fn disable_mod_in_config(paths: &ResolvedPaths, package_id: &str) -> Result<()> {
+/// Disables active mods in `ModsConfig.xml` in one write (files and Steam subscriptions stay on disk).
+pub fn disable_mods_in_config(paths: &ResolvedPaths, package_ids: &[String]) -> Result<()> {
     let guard = RuntimeGuardStatus::probe();
     if let Some(reason) = guard.block_reason_for_config() {
         bail!("{reason}");
     }
     let mut cfg = ModsConfig::load(&paths.mods_config_path)?;
-    cfg.remove_package(package_id)?;
+    for package_id in package_ids {
+        cfg.remove_package(package_id)?;
+    }
     cfg.save_with_backup(&paths.mods_config_path)?;
     Ok(())
 }
 
-/// Immediately re-enables a disabled on-disk mod into `ModsConfig.xml` using loadAfter/loadBefore anchors.
-pub fn reenable_mod_in_config(
+/// Re-enables disabled on-disk mods into `ModsConfig.xml` in one write, using loadAfter/loadBefore anchors.
+pub fn reenable_mods_in_config(
     paths: &ResolvedPaths,
-    hints: &crate::mods_config::ModOrderHints,
+    hints: &[crate::mods_config::ModOrderHints],
 ) -> Result<()> {
     let guard = RuntimeGuardStatus::probe();
     if let Some(reason) = guard.block_reason_for_config() {
         bail!("{reason}");
     }
     let mut cfg = ModsConfig::load(&paths.mods_config_path)?;
-    cfg.insert_with_anchors(hints);
+    for hint in hints {
+        cfg.insert_with_anchors(hint);
+    }
     cfg.save_with_backup(&paths.mods_config_path)?;
     Ok(())
 }

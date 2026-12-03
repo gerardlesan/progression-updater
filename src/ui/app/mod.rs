@@ -1,0 +1,271 @@
+//! The root view: state, construction, and the top-level layout.
+
+mod commands;
+mod grids;
+mod keys;
+mod workers;
+
+pub use keys::{KEY_CONTEXT, bind_keys};
+pub(crate) use keys::{
+    OpenEntireList, OpenRecent, Redo, Refresh, SelectAll, ShowDelta, ShowDisabled, ShowHidden, Undo,
+};
+
+use crate::config::{AppDirs, Config, ResolvedPaths};
+use crate::diff::{DiffSnapshot, ModPreviewData};
+use crate::local_mods::LocalModIndex;
+use crate::mods_config::ModsConfig;
+use crate::process_guard::RuntimeGuardStatus;
+use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
+use crate::sync::SyncProgress;
+use crate::ui::overlays::SettingsForm;
+use crate::ui::state::{Feedback, GridData, GridKind, Selection, Tab, Toast, UndoStack};
+use crate::ui::theme::palette;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+use workers::WorkerEvent;
+
+/// One value per grid, indexed by [`GridKind`].
+pub(crate) struct PerGrid<T>([T; 4]);
+
+impl<T> PerGrid<T> {
+    fn new(make: impl FnMut(usize) -> T) -> Self {
+        Self(std::array::from_fn(make))
+    }
+
+    fn slot(kind: GridKind) -> usize {
+        match kind {
+            GridKind::Delta => 0,
+            GridKind::Hidden => 1,
+            GridKind::Disabled => 2,
+            GridKind::Entire => 3,
+        }
+    }
+
+    pub(crate) fn get(&self, kind: GridKind) -> &T {
+        &self.0[Self::slot(kind)]
+    }
+
+    pub(crate) fn get_mut(&mut self, kind: GridKind) -> &mut T {
+        &mut self.0[Self::slot(kind)]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Modal {
+    None,
+    EntireList,
+    History,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ApplyState {
+    Idle,
+    Running(SyncProgress),
+    Done { at: Instant, generation: u64 },
+}
+
+/// Which preview pane a hover or pin belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewSlot {
+    Main,
+    Entire,
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewState {
+    pub shown: Option<ModPreviewData>,
+    pub pinned: Option<String>,
+}
+
+pub struct ProgressionApp {
+    // Backend state
+    pub(crate) dirs: AppDirs,
+    pub(crate) config: Config,
+    pub(crate) paths: ResolvedPaths,
+    pub(crate) hidden_store: HiddenStore,
+    pub(crate) history_store: HistoryStore,
+    pub(crate) metadata_cache: MetadataCache,
+    pub(crate) upstream_live_ids: HashSet<u64>,
+    pub(crate) dead_upstream_count: usize,
+    pub(crate) mods_config: Option<ModsConfig>,
+    pub(crate) local_index: LocalModIndex,
+    pub(crate) snapshot: DiffSnapshot,
+    pub(crate) guard_status: RuntimeGuardStatus,
+
+    // Grids
+    pub(crate) tab: Tab,
+    pub(crate) grids: PerGrid<GridData>,
+    pub(crate) selections: PerGrid<Selection>,
+    pub(crate) scrolls: PerGrid<UniformListScrollHandle>,
+    pub(crate) failed_items: HashMap<u64, String>,
+
+    // Previews
+    pub(crate) main_preview: PreviewState,
+    pub(crate) entire_preview: PreviewState,
+    pub(crate) loading_meta_wids: HashSet<u64>,
+    pub(crate) requested_thumb_wids: HashSet<u64>,
+
+    // Overlays
+    pub(crate) modal: Modal,
+    pub(crate) modal_generation: u64,
+    pub(crate) entire_search_input: Entity<InputState>,
+    pub(crate) entire_query: String,
+    pub(crate) history_selected: HashSet<(String, u64)>,
+    pub(crate) settings: SettingsForm,
+    pub(crate) toast: Option<Toast>,
+
+    // Apply, refresh, undo and motion feedback
+    pub(crate) apply_state: ApplyState,
+    pub(crate) is_refreshing: bool,
+    pub(crate) undo: UndoStack,
+    pub(crate) fx: Feedback,
+
+    event_tx: Sender<WorkerEvent>,
+    event_rx: Receiver<WorkerEvent>,
+    pub(crate) focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ProgressionApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let dirs =
+            AppDirs::discover().unwrap_or_else(|_| AppDirs::from_root(&PathBuf::from(".")));
+        let _ = dirs.ensure_all();
+        let config = Config::load(&dirs).unwrap_or_default();
+        let paths = config.resolve_paths();
+
+        let entire_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search by name, author, packageId or Workshop ID")
+        });
+        let settings = SettingsForm::new(&config, &paths, window, cx);
+
+        let subscriptions = vec![cx.subscribe_in(
+            &entire_search_input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.entire_query = input.read(cx).value().to_string();
+                    this.refilter_entire();
+                    cx.notify();
+                }
+            },
+        )];
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let mut app = Self {
+            hidden_store: HiddenStore::load(&dirs).unwrap_or_default(),
+            history_store: HistoryStore::load(&dirs).unwrap_or_default(),
+            metadata_cache: MetadataCache::load(&dirs).unwrap_or_default(),
+            dirs,
+            config,
+            paths,
+            upstream_live_ids: HashSet::new(),
+            dead_upstream_count: 0,
+            mods_config: None,
+            local_index: LocalModIndex::default(),
+            snapshot: DiffSnapshot::default(),
+            guard_status: RuntimeGuardStatus::probe(),
+            tab: Tab::Delta,
+            grids: PerGrid::new(|i| GridData::new(GridKind::ALL[i])),
+            selections: PerGrid::new(|_| Selection::default()),
+            scrolls: PerGrid::new(|_| UniformListScrollHandle::new()),
+            failed_items: HashMap::new(),
+            main_preview: PreviewState::default(),
+            entire_preview: PreviewState::default(),
+            loading_meta_wids: HashSet::new(),
+            requested_thumb_wids: HashSet::new(),
+            modal: Modal::None,
+            modal_generation: 0,
+            entire_search_input,
+            entire_query: String::new(),
+            history_selected: HashSet::new(),
+            settings,
+            toast: None,
+            apply_state: ApplyState::Idle,
+            is_refreshing: false,
+            undo: UndoStack::default(),
+            fx: Feedback::default(),
+            event_tx,
+            event_rx,
+            focus_handle,
+            _subscriptions: subscriptions,
+        };
+
+        app.start_event_pump(cx);
+        app.start_guard_poller(cx);
+        app.trigger_refresh(cx);
+        app
+    }
+
+    pub(crate) fn is_syncing(&self) -> bool {
+        matches!(self.apply_state, ApplyState::Running(_))
+    }
+
+    /// Mod config edits (disable, re-enable) are allowed right now.
+    pub(crate) fn can_edit_config(&self) -> bool {
+        self.guard_status.can_edit_mods_config() && !self.is_syncing()
+    }
+}
+
+impl Render for ProgressionApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        v_flex()
+            .id("progression-root")
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .bg(p.canvas)
+            .text_color(p.text)
+            .map(|el| self.bind_actions(el, cx))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.end_drag_paint()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.modal == Modal::None {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.modal != Modal::None {
+                    this.close_modal(window, cx);
+                }
+            }))
+            .child(self.render_header(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_grid_panel(self.tab.grid(), cx))
+                    .child(
+                        div()
+                            .w(relative(0.28))
+                            .min_w(px(280.))
+                            .max_w(px(380.))
+                            .h_full()
+                            .flex_none()
+                            .child(self.render_preview(PreviewSlot::Main, cx)),
+                    ),
+            )
+            .child(self.render_footer(cx))
+            .children(self.render_toast(cx))
+            .children(self.render_modal(cx))
+    }
+}
+
+use gpui_kit::prelude::FluentBuilder as _;

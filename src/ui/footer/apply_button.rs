@@ -1,0 +1,207 @@
+//! Apply: idle → live progress bar → "Done!" with sparks → idle. The button
+//! changes width on a spring, the fill follows progress on a spring, and a
+//! sheen sweeps across while Steam works.
+
+use super::sparks::render_sparks;
+use crate::ui::app::{ApplyState, ProgressionApp};
+use crate::ui::state::GridKind;
+use crate::ui::theme::{flat, icon, metal_fill, metal_fill_hover, palette, progress_fill};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::time::Duration;
+
+const IDLE_WIDTH: f32 = 150.;
+const RUNNING_WIDTH: f32 = 340.;
+const HEIGHT: f32 = 36.;
+
+fn spring() -> SpringAnimation {
+    SpringAnimation::new(SpringConfig::new(300., 30., 1.))
+}
+
+impl ProgressionApp {
+    pub(super) fn render_apply_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = match self.apply_state {
+            ApplyState::Running(_) => RUNNING_WIDTH,
+            _ => IDLE_WIDTH,
+        };
+        let body = match &self.apply_state {
+            ApplyState::Idle => self.render_apply_idle(cx),
+            ApplyState::Running(progress) => {
+                render_apply_running(progress.fraction, progress.label.clone())
+            }
+            ApplyState::Done { generation, .. } => render_apply_done(*generation),
+        };
+        div()
+            .relative()
+            .h(px(HEIGHT))
+            .flex_none()
+            .child(body)
+            .with_spring("apply-width", spring().to(px(width)), |el, w| el.w(w))
+    }
+
+    fn render_apply_idle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let selected = self.selections.get(GridKind::Delta).len();
+        let blocker = if selected == 0 {
+            Some("Select changes in Delta first")
+        } else if !self.guard_status.can_sync_steam() {
+            Some("Start Steam and close RimWorld first")
+        } else {
+            None
+        };
+        let enabled = blocker.is_none();
+        div()
+            .id("apply")
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .rounded(px(8.))
+            .border_1()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .map(|el| {
+                if enabled {
+                    el.bg(metal_fill())
+                        .border_color(p.silver)
+                        .text_color(p.on_silver)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(metal_fill_hover()))
+                        .active(|s| s.opacity(0.85))
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_selected(cx)))
+                } else {
+                    el.bg(p.surface_raised)
+                        .border_color(p.border)
+                        .text_color(p.text_subtle)
+                }
+            })
+            .child("Apply")
+            .when(selected > 0, |el| {
+                el.child(
+                    div()
+                        .min_w(px(20.))
+                        .h(px(18.))
+                        .px_1p5()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_xs()
+                        .bg(p.on_silver.opacity(if enabled { 0.12 } else { 0.0 }))
+                        .child(selected.to_string()),
+                )
+            })
+            .when_some(blocker, |el, why| {
+                el.tooltip(move |window, cx| Tooltip::new(why).build(window, cx))
+            })
+            .into_any_element()
+    }
+}
+
+fn render_apply_running(fraction: f32, label: String) -> AnyElement {
+    let p = palette();
+    let fraction = fraction.clamp(0.03, 1.0);
+    let percent = (fraction * 100.0).round() as u32;
+    div()
+        .id("apply-running")
+        .relative()
+        .size_full()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(p.surface_raised)
+        .border_1()
+        .border_color(p.border_strong)
+        // Fill
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .bg(progress_fill())
+                .border_r_1()
+                .border_color(p.silver)
+                .with_spring(
+                    "apply-fill",
+                    spring().to(px((RUNNING_WIDTH - 2.0) * fraction)).from(px(0.)),
+                    |el, w| el.w(w),
+                ),
+        )
+        // Sheen sweeping across the track
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(70.))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
+                    linear_color_stop(hsla(0.0, 0.0, 1.0, 0.10), 1.0),
+                ))
+                .with_animation(
+                    "apply-sheen",
+                    Animation::new(Duration::from_millis(1600)).repeat(),
+                    |el, t| el.left(px(-70. + (RUNNING_WIDTH + 70.) * t)),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(p.text)
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{percent}%")),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_apply_done(generation: u64) -> AnyElement {
+    let p = palette();
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .rounded(px(8.))
+        .bg(metal_fill())
+        .border_1()
+        .border_color(p.silver)
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.on_silver)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    ("apply-sparks", generation as usize),
+                    Animation::new(Duration::from_millis(1700)),
+                    |el, t| el.child(render_sparks(t)),
+                ),
+        )
+        .child(
+            flat(icon::CHECK, px(16.), p.on_silver).with_animation(
+                ("apply-check", generation as usize),
+                Animation::new(Duration::from_millis(420)).with_easing(bounce(ease_out_quint())),
+                |svg, t| svg.with_transformation(Transformation::scale(size(t, t))),
+            ),
+        )
+        .child("Done!")
+        .into_any_element()
+}

@@ -2,7 +2,9 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 0.1 - 2026-12-03
+
+Install: download `progressionupdt-0.1-linux-x86_64.sh` and run `bash progressionupdt-0.1-linux-x86_64.sh`. Needs Linux x86_64 with Vulkan, Steam and RimWorld.
 
 ### Added
 - Native Linux GPUI Kit desktop interface with a metallic dark theme: graphite surfaces, white text, a centered silver Apply button and chrome-gradient icons.
@@ -22,3 +24,5 @@ All notable user-facing changes to Progression Updater are documented here.
 - Popups block the window underneath, so the main list cannot be clicked or hovered while one is open.
 - When your mods cannot be read (for example RimWorld is not where expected), the list says why and offers Settings and Try again.
 - Bottom-right **Launch RimWorld** button launching RimWorld directly through Steam, plus live Steam / RimWorld / RimSort runtime guards.
+
+First release.

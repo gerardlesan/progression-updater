@@ -1,1 +1,4 @@
 /target
+
+# Release installers built by package.sh
+/dist

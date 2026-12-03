@@ -6,7 +6,7 @@ All notable user-facing changes to Progression Updater are documented here.
 
 ### Changed
 - Reworked the Apply **"Done!"** completion animation: replaced the reversing `bounce()` curve (which shrank the checkmark back to `0×0` and left `"Done!"` off-center) with a pop-and-settle checkmark, centered non-wrapping layout, smooth fade-in, and one-shot metallic gleam sweep.
-- Sped up Workshop mod removals and permanent deletes from up to ~45s down to ~2–3s by confirming unsubscription settles cleanly (1.5s) and removing the unsubscribed folder directly instead of waiting out Steam's deferred disk cleanup timeout.
+- Pipelined multi-mod installs, removals, and permanent Workshop deletes: subscriptions and unsubscriptions still pace safely so Steam never drops requests, while downloads and uninstall settling now overlap concurrently across the entire batch with live aggregate progress and immediate per-mod checkpoints.
 
 ## 1.0 - 2026-12-03
 

@@ -96,20 +96,12 @@ where
 
     let mut mods_cfg = ModsConfig::load(&paths.mods_config_path)?;
     let target_ver = mods_cfg.major_minor();
-    let has_activations = items
-        .iter()
-        .any(|i| i.action == ChangeKind::Add && i.activate_on_add);
-    let mut order_ctx = if has_activations {
-        let local_index = LocalModIndex::scan_for_version(paths, target_ver.as_deref());
-        LoadOrderContext::build(&mods_cfg, &local_index)
-    } else {
-        LoadOrderContext::default()
-    };
     let mut history = HistoryStore::load(dirs).unwrap_or_default();
     let run_block_id = Uuid::new_v4().to_string();
     let mut backup_path: Option<String> = None;
     let mut succeeded_history: Vec<HistoryItem> = Vec::new();
     let mut failed: HashMap<u64, String> = HashMap::new();
+    let mut fatal_io_error: Option<anyhow::Error> = None;
 
     // Helper: commit ModsConfig.xml atomically, taking a backup once before the first write.
     let mut save_mods_cfg = |cfg: &ModsConfig| -> Result<()> {
@@ -123,116 +115,58 @@ where
         Ok(())
     };
 
-    for (idx, item) in items.iter().enumerate() {
-        let base_frac = idx as f32 / total as f32;
-        let span = 0.88 / total as f32;
+    let mut remove_by_wid: HashMap<u64, &SyncActionItem> = HashMap::new();
+    let mut remove_batch: Vec<(u64, String)> = Vec::new();
+    let mut add_by_wid: HashMap<u64, &SyncActionItem> = HashMap::new();
+    let mut add_batch: Vec<(u64, String)> = Vec::new();
 
+    for item in items {
         match item.action {
-            ChangeKind::Add => {
-                on_progress(SyncProgress {
-                    fraction: (0.05 + base_frac * 0.88).clamp(0.05, 0.93),
-                    label: format!("Subscribing {}/{}: {}", idx + 1, total, item.title),
-                });
-
-                session.subscribe_sequential(item.workshop_id);
-                let _ = session.trigger_download(item.workshop_id);
-
-                let res = session.wait_for_install(
-                    item.workshop_id,
-                    &paths.workshop_content_dir,
-                    Duration::from_secs(180),
-                    |item_frac, bytes| {
-                        let detail = if let Some((got, tot)) = bytes {
-                            format!(
-                                "Downloading {}/{}: {} ({:.1}/{:.1} MB)",
-                                idx + 1,
-                                total,
-                                item.title,
-                                got as f64 / (1024.0 * 1024.0),
-                                tot as f64 / (1024.0 * 1024.0)
-                            )
-                        } else {
-                            format!("Installing {}/{}: {}", idx + 1, total, item.title)
-                        };
-                        on_progress(SyncProgress {
-                            fraction: (0.05 + base_frac * 0.88 + item_frac * span)
-                                .clamp(0.05, 0.93),
-                            label: detail,
-                        });
-                    },
-                );
-
-                match res {
-                    Ok(()) => {
-                        let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
-                        let parsed = parse_mod_folder_for_version(
-                            &mod_dir,
-                            ModSource::Workshop,
-                            Some(item.workshop_id),
-                            target_ver.as_deref(),
-                        );
-                        let pkg = parsed.as_ref().map(|p| p.package_id.clone());
-                        if item.activate_on_add
-                            && let Some(info) = &parsed
-                            && mods_cfg.insert_with_context(&info.order_hints(), &mut order_ctx)
-                        {
-                            save_mods_cfg(&mods_cfg)?;
-                        }
-                        let hist_item = HistoryItem {
-                            workshop_id: item.workshop_id,
-                            package_id: pkg,
-                            title: item.title.clone(),
-                            action: ChangeKind::Add,
-                            rolled_back: false,
-                            rolled_back_at: None,
-                        };
-                        if is_rollback {
-                            if let Some(src_bid) = &item.source_block_id {
-                                history.record_rollback(
-                                    &[(src_bid.clone(), item.workshop_id)],
-                                    vec![hist_item.clone()],
-                                );
-                            }
-                        } else {
-                            history.append_to_block(&run_block_id, BlockKind::Apply, hist_item.clone());
-                        }
-                        history.save(dirs)?;
-                        succeeded_history.push(hist_item);
-                    }
-                    Err(e) => {
-                        failed.insert(item.workshop_id, e.to_string());
-                    }
-                }
-            }
             ChangeKind::Remove => {
-                on_progress(SyncProgress {
-                    fraction: (0.05 + base_frac * 0.88).clamp(0.05, 0.93),
-                    label: format!("Removing {}/{}: {}", idx + 1, total, item.title),
-                });
+                remove_by_wid.insert(item.workshop_id, item);
+                remove_batch.push((item.workshop_id, item.title.clone()));
+            }
+            ChangeKind::Add => {
+                add_by_wid.insert(item.workshop_id, item);
+                add_batch.push((item.workshop_id, item.title.clone()));
+            }
+        }
+    }
 
-                session.unsubscribe_sequential(item.workshop_id);
-                let res = session.wait_for_uninstall(
-                    item.workshop_id,
-                    &paths.workshop_content_dir,
-                    Duration::from_secs(45),
-                );
+    let remove_weight = remove_batch.len() as f32 / total as f32;
+    let add_weight = add_batch.len() as f32 / total as f32;
+
+    // 1. Run all removals first (pipelined) so removed mods are cleared from disk and
+    //    ModsConfig.xml before computing LoadOrderContext for newly added mods.
+    if !remove_batch.is_empty() {
+        session.uninstall_batch(
+            &remove_batch,
+            &paths.workshop_content_dir,
+            Duration::from_secs(45),
+            |batch_frac, label| {
+                let frac = (0.05 + batch_frac * remove_weight * 0.88).clamp(0.05, 0.93);
+                on_progress(SyncProgress { fraction: frac, label });
+            },
+            |wid, res| {
+                let Some(item) = remove_by_wid.get(&wid) else {
+                    return;
+                };
                 match res {
                     Ok(()) => {
-                        // Steam often defers deleting the unsubscribed Workshop folder until
-                        // after the session closes; remove it ourselves so the UI reflects the
-                        // removal immediately without waiting on Steam's background GC.
-                        let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
+                        let mod_dir = paths.workshop_content_dir.join(wid.to_string());
                         if mod_dir.exists() {
                             let _ = std::fs::remove_dir_all(&mod_dir);
                         }
-                        let pkg = removal_pkg_ids.get(&item.workshop_id).cloned();
+                        let pkg = removal_pkg_ids.get(&wid).cloned();
                         if let Some(pkg_id) = &pkg
                             && mods_cfg.remove_package(pkg_id).unwrap_or(false)
+                            && let Err(e) = save_mods_cfg(&mods_cfg)
                         {
-                            save_mods_cfg(&mods_cfg)?;
+                            fatal_io_error = Some(e);
+                            return;
                         }
                         let hist_item = HistoryItem {
-                            workshop_id: item.workshop_id,
+                            workshop_id: wid,
                             package_id: pkg,
                             title: item.title.clone(),
                             action: ChangeKind::Remove,
@@ -242,29 +176,121 @@ where
                         if is_rollback {
                             if let Some(src_bid) = &item.source_block_id {
                                 history.record_rollback(
-                                    &[(src_bid.clone(), item.workshop_id)],
+                                    &[(src_bid.clone(), wid)],
                                     vec![hist_item.clone()],
                                 );
                             }
                         } else {
-                            history.append_to_block(&run_block_id, BlockKind::Apply, hist_item.clone());
+                            history.append_to_block(
+                                &run_block_id,
+                                BlockKind::Apply,
+                                hist_item.clone(),
+                            );
                         }
-                        history.save(dirs)?;
+                        if let Err(e) = history.save(dirs) {
+                            fatal_io_error = Some(e);
+                            return;
+                        }
                         succeeded_history.push(hist_item);
                     }
                     Err(e) => {
-                        failed.insert(item.workshop_id, e.to_string());
+                        failed.insert(wid, e.to_string());
                     }
                 }
-            }
-        }
+            },
+        );
+    }
+
+    if let Some(err) = fatal_io_error {
+        return Err(err);
+    }
+
+    // 2. Run all additions pipelined: subscribe sequentially (~1s apart) while Steam
+    //    downloads all queued mods in parallel, committing each mod as soon as it lands.
+    if !add_batch.is_empty() {
+        let has_activations = add_by_wid.values().any(|i| i.activate_on_add);
+        let mut order_ctx = if has_activations {
+            let local_index = LocalModIndex::scan_for_version(paths, target_ver.as_deref());
+            LoadOrderContext::build(&mods_cfg, &local_index)
+        } else {
+            LoadOrderContext::default()
+        };
+
+        let add_base = 0.05 + remove_weight * 0.88;
+        session.install_batch(
+            &add_batch,
+            &paths.workshop_content_dir,
+            Duration::from_secs(180),
+            |batch_frac, label| {
+                let frac = (add_base + batch_frac * add_weight * 0.88).clamp(0.05, 0.93);
+                on_progress(SyncProgress { fraction: frac, label });
+            },
+            |wid, res| {
+                let Some(item) = add_by_wid.get(&wid) else {
+                    return;
+                };
+                match res {
+                    Ok(()) => {
+                        let mod_dir = paths.workshop_content_dir.join(wid.to_string());
+                        let parsed = parse_mod_folder_for_version(
+                            &mod_dir,
+                            ModSource::Workshop,
+                            Some(wid),
+                            target_ver.as_deref(),
+                        );
+                        let pkg = parsed.as_ref().map(|p| p.package_id.clone());
+                        if item.activate_on_add
+                            && let Some(info) = &parsed
+                            && mods_cfg.insert_with_context(&info.order_hints(), &mut order_ctx)
+                            && let Err(e) = save_mods_cfg(&mods_cfg)
+                        {
+                            fatal_io_error = Some(e);
+                            return;
+                        }
+                        let hist_item = HistoryItem {
+                            workshop_id: wid,
+                            package_id: pkg,
+                            title: item.title.clone(),
+                            action: ChangeKind::Add,
+                            rolled_back: false,
+                            rolled_back_at: None,
+                        };
+                        if is_rollback {
+                            if let Some(src_bid) = &item.source_block_id {
+                                history.record_rollback(
+                                    &[(src_bid.clone(), wid)],
+                                    vec![hist_item.clone()],
+                                );
+                            }
+                        } else {
+                            history.append_to_block(
+                                &run_block_id,
+                                BlockKind::Apply,
+                                hist_item.clone(),
+                            );
+                        }
+                        if let Err(e) = history.save(dirs) {
+                            fatal_io_error = Some(e);
+                            return;
+                        }
+                        succeeded_history.push(hist_item);
+                    }
+                    Err(e) => {
+                        failed.insert(wid, e.to_string());
+                    }
+                }
+            },
+        );
+    }
+
+    if let Some(err) = fatal_io_error {
+        return Err(err);
     }
 
     on_progress(SyncProgress {
         fraction: 0.96,
         label: "Flushing Steam callbacks…".into(),
     });
-    // Explicitly shut down Steam session (includes 3s tail pump).
     drop(session);
 
     on_progress(SyncProgress {
@@ -334,67 +360,103 @@ where
     let delete_block_id = Uuid::new_v4().to_string();
     let mut failed: HashMap<u64, String> = HashMap::new();
     let mut local_errors: Vec<String> = Vec::new();
+    let mut fatal_io_error: Option<anyhow::Error> = None;
 
-    for (idx, target) in targets.iter().enumerate() {
-        let frac = (0.08 + (idx as f32 / total as f32) * 0.84).clamp(0.08, 0.92);
+    let mut ws_by_wid: HashMap<u64, &DeleteTarget> = HashMap::new();
+    let mut ws_batch: Vec<(u64, String)> = Vec::new();
+    let mut local_targets: Vec<&DeleteTarget> = Vec::new();
+    for target in targets {
+        if let Some(wid) = target.workshop_id {
+            ws_by_wid.insert(wid, target);
+            ws_batch.push((wid, target.title.clone()));
+        } else {
+            local_targets.push(target);
+        }
+    }
+
+    // 1. Delete local folders immediately (strictly validated inside local_mods_dir).
+    let local_weight = local_targets.len() as f32 / total as f32;
+    let ws_weight = ws_batch.len() as f32 / total as f32;
+    for (idx, target) in local_targets.iter().enumerate() {
+        let frac = (0.08 + ((idx as f32 / local_targets.len().max(1) as f32) * local_weight) * 0.84)
+            .clamp(0.08, 0.92);
         on_progress(SyncProgress {
             fraction: frac,
-            label: format!("Deleting {}/{}: {}", idx + 1, total, target.title),
+            label: format!("Deleting local {}/{}: {}", idx + 1, total, target.title),
         });
-
-        if let Some(wid) = target.workshop_id {
-            let sess = session.as_ref().expect("Steam session opened for workshop targets");
-            sess.unsubscribe_sequential(wid);
-            let unsub = sess.wait_for_uninstall(
-                wid,
-                &paths.workshop_content_dir,
-                Duration::from_secs(45),
-            );
-            let mod_dir = paths.workshop_content_dir.join(wid.to_string());
-            let disk_res = if mod_dir.exists() {
-                std::fs::remove_dir_all(&mod_dir)
-                    .with_context(|| format!("failed deleting {}", mod_dir.display()))
-            } else {
-                Ok(())
-            };
-            match (unsub, disk_res) {
-                (Ok(()), Ok(())) => {
-                    let hist_item = HistoryItem {
-                        workshop_id: wid,
-                        package_id: Some(target.package_id.clone()),
-                        title: target.title.clone(),
-                        action: ChangeKind::Remove,
-                        rolled_back: false,
-                        rolled_back_at: None,
-                    };
-                    // Persist immediately per mod so a forced kill mid-batch never
-                    // loses an already-deleted mod's Steam ID from Recent.
-                    history.append_to_block(&delete_block_id, BlockKind::Delete, hist_item.clone());
-                    history.save(dirs)?;
-                    deleted_workshop.push(hist_item);
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    failed.insert(wid, e.to_string());
+        let canonical_parent = std::fs::canonicalize(&paths.local_mods_dir).ok();
+        let canonical_target = std::fs::canonicalize(&target.folder_path).ok();
+        match (canonical_parent, canonical_target) {
+            (Some(parent), Some(dir)) if dir.starts_with(&parent) && dir != parent => {
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    local_errors.push(format!("{}: {e}", target.title));
                 }
             }
-        } else {
-            // Local mod: safety-check that folder is strictly inside local_mods_dir
-            let canonical_parent = std::fs::canonicalize(&paths.local_mods_dir).ok();
-            let canonical_target = std::fs::canonicalize(&target.folder_path).ok();
-            match (canonical_parent, canonical_target) {
-                (Some(parent), Some(dir)) if dir.starts_with(&parent) && dir != parent => {
-                    if let Err(e) = std::fs::remove_dir_all(&dir) {
-                        local_errors.push(format!("{}: {e}", target.title));
-                    }
-                }
-                _ => {
-                    local_errors.push(format!(
-                        "{}: refused to delete path outside RimWorld/Mods",
-                        target.title
-                    ));
-                }
+            _ => {
+                local_errors.push(format!(
+                    "{}: refused to delete path outside RimWorld/Mods",
+                    target.title
+                ));
             }
         }
+    }
+
+    // 2. Unsubscribe and delete Workshop mods pipelined in one batch.
+    if !ws_batch.is_empty() {
+        let sess = session
+            .as_ref()
+            .expect("Steam session opened for workshop targets");
+        let ws_base = 0.08 + local_weight * 0.84;
+        sess.uninstall_batch(
+            &ws_batch,
+            &paths.workshop_content_dir,
+            Duration::from_secs(45),
+            |batch_frac, label| {
+                let frac = (ws_base + batch_frac * ws_weight * 0.84).clamp(0.08, 0.92);
+                on_progress(SyncProgress { fraction: frac, label });
+            },
+            |wid, unsub| {
+                let Some(target) = ws_by_wid.get(&wid) else {
+                    return;
+                };
+                let mod_dir = paths.workshop_content_dir.join(wid.to_string());
+                let disk_res = if mod_dir.exists() {
+                    std::fs::remove_dir_all(&mod_dir)
+                        .with_context(|| format!("failed deleting {}", mod_dir.display()))
+                } else {
+                    Ok(())
+                };
+                match (unsub, disk_res) {
+                    (Ok(()), Ok(())) => {
+                        let hist_item = HistoryItem {
+                            workshop_id: wid,
+                            package_id: Some(target.package_id.clone()),
+                            title: target.title.clone(),
+                            action: ChangeKind::Remove,
+                            rolled_back: false,
+                            rolled_back_at: None,
+                        };
+                        history.append_to_block(
+                            &delete_block_id,
+                            BlockKind::Delete,
+                            hist_item.clone(),
+                        );
+                        if let Err(e) = history.save(dirs) {
+                            fatal_io_error = Some(e);
+                            return;
+                        }
+                        deleted_workshop.push(hist_item);
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        failed.insert(wid, e.to_string());
+                    }
+                }
+            },
+        );
+    }
+
+    if let Some(err) = fatal_io_error {
+        return Err(err);
     }
 
     drop(session);

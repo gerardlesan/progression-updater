@@ -242,7 +242,7 @@ impl SteamUgcSession {
         unsafe {
             (self.subscribe_fn)(self.ugc_ptr, workshop_id);
         }
-        self.pump_callbacks(Duration::from_millis(1500));
+        self.pump_callbacks(Duration::from_millis(1000));
     }
 
     pub fn unsubscribe_sequential(&self, workshop_id: u64) {
@@ -278,119 +278,307 @@ impl SteamUgcSession {
         }
     }
 
-    /// Waits for a subscribed Workshop item to finish downloading and appear on disk with About.xml.
-    pub fn wait_for_install<F>(
+    /// Pipelined multi-mod install: subscribes sequentially (~1s callback pump per mod so
+    /// Steam never drops burst requests) and immediately triggers each download so Steam
+    /// overlaps network transfers across the whole batch. Calls `on_item_done` as soon as
+    /// each individual mod lands on disk so callers can commit checkpoints incrementally.
+    pub fn install_batch<P, C>(
         &self,
-        workshop_id: u64,
+        items: &[(u64, String)],
         workshop_content_dir: &Path,
-        timeout: Duration,
-        mut on_progress: F,
-    ) -> Result<()>
-    where
-        F: FnMut(f32, Option<(u64, u64)>),
+        per_item_timeout: Duration,
+        mut on_progress: P,
+        mut on_item_done: C,
+    ) where
+        P: FnMut(f32, String),
+        C: FnMut(u64, Result<()>),
     {
-        let mod_dir = workshop_content_dir.join(workshop_id.to_string());
-        let start = Instant::now();
-        let mut retried_subscribe = false;
+        struct PendingInstall {
+            workshop_id: u64,
+            title: String,
+            queued_at: Instant,
+            last_progress_at: Instant,
+            last_trigger_at: Instant,
+            last_bytes: u64,
+            retried_subscribe: bool,
+        }
 
-        loop {
+        if items.is_empty() {
+            return;
+        }
+        let total = items.len();
+        let mut pending: Vec<PendingInstall> = Vec::with_capacity(total);
+        let mut finished = 0usize;
+
+        let poll_pending = |pending: &mut Vec<PendingInstall>,
+                            finished: &mut usize,
+                            on_item_done: &mut C|
+         -> (f32, Option<String>) {
             self.tick_callbacks();
-            let state = self.item_state(workshop_id);
-            let dl = self.download_info(workshop_id);
+            let mut active_frac_sum = 0.0f32;
+            let mut active_downloads = 0usize;
+            let mut spotlight_dl: Option<(String, u64, u64)> = None;
+            let mut first_installing: Option<String> = None;
 
-            let is_downloading =
-                (state & (ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING)) != 0;
-            let is_installed = (state & ITEM_STATE_INSTALLED) != 0
-                && (state & ITEM_STATE_NEEDS_UPDATE) == 0
-                && !is_downloading;
+            let mut idx = 0;
+            while idx < pending.len() {
+                let wid = pending[idx].workshop_id;
+                let mod_dir = workshop_content_dir.join(wid.to_string());
+                let state = self.item_state(wid);
+                let dl = self.download_info(wid);
 
-            if let Some((got, tot)) = dl {
-                let frac = (got as f32 / tot.max(1) as f32).clamp(0.0, 0.99);
-                on_progress(frac, Some((got, tot)));
-            } else if is_installed {
-                on_progress(0.95, None);
+                let is_downloading =
+                    (state & (ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING)) != 0;
+                let is_installed = (state & ITEM_STATE_INSTALLED) != 0
+                    && (state & ITEM_STATE_NEEDS_UPDATE) == 0
+                    && !is_downloading;
+
+                if find_about_xml(&mod_dir).is_some() && !is_downloading {
+                    let done_item = pending.remove(idx);
+                    *finished += 1;
+                    on_item_done(done_item.workshop_id, Ok(()));
+                    continue;
+                }
+
+                if let Some((got, tot)) = dl {
+                    if got > pending[idx].last_bytes {
+                        pending[idx].last_bytes = got;
+                        pending[idx].last_progress_at = Instant::now();
+                    }
+                    let frac = (got as f32 / tot.max(1) as f32).clamp(0.0, 0.99);
+                    active_frac_sum += frac;
+                    active_downloads += 1;
+                    if spotlight_dl.is_none() {
+                        spotlight_dl = Some((pending[idx].title.clone(), got, tot));
+                    }
+                } else if is_installed {
+                    active_frac_sum += 0.95;
+                    if first_installing.is_none() {
+                        first_installing = Some(pending[idx].title.clone());
+                    }
+                } else if is_downloading {
+                    active_frac_sum += 0.10;
+                    active_downloads += 1;
+                    if first_installing.is_none() {
+                        first_installing = Some(pending[idx].title.clone());
+                    }
+                } else if first_installing.is_none() {
+                    first_installing = Some(pending[idx].title.clone());
+                }
+
+                // Retry once if Steam's initial subscription-list sync dropped a subscribe.
+                if !pending[idx].retried_subscribe
+                    && pending[idx].queued_at.elapsed() > Duration::from_secs(10)
+                    && (state & ITEM_STATE_SUBSCRIBED) == 0
+                {
+                    pending[idx].retried_subscribe = true;
+                    self.subscribe_sequential(wid);
+                    let _ = self.trigger_download(wid);
+                    pending[idx].last_trigger_at = Instant::now();
+                } else if pending[idx].queued_at.elapsed() > Duration::from_secs(4)
+                    && !is_downloading
+                    && (state & ITEM_STATE_INSTALLED) == 0
+                    && pending[idx].last_trigger_at.elapsed() >= Duration::from_secs(4)
+                {
+                    let _ = self.trigger_download(wid);
+                    pending[idx].last_trigger_at = Instant::now();
+                }
+
+                if pending[idx].last_progress_at.elapsed() > per_item_timeout {
+                    let timed_out = pending.remove(idx);
+                    *finished += 1;
+                    on_item_done(
+                        timed_out.workshop_id,
+                        Err(anyhow!(
+                            "timed out waiting for Steam to download Workshop item {} (state=0x{state:x})",
+                            timed_out.workshop_id
+                        )),
+                    );
+                    continue;
+                }
+
+                idx += 1;
             }
 
-            if find_about_xml(&mod_dir).is_some() && !is_downloading {
-                on_progress(1.0, dl);
-                return Ok(());
-            }
+            let overall = ((*finished as f32 + active_frac_sum) / total as f32).clamp(0.0, 1.0);
+            let done_plus = (*finished + 1).min(total);
+            let label = if let Some((title, got, tot)) = spotlight_dl {
+                let extra = if active_downloads > 1 {
+                    format!(" (+{} active)", active_downloads - 1)
+                } else {
+                    String::new()
+                };
+                Some(format!(
+                    "Downloading {done_plus}/{total}: {title} ({:.1}/{:.1} MB){extra}",
+                    got as f64 / (1024.0 * 1024.0),
+                    tot as f64 / (1024.0 * 1024.0)
+                ))
+            } else {
+                first_installing.map(|title| {
+                    let extra = if pending.len() > 1 {
+                        format!(" (+{} queued)", pending.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    format!("Installing {done_plus}/{total}: {title}{extra}")
+                })
+            };
 
-            // If after 10s Steam still doesn't think we're subscribed, retry once.
-            if !retried_subscribe
-                && start.elapsed() > Duration::from_secs(10)
-                && (state & ITEM_STATE_SUBSCRIBED) == 0
-            {
-                retried_subscribe = true;
-                self.subscribe_sequential(workshop_id);
-                let _ = self.trigger_download(workshop_id);
-            } else if start.elapsed() > Duration::from_secs(4)
-                && !is_downloading
-                && (state & ITEM_STATE_INSTALLED) == 0
-            {
-                let _ = self.trigger_download(workshop_id);
-            }
+            (overall, label)
+        };
 
-            if start.elapsed() > timeout {
-                bail!(
-                    "timed out waiting for Steam to download Workshop item {workshop_id} (state=0x{state:x})"
-                );
+        // Phase 1: subscribe sequentially while overlapping downloads of earlier items.
+        for (idx, (wid, title)) in items.iter().enumerate() {
+            let sub_frac =
+                ((finished as f32 + (idx as f32) * 0.15) / total as f32).clamp(0.0, 0.95);
+            on_progress(
+                sub_frac,
+                format!("Subscribing {}/{}: {}", idx + 1, total, title),
+            );
+            self.subscribe_sequential(*wid);
+            let _ = self.trigger_download(*wid);
+            let now = Instant::now();
+            pending.push(PendingInstall {
+                workshop_id: *wid,
+                title: title.clone(),
+                queued_at: now,
+                last_progress_at: now,
+                last_trigger_at: now,
+                last_bytes: 0,
+                retried_subscribe: false,
+            });
+            // Opportunistically commit any earlier item that already finished downloading.
+            let (overall, maybe_label) = poll_pending(&mut pending, &mut finished, &mut on_item_done);
+            if let Some(lbl) = maybe_label {
+                on_progress(overall, lbl);
             }
+        }
 
-            thread::sleep(Duration::from_millis(200));
+        // Phase 2: poll all remaining downloads concurrently until every item finishes or times out.
+        while !pending.is_empty() {
+            let (overall, maybe_label) = poll_pending(&mut pending, &mut finished, &mut on_item_done);
+            if let Some(lbl) = maybe_label {
+                on_progress(overall, lbl);
+            }
+            if !pending.is_empty() {
+                thread::sleep(Duration::from_millis(150));
+            }
         }
     }
 
-    /// Waits for an unsubscribed Workshop item to lose the subscribed flag cleanly.
-    /// Steam often delays deleting the on-disk folder until after the Steamworks session
-    /// closes, so once `!still_subscribed` has held steady for 1.5s (past any initial
-    /// subscription-list sync), we return immediately instead of waiting out the full
-    /// timeout for Steam's background folder garbage-collector.
-    pub fn wait_for_uninstall(
+    /// Pipelined multi-mod uninstall: unsubscribes sequentially (600ms callback pump each)
+    /// and settles all items concurrently once `!still_subscribed` holds steady for 1.5s.
+    pub fn uninstall_batch<P, C>(
         &self,
-        workshop_id: u64,
+        items: &[(u64, String)],
         workshop_content_dir: &Path,
-        timeout: Duration,
-    ) -> Result<()> {
-        let mod_dir = workshop_content_dir.join(workshop_id.to_string());
-        let start = Instant::now();
-        let mut unsubscribed_since: Option<Instant> = None;
-        let mut retried = false;
+        per_item_timeout: Duration,
+        mut on_progress: P,
+        mut on_item_done: C,
+    ) where
+        P: FnMut(f32, String),
+        C: FnMut(u64, Result<()>),
+    {
+        struct PendingUninstall {
+            workshop_id: u64,
+            title: String,
+            started_at: Instant,
+            unsubscribed_since: Option<Instant>,
+            retried: bool,
+        }
 
-        loop {
+        if items.is_empty() {
+            return;
+        }
+        let total = items.len();
+        let mut pending: Vec<PendingUninstall> = Vec::with_capacity(total);
+        let mut finished = 0usize;
+
+        let poll_pending = |pending: &mut Vec<PendingUninstall>,
+                            finished: &mut usize,
+                            on_item_done: &mut C| {
             self.tick_callbacks();
-            let state = self.item_state(workshop_id);
-            let still_subscribed = (state & ITEM_STATE_SUBSCRIBED) != 0;
+            let mut idx = 0;
+            while idx < pending.len() {
+                let wid = pending[idx].workshop_id;
+                let mod_dir = workshop_content_dir.join(wid.to_string());
+                let state = self.item_state(wid);
+                let still_subscribed = (state & ITEM_STATE_SUBSCRIBED) != 0;
 
-            if !still_subscribed {
-                if !mod_dir.exists() {
-                    return Ok(());
-                }
-                let since = *unsubscribed_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(1500) {
-                    return Ok(());
-                }
-            } else {
-                unsubscribed_since = None;
-            }
-
-            // If Steam's initial subscription-list sync raced and re-flipped the item
-            // back to subscribed, retry once after 4s instead of waiting 8s.
-            if !retried && start.elapsed() > Duration::from_secs(4) && still_subscribed {
-                retried = true;
-                self.unsubscribe_sequential(workshop_id);
-            }
-
-            if start.elapsed() > timeout {
                 if !still_subscribed {
-                    return Ok(());
+                    let ready = !mod_dir.exists()
+                        || pending[idx]
+                            .unsubscribed_since
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            >= Duration::from_millis(1500);
+                    if ready {
+                        let done_item = pending.remove(idx);
+                        *finished += 1;
+                        on_item_done(done_item.workshop_id, Ok(()));
+                        continue;
+                    }
+                } else {
+                    pending[idx].unsubscribed_since = None;
                 }
-                bail!(
-                    "timed out waiting for Steam to unsubscribe Workshop item {workshop_id} (state=0x{state:x})"
-                );
-            }
 
-            thread::sleep(Duration::from_millis(150));
+                if !pending[idx].retried
+                    && pending[idx].started_at.elapsed() > Duration::from_secs(4)
+                    && still_subscribed
+                {
+                    pending[idx].retried = true;
+                    self.unsubscribe_sequential(wid);
+                }
+
+                if pending[idx].started_at.elapsed() > per_item_timeout {
+                    let done_item = pending.remove(idx);
+                    *finished += 1;
+                    if !still_subscribed {
+                        on_item_done(done_item.workshop_id, Ok(()));
+                    } else {
+                        on_item_done(
+                            done_item.workshop_id,
+                            Err(anyhow!(
+                                "timed out waiting for Steam to unsubscribe Workshop item {} (state=0x{state:x})",
+                                done_item.workshop_id
+                            )),
+                        );
+                    }
+                    continue;
+                }
+
+                idx += 1;
+            }
+        };
+
+        // Phase 1: unsubscribe sequentially while letting earlier items settle concurrently.
+        for (idx, (wid, title)) in items.iter().enumerate() {
+            on_progress(
+                ((finished as f32 + idx as f32 * 0.4) / total as f32).clamp(0.0, 0.95),
+                format!("Removing {}/{}: {}", idx + 1, total, title),
+            );
+            self.unsubscribe_sequential(*wid);
+            pending.push(PendingUninstall {
+                workshop_id: *wid,
+                title: title.clone(),
+                started_at: Instant::now(),
+                unsubscribed_since: None,
+                retried: false,
+            });
+            poll_pending(&mut pending, &mut finished, &mut on_item_done);
+        }
+
+        // Phase 2: finish settling remaining items together.
+        while !pending.is_empty() {
+            poll_pending(&mut pending, &mut finished, &mut on_item_done);
+            if let Some(first) = pending.first() {
+                let done_plus = (finished + 1).min(total);
+                on_progress(
+                    (finished as f32 / total as f32).clamp(0.0, 0.99),
+                    format!("Finishing removal {done_plus}/{total}: {}", first.title),
+                );
+                thread::sleep(Duration::from_millis(150));
+            }
         }
     }
 }

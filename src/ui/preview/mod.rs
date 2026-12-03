@@ -16,7 +16,7 @@ use gpui_kit::*;
 use std::time::Duration;
 
 impl ProgressionApp {
-    pub(crate) fn render_preview(&self, slot: PreviewSlot, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_preview(&self, slot: PreviewSlot, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let state = self.preview_state(slot);
         let pane = v_flex()
@@ -27,7 +27,6 @@ impl ProgressionApp {
         let Some(data) = state.shown.as_ref() else {
             return pane.child(render_empty()).into_any_element();
         };
-        let pinned = state.pinned.is_some();
         let loading = data
             .workshop_id
             .is_some_and(|w| self.loading_meta_wids.contains(&w));
@@ -44,7 +43,7 @@ impl ProgressionApp {
             .p_4()
             .gap_4()
             .child(render_banner(data, loading))
-            .child(self.render_title_row(slot, data, pinned, cx))
+            .child(self.render_title_row(slot, data))
             .children(render_warnings(data))
             .child(render_properties(data))
             .children(render_dependencies(data))
@@ -58,31 +57,9 @@ impl ProgressionApp {
         pane.child(content).into_any_element()
     }
 
-    fn render_title_row(
-        &self,
-        slot: PreviewSlot,
-        data: &ModPreviewData,
-        pinned: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_title_row(&self, slot: PreviewSlot, data: &ModPreviewData) -> impl IntoElement {
         let p = palette();
         let change = data.change_kind;
-        let pin = icon_button(
-            ElementId::Name(format!("preview-pin-{slot:?}").into()),
-            icon::PIN,
-            if pinned {
-                "Unpin preview"
-            } else {
-                "Pin preview (or click a row)"
-            },
-            None,
-            true,
-        )
-        .when(pinned, |el| {
-            el.bg(p.wash_pinned).border_1().border_color(p.border_strong)
-        })
-        .when(!pinned, |el| el.opacity(0.7))
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(slot, cx)));
 
         let workshop = data.workshop_url.clone().map(|url| {
             icon_button(
@@ -113,7 +90,7 @@ impl ProgressionApp {
                             .text_color(p.text)
                             .child(data.title.clone()),
                     )
-                    .child(h_flex().gap_0p5().child(pin).children(workshop)),
+                    .children(workshop),
             )
             .child(
                 h_flex()
@@ -237,8 +214,8 @@ fn render_properties(data: &ModPreviewData) -> impl IntoElement {
     if let Some(size) = data.file_size {
         props.push((icon::SIZE, "Size", format_bytes(size)));
     }
-    if let Some(ts) = data.time_updated {
-        props.push((icon::CALENDAR, "Updated", format_date(ts)));
+        if let Some(ts) = data.time_updated {
+        props.push((icon::CALENDAR, "Last updated", format_date(ts)));
     }
     if let Some(subs) = data.subscriptions {
         props.push((icon::SUBSCRIBERS, "Subscribers", format_compact_count(subs)));

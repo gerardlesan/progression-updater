@@ -1,14 +1,17 @@
 //! Background threads (Steam Web API, thumbnails, Steam sync) and the event
 //! pump that brings their results back onto the UI thread.
 
-use super::{ApplyState, ProgressionApp};
+use super::{ApplyState, ProgressionApp, RefreshProgress, SyncJobKind};
 use crate::diff::ModPreviewData;
 use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
 use crate::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
 use crate::steam_web::SteamWebClient;
-use crate::sync::{SyncActionItem, SyncOutcome, SyncProgress, execute_sync};
+use crate::sync::{
+    DeleteTarget, SyncActionItem, SyncOutcome, SyncProgress, execute_permanent_delete,
+    execute_sync,
+};
 use crate::ui::state::Tone;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -19,12 +22,13 @@ use std::time::{Duration, Instant};
 pub(crate) const DONE_DURATION: Duration = Duration::from_millis(1900);
 
 pub(crate) enum WorkerEvent {
+    RefreshProgress(RefreshProgress),
     RefreshComplete(Result<RefreshPayload, String>),
     MetaFetched { items: HashMap<u64, WorkshopItemMeta> },
     ThumbnailReady { workshop_id: u64 },
     SyncProgress(SyncProgress),
     SyncFinished {
-        is_rollback: bool,
+        job: SyncJobKind,
         result: Result<SyncOutcome, String>,
     },
 }
@@ -108,8 +112,16 @@ impl ProgressionApp {
         while let Ok(ev) = self.event_rx.try_recv() {
             changed = true;
             match ev {
+                WorkerEvent::RefreshProgress(progress) => {
+                    self.refresh_progress = progress;
+                }
                 WorkerEvent::RefreshComplete(Ok(payload)) => {
                     self.is_refreshing = false;
+                    self.has_confirmed_delta = true;
+                    self.refresh_progress = RefreshProgress {
+                        fraction: 1.0,
+                        label: "Up to date".into(),
+                    };
                     self.refresh_error = None;
                     self.upstream_live_ids = payload.upstream_live_ids;
                     self.dead_upstream_count = payload.dead_upstream_count;
@@ -160,12 +172,9 @@ impl ProgressionApp {
                 WorkerEvent::SyncProgress(progress) => {
                     self.apply_state = ApplyState::Running(progress);
                 }
-                WorkerEvent::SyncFinished {
-                    is_rollback,
-                    result,
-                } => {
+                WorkerEvent::SyncFinished { job, result } => {
                     self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
-                    self.finish_sync(is_rollback, result, cx);
+                    self.finish_sync(job, result, cx);
                 }
             }
         }
@@ -176,7 +185,7 @@ impl ProgressionApp {
 
     fn finish_sync(
         &mut self,
-        is_rollback: bool,
+        job: SyncJobKind,
         result: Result<SyncOutcome, String>,
         cx: &mut Context<Self>,
     ) {
@@ -187,17 +196,35 @@ impl ProgressionApp {
                     tracing::info!("ModsConfig.xml backup saved at {bak}");
                 }
                 self.failed_items = outcome.failed.clone();
-                let verb = if is_rollback { "Rolled back" } else { "Applied" };
+                let verb = match job {
+                    SyncJobKind::Apply => "Applied",
+                    SyncJobKind::Rollback => "Rolled back",
+                    SyncJobKind::Delete => "Deleted",
+                };
                 if outcome.failed.is_empty() {
-                    self.selections.get_mut(GridKind::Delta).clear();
+                    if job == SyncJobKind::Delete {
+                        self.selections.get_mut(GridKind::Disabled).clear();
+                    } else {
+                        self.selections.get_mut(GridKind::Delta).clear();
+                    }
                     let generation = self.fx.next_gen();
                     self.apply_state = ApplyState::Done {
                         at: Instant::now(),
                         generation,
                     };
                     let n = outcome.succeeded.len();
-                    let noun = if n == 1 { "change" } else { "changes" };
-                    self.show_toast(format!("{verb} {n} {noun}"), Tone::Success, false);
+                    let msg = match job {
+                        SyncJobKind::Delete if n > 0 => {
+                            let noun = if n == 1 { "mod" } else { "mods" };
+                            format!("Deleted {n} {noun} from disk (roll back in Recent to re-download)")
+                        }
+                        SyncJobKind::Delete => "Deleted from disk".into(),
+                        _ => {
+                            let noun = if n == 1 { "change" } else { "changes" };
+                            format!("{verb} {n} {noun}")
+                        }
+                    };
+                    self.show_toast(msg, Tone::Success, false);
                 } else {
                     self.apply_state = ApplyState::Idle;
                     // Keep only the failed items checked so a retry is one click.
@@ -230,20 +257,44 @@ impl ProgressionApp {
             return;
         }
         self.is_refreshing = true;
+        self.refresh_progress = RefreshProgress {
+            fraction: 0.05,
+            label: "Reading ModsConfig.xml…".into(),
+        };
         let tx = self.event_tx.clone();
         let paths = self.paths.clone();
         let collection_ids = self.config.collection_ids.clone();
         let existing_cache = self.metadata_cache.items.clone();
 
         thread::spawn(move || {
+            let emit = |fraction: f32, label: String| {
+                let _ = tx.send(WorkerEvent::RefreshProgress(RefreshProgress {
+                    fraction,
+                    label,
+                }));
+            };
             let res = (|| -> anyhow::Result<RefreshPayload> {
+                emit(0.08, "Reading ModsConfig.xml…".into());
                 let mods_config = ModsConfig::load(&paths.mods_config_path)?;
+                emit(0.18, "Scanning installed mods & Workshop manifest…".into());
                 let local_index = LocalModIndex::scan(&paths);
                 let client = SteamWebClient::new()?;
 
+                emit(0.30, "Fetching Steam Workshop collections…".into());
                 let raw_upstream = client.fetch_collections_recursive(&collection_ids)?;
                 // Always validate upstream items so dead (result != 1) entries are dropped.
-                let (live_map, dead_set) = client.fetch_file_details(&raw_upstream)?;
+                let (live_map, dead_set) =
+                    client.fetch_file_details_with_progress(&raw_upstream, |done, total| {
+                        let frac = if total > 0 {
+                            0.34 + 0.56 * (done as f32 / total as f32)
+                        } else {
+                            0.90
+                        };
+                        emit(
+                            frac,
+                            format!("Fetching Workshop metadata ({done}/{total})…"),
+                        );
+                    })?;
                 let upstream_live_ids: HashSet<u64> = live_map.keys().copied().collect();
 
                 // Also fetch metadata for active Workshop mods outside upstream (removal candidates).
@@ -261,12 +312,14 @@ impl ProgressionApp {
                     .collect();
 
                 let mut metadata = live_map;
-                if !extra_removal_ids.is_empty()
-                    && let Ok((extra_live, _)) = client.fetch_file_details(&extra_removal_ids)
-                {
-                    metadata.extend(extra_live);
+                if !extra_removal_ids.is_empty() {
+                    emit(0.93, "Fetching details for local Workshop mods…".into());
+                    if let Ok((extra_live, _)) = client.fetch_file_details(&extra_removal_ids) {
+                        metadata.extend(extra_live);
+                    }
                 }
 
+                emit(0.98, "Computing delta…".into());
                 Ok(RefreshPayload {
                     upstream_live_ids,
                     dead_upstream_count: dead_set.len(),
@@ -331,13 +384,44 @@ impl ProgressionApp {
         let paths = self.paths.clone();
         let dirs = self.dirs.clone();
         let tx = self.event_tx.clone();
+        let job = if is_rollback {
+            SyncJobKind::Rollback
+        } else {
+            SyncJobKind::Apply
+        };
         thread::spawn(move || {
             let tx_progress = tx.clone();
             let res = execute_sync(&paths, &dirs, &items, is_rollback, move |progress| {
                 let _ = tx_progress.send(WorkerEvent::SyncProgress(progress));
             });
             let _ = tx.send(WorkerEvent::SyncFinished {
-                is_rollback,
+                job,
+                result: res.map_err(|e| format!("{e:#}")),
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn launch_delete_worker(
+        &mut self,
+        targets: Vec<DeleteTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        self.failed_items.clear();
+        self.apply_state = ApplyState::Running(SyncProgress {
+            fraction: 0.02,
+            label: "Deleting from disk…".into(),
+        });
+        let paths = self.paths.clone();
+        let dirs = self.dirs.clone();
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let res = execute_permanent_delete(&paths, &dirs, &targets, move |progress| {
+                let _ = tx_progress.send(WorkerEvent::SyncProgress(progress));
+            });
+            let _ = tx.send(WorkerEvent::SyncFinished {
+                job: SyncJobKind::Delete,
                 result: res.map_err(|e| format!("{e:#}")),
             });
         });

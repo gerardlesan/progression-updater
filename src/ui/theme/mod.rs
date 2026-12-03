@@ -77,7 +77,7 @@ pub mod icon {
     pub const PLAY: &str = "play";
     pub const REFRESH: &str = "refresh-cw";
     pub const SETTINGS: &str = "settings-2";
-    pub const PIN: &str = "pin";
+    pub const DELETE: &str = "trash";
     pub const EXTERNAL: &str = "external-link";
     pub const WARNING: &str = "triangle-alert";
     pub const SIZE: &str = "hard-drive";
@@ -120,7 +120,7 @@ pub(crate) const ICONS_IN_USE: &[&str] = &[
     icon::PLAY,
     icon::REFRESH,
     icon::SETTINGS,
-    icon::PIN,
+    icon::DELETE,
     icon::EXTERNAL,
     icon::WARNING,
     icon::SIZE,

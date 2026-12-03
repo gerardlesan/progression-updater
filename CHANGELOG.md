@@ -2,6 +2,28 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## 0.2 - 2026-12-03
+
+Install: download `progressionupdt-0.2-linux-x86_64.sh` and run `bash progressionupdt-0.2-linux-x86_64.sh`. Needs Linux x86_64 with Vulkan, Steam and RimWorld.
+
+### Added
+- Right-click contextual menu on grid rows (auto-selecting the row under the cursor if nothing is selected) to Apply, Hide/Unhide, Disable/Re-enable, or open on Steam Workshop.
+- Permanent deletion from disk in the **Disabled** contextual menu: unsubscribes Workshop mods via Steam, deletes their folder, and records a Recent block with the Steam ID so rolling back downloads them again.
+- Double-clicking a row selects or deselects it directly.
+- Real progress loading bar during startup and refresh instead of placeholder skeleton rows, plus faster 4-way parallel Steam metadata loading.
+
+### Changed
+- Realigned the **Apply** button to the left of the bottom bar alongside **Entire List** and **Recent**, flush with the window content.
+- Removed the pin icon everywhere: pinning a preview is now implicit, and clicking empty space in a grid column clears the pin.
+- Entirely rolled-back update blocks are removed from the **Recent** list once every item in them has been rolled back.
+- Confirmed empty delta now displays **"No delta"** with the Delta icon, only after the live Steam check finishes.
+
+### Fixed
+- Fixed borders clipping and double-drawing during the **Apply** progress fill and **"Done!"** spark animations.
+- Fixed missing **Size** and **Last Updated** values in the main **Delta** list and **Last Updated** in **Entire List** for unlisted/removed Workshop mods and local mods by falling back to Steam's `appworkshop_294100.acf` manifest and disk timestamps.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v0.1...v0.2
+
 ## 0.1 - 2026-12-03
 
 Install: download `progressionupdt-0.1-linux-x86_64.sh` and run `bash progressionupdt-0.1-linux-x86_64.sh`. Needs Linux x86_64 with Vulkan, Steam and RimWorld.

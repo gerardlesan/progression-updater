@@ -141,7 +141,7 @@ impl Column {
             Column::Pack => "Pack",
             Column::Status => "Status",
             Column::Size => "Size",
-            Column::Updated => "Updated",
+            Column::Updated => "Last Updated",
         }
     }
 
@@ -170,7 +170,7 @@ impl Column {
             Column::Pack => Some(56.),
             Column::Status => Some(86.),
             Column::Size => Some(82.),
-            Column::Updated => Some(96.),
+            Column::Updated => Some(108.),
         }
     }
 

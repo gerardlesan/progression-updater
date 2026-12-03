@@ -1,6 +1,6 @@
 [package]
 name = "progressionupdt"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "RimWorld Progression Steam Workshop modpack updater with GPUI Kit"
 

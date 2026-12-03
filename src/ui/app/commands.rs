@@ -2,10 +2,13 @@
 //! rollback, modals, launching the game, and feedback toasts.
 
 use super::{Modal, ProgressionApp};
+use crate::app_meta::is_protected_package_id;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::launch_rimworld;
 use crate::state_store::HiddenEntry;
-use crate::sync::{SyncActionItem, disable_mods_in_config, reenable_mods_in_config};
+use crate::sync::{
+    DeleteTarget, SyncActionItem, disable_mods_in_config, reenable_mods_in_config,
+};
 use crate::ui::overlays::build_rollback_plan;
 use crate::ui::state::{GridKind, Toast, Tone, UndoOp};
 use chrono::Utc;
@@ -191,11 +194,91 @@ impl ProgressionApp {
                 title: c.title.clone(),
                 action: c.kind,
                 source_block_id: None,
+                activate_on_add: true,
             })
             .collect();
         if !items.is_empty() {
             self.launch_sync_worker(items, false, cx);
         }
+    }
+
+    /// Disables any currently active, non-protected mods among the selection in
+    /// Delta or Hidden (e.g. pending removals that are installed and active).
+    pub(crate) fn disable_selected_in_grid(&mut self, kind: GridKind, cx: &mut Context<Self>) {
+        let packages = self.disableable_packages_in_selection(kind);
+        if packages.is_empty() {
+            self.show_toast("None of the selected mods are currently active", Tone::Info, false);
+            cx.notify();
+            return;
+        }
+        let op = UndoOp::Disable(packages);
+        match self.run_op(&op) {
+            Ok(()) => {
+                self.show_toast(op.summary(), Tone::Success, true);
+                self.undo.record(op);
+            }
+            Err(err) => self.show_toast(err, Tone::Error, false),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn disableable_packages_in_selection(&self, kind: GridKind) -> Vec<String> {
+        let Some(mods_cfg) = &self.mods_config else {
+            return Vec::new();
+        };
+        let data = self.grids.get(kind);
+        let selection = self.selections.get(kind);
+        data.order
+            .iter()
+            .map(|&i| &data.rows[i])
+            .filter(|r| selection.contains(&r.key) && !r.locked)
+            .filter_map(|r| r.package_id.as_ref())
+            .filter(|pkg| !is_protected_package_id(pkg) && mods_cfg.contains(pkg))
+            .cloned()
+            .collect()
+    }
+
+    /// Permanently deletes the selected disabled mods from disk. Workshop mods
+    /// are unsubscribed via Steam and recorded as a Recent block so rolling
+    /// back downloads them again.
+    pub(crate) fn permanently_delete_selected_disabled(&mut self, cx: &mut Context<Self>) {
+        if self.is_syncing() {
+            return;
+        }
+        let data = self.grids.get(GridKind::Disabled);
+        let selection = self.selections.get(GridKind::Disabled);
+        let targets: Vec<DeleteTarget> = data
+            .order
+            .iter()
+            .map(|&i| &data.rows[i])
+            .filter(|r| selection.contains(&r.key))
+            .filter_map(|r| {
+                let pkg = r.package_id.as_ref()?;
+                let local = self.local_index.by_package_id.get(pkg)?;
+                Some(DeleteTarget {
+                    package_id: pkg.clone(),
+                    title: r.title.clone(),
+                    workshop_id: local.workshop_id,
+                    folder_path: local.folder_path.clone(),
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let needs_steam = targets.iter().any(|t| t.workshop_id.is_some());
+        if needs_steam {
+            if let Some(reason) = self.guard_status.block_reason_for_sync() {
+                self.show_toast(reason, Tone::Error, false);
+                cx.notify();
+                return;
+            }
+        } else if let Some(reason) = self.guard_status.block_reason_for_config() {
+            self.show_toast(reason, Tone::Error, false);
+            cx.notify();
+            return;
+        }
+        self.launch_delete_worker(targets, cx);
     }
 
     pub(crate) fn rollback_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,6 +310,7 @@ impl ProgressionApp {
     // ─── Modals ───
 
     pub(crate) fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if self.modal == modal {
             return;
         }
@@ -241,6 +325,7 @@ impl ProgressionApp {
     }
 
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.modal = Modal::None;
         self.end_drag_paint();
         self.focus_handle.focus(window, cx);

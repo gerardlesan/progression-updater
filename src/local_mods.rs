@@ -35,7 +35,10 @@ pub struct LocalModInfo {
     pub load_before: Vec<String>,
     pub source: ModSource,
     pub workshop_id: Option<u64>,
+    pub folder_path: PathBuf,
     pub preview_image_path: Option<PathBuf>,
+    pub disk_size: Option<u64>,
+    pub disk_time_updated: Option<i64>,
 }
 
 impl LocalModInfo {
@@ -58,6 +61,13 @@ pub struct LocalModIndex {
 impl LocalModIndex {
     pub fn scan(paths: &ResolvedPaths) -> Self {
         let mut index = Self::default();
+        let acf_meta = paths
+            .workshop_content_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|w| w.join(format!("appworkshop_{}.acf", crate::app_meta::RIMWORLD_APP_ID)))
+            .map(|p| parse_appworkshop_acf(&p))
+            .unwrap_or_default();
 
         // 1. Official Data/ (Core + DLCs)
         if paths.rimworld_data_dir.is_dir() {
@@ -71,7 +81,8 @@ impl LocalModIndex {
         // 2. Local RimWorld/Mods/
         if paths.local_mods_dir.is_dir() {
             for entry in read_dir_sorted(&paths.local_mods_dir) {
-                if let Some(info) = parse_mod_folder(&entry, ModSource::Local, None) {
+                if let Some(mut info) = parse_mod_folder(&entry, ModSource::Local, None) {
+                    info.disk_size = dir_size_bytes(&entry);
                     index.insert(info);
                 }
             }
@@ -86,7 +97,15 @@ impl LocalModIndex {
                 let Ok(wid) = name.parse::<u64>() else {
                     continue;
                 };
-                if let Some(info) = parse_mod_folder(&entry, ModSource::Workshop, Some(wid)) {
+                if let Some(mut info) = parse_mod_folder(&entry, ModSource::Workshop, Some(wid)) {
+                    if let Some(acf) = acf_meta.get(&wid) {
+                        if acf.size > 0 {
+                            info.disk_size = Some(acf.size);
+                        }
+                        if acf.time_updated > 0 {
+                            info.disk_time_updated = Some(acf.time_updated);
+                        }
+                    }
                     index.insert(info);
                 }
             }
@@ -163,7 +182,131 @@ pub fn parse_mod_folder(
     let raw = fs::read_to_string(&about_path).ok()?;
     let mut info = parse_about_xml(&raw, source, workshop_id, mod_dir).ok()?;
     info.preview_image_path = find_preview_image(mod_dir);
+    info.disk_time_updated = file_mtime_unix(&about_path).or_else(|| file_mtime_unix(mod_dir));
     Some(info)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AcfItemInfo {
+    pub size: u64,
+    pub time_updated: i64,
+}
+
+/// Parses Steam's `appworkshop_<appid>.acf` (VDF format) for installed Workshop item
+/// sizes and `timeupdated` timestamps, so even unlisted/deleted (`result == 9`) mods
+/// display real Size and Last Updated values.
+pub fn parse_appworkshop_acf(path: &Path) -> HashMap<u64, AcfItemInfo> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    parse_appworkshop_acf_str(&raw)
+}
+
+pub fn parse_appworkshop_acf_str(raw: &str) -> HashMap<u64, AcfItemInfo> {
+    let mut map: HashMap<u64, AcfItemInfo> = HashMap::new();
+    let mut section_stack: Vec<String> = Vec::new();
+    let mut pending_key: Option<String> = None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "{" {
+            let key = pending_key.take().unwrap_or_default();
+            section_stack.push(key);
+            continue;
+        }
+        if line == "}" {
+            section_stack.pop();
+            pending_key = None;
+            continue;
+        }
+        let tokens = parse_vdf_quoted_tokens(line);
+        if tokens.len() == 1 {
+            pending_key = Some(tokens[0].clone());
+        } else if tokens.len() >= 2 {
+            pending_key = None;
+            // Inside WorkshopItemsInstalled -> <wid> or WorkshopItemDetails -> <wid>
+            if section_stack.len() >= 3 {
+                let parent = section_stack[section_stack.len() - 2].as_str();
+                let wid_str = section_stack[section_stack.len() - 1].as_str();
+                if matches!(parent, "WorkshopItemsInstalled" | "WorkshopItemDetails")
+                    && let Ok(wid) = wid_str.parse::<u64>()
+                {
+                    let entry = map.entry(wid).or_default();
+                    let k = tokens[0].as_str();
+                    let v = tokens[1].as_str();
+                    if k.eq_ignore_ascii_case("size")
+                        && let Ok(sz) = v.parse::<u64>()
+                        && sz > 0
+                    {
+                        entry.size = sz;
+                    } else if (k.eq_ignore_ascii_case("timeupdated")
+                        || k.eq_ignore_ascii_case("latest_timeupdated"))
+                        && let Ok(ts) = v.parse::<i64>()
+                        && ts > 0
+                        && entry.time_updated == 0
+                    {
+                        entry.time_updated = ts;
+                    }
+                }
+            }
+        }
+    }
+
+    map
+}
+
+fn parse_vdf_quoted_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut tok = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        tok.push(esc);
+                    }
+                } else if ch == '"' {
+                    break;
+                } else {
+                    tok.push(ch);
+                }
+            }
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn file_mtime_unix(path: &Path) -> Option<i64> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_secs() as i64)
+}
+
+fn dir_size_bytes(dir: &Path) -> Option<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    (total > 0).then_some(total)
 }
 
 pub fn parse_about_xml(
@@ -318,7 +461,10 @@ pub fn parse_about_xml(
         load_before,
         source,
         workshop_id,
+        folder_path: folder_path.to_path_buf(),
         preview_image_path: None,
+        disk_size: None,
+        disk_time_updated: None,
     })
 }
 
@@ -403,5 +549,35 @@ mod tests {
         let info = parse_mod_folder(&mod_dir, ModSource::Workshop, Some(12345)).unwrap();
         assert_eq!(info.package_id, "test.lower");
         assert_eq!(info.name, "Lower Mod");
+    }
+
+    #[test]
+    fn parses_appworkshop_acf_size_and_timeupdated() {
+        let acf = r#"
+"AppWorkshop"
+{
+	"appid"		"294100"
+	"WorkshopItemsInstalled"
+	{
+		"2920418046"
+		{
+			"size"		"402654"
+			"timeupdated"		"1674145427"
+			"manifest"		"899060495019657045"
+		}
+	}
+	"WorkshopItemDetails"
+	{
+		"3798550391"
+		{
+			"timeupdated"		"1740000000"
+		}
+	}
+}
+"#;
+        let parsed = parse_appworkshop_acf_str(acf);
+        assert_eq!(parsed[&2920418046].size, 402654);
+        assert_eq!(parsed[&2920418046].time_updated, 1674145427);
+        assert_eq!(parsed[&3798550391].time_updated, 1740000000);
     }
 }

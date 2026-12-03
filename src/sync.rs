@@ -15,6 +15,17 @@ pub struct SyncActionItem {
     pub action: ChangeKind,
     /// If part of a rollback, remembers which history block this item came from.
     pub source_block_id: Option<String>,
+    /// Whether `ChangeKind::Add` should also insert the mod into `ModsConfig.xml`.
+    /// False when rolling back a permanently deleted disabled mod so it returns to Disabled.
+    pub activate_on_add: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteTarget {
+    pub package_id: String,
+    pub title: String,
+    pub workshop_id: Option<u64>,
+    pub folder_path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +91,7 @@ where
     let session = SteamUgcSession::open(&paths.steam_api_so_path)
         .context("could not initialize Steamworks UGC session")?;
 
-    let mut succeeded_adds: Vec<(u64, String)> = Vec::new();
+    let mut succeeded_adds: Vec<(u64, String, bool)> = Vec::new();
     let mut succeeded_removes: Vec<(u64, String, Option<String>)> = Vec::new();
     let mut failed: HashMap<u64, String> = HashMap::new();
 
@@ -124,7 +135,11 @@ where
                 );
 
                 match res {
-                    Ok(()) => succeeded_adds.push((item.workshop_id, item.title.clone())),
+                    Ok(()) => succeeded_adds.push((
+                        item.workshop_id,
+                        item.title.clone(),
+                        item.activate_on_add,
+                    )),
                     Err(e) => {
                         failed.insert(item.workshop_id, e.to_string());
                     }
@@ -167,11 +182,14 @@ where
     let mut backup_path: Option<String> = None;
 
     if !succeeded_adds.is_empty() || !succeeded_removes.is_empty() {
+        let mut mods_cfg_dirty = false;
         let mut mods_cfg = ModsConfig::load(&paths.mods_config_path)?;
 
         for (wid, title, pkg_opt) in &succeeded_removes {
             if let Some(pkg) = pkg_opt {
-                let _ = mods_cfg.remove_package(pkg);
+                if mods_cfg.remove_package(pkg).unwrap_or(false) {
+                    mods_cfg_dirty = true;
+                }
             }
             succeeded_history.push(HistoryItem {
                 workshop_id: *wid,
@@ -183,12 +201,15 @@ where
             });
         }
 
-        for (wid, title) in &succeeded_adds {
+        for (wid, title, activate) in &succeeded_adds {
             let mod_dir = paths.workshop_content_dir.join(wid.to_string());
             let parsed = parse_mod_folder(&mod_dir, ModSource::Workshop, Some(*wid));
             let pkg = parsed.as_ref().map(|p| p.package_id.clone());
-            if let Some(info) = &parsed {
-                mods_cfg.insert_with_anchors(&info.order_hints());
+            if *activate
+                && let Some(info) = &parsed
+                && mods_cfg.insert_with_anchors(&info.order_hints())
+            {
+                mods_cfg_dirty = true;
             }
             succeeded_history.push(HistoryItem {
                 workshop_id: *wid,
@@ -200,9 +221,11 @@ where
             });
         }
 
-        backup_path = mods_cfg
-            .save_with_backup(&paths.mods_config_path)?
-            .map(|p| p.display().to_string());
+        if mods_cfg_dirty {
+            backup_path = mods_cfg
+                .save_with_backup(&paths.mods_config_path)?
+                .map(|p| p.display().to_string());
+        }
 
         let mut history = HistoryStore::load(dirs).unwrap_or_default();
         if is_rollback {
@@ -230,6 +253,141 @@ where
         succeeded: succeeded_history,
         failed,
         backup_path,
+    })
+}
+
+/// Permanently deletes disabled mods from disk.
+/// Workshop mods are unsubscribed via Steamworks, removed from disk, and recorded
+/// as a `BlockKind::Delete` block in Recent history with their Steam Workshop ID
+/// so rolling back downloads them again.
+pub fn execute_permanent_delete<F>(
+    paths: &ResolvedPaths,
+    dirs: &AppDirs,
+    targets: &[DeleteTarget],
+    mut on_progress: F,
+) -> Result<SyncOutcome>
+where
+    F: FnMut(SyncProgress),
+{
+    if targets.is_empty() {
+        return Ok(SyncOutcome {
+            succeeded: Vec::new(),
+            failed: HashMap::new(),
+            backup_path: None,
+        });
+    }
+
+    let guard = RuntimeGuardStatus::probe();
+    let has_workshop = targets.iter().any(|t| t.workshop_id.is_some());
+    if has_workshop {
+        if let Some(reason) = guard.block_reason_for_sync() {
+            bail!("{reason}");
+        }
+    } else if let Some(reason) = guard.block_reason_for_config() {
+        bail!("{reason}");
+    }
+
+    let total = targets.len();
+    on_progress(SyncProgress {
+        fraction: 0.05,
+        label: "Preparing permanent deletion…".into(),
+    });
+
+    let session = if has_workshop {
+        Some(
+            SteamUgcSession::open(&paths.steam_api_so_path)
+                .context("could not initialize Steamworks UGC session")?,
+        )
+    } else {
+        None
+    };
+
+    let mut deleted_workshop: Vec<HistoryItem> = Vec::new();
+    let mut failed: HashMap<u64, String> = HashMap::new();
+    let mut local_errors: Vec<String> = Vec::new();
+
+    for (idx, target) in targets.iter().enumerate() {
+        let frac = (0.08 + (idx as f32 / total as f32) * 0.84).clamp(0.08, 0.92);
+        on_progress(SyncProgress {
+            fraction: frac,
+            label: format!("Deleting {}/{}: {}", idx + 1, total, target.title),
+        });
+
+        if let Some(wid) = target.workshop_id {
+            let sess = session.as_ref().expect("Steam session opened for workshop targets");
+            sess.unsubscribe_sequential(wid);
+            let unsub = sess.wait_for_uninstall(
+                wid,
+                &paths.workshop_content_dir,
+                Duration::from_secs(45),
+            );
+            let mod_dir = paths.workshop_content_dir.join(wid.to_string());
+            let disk_res = if mod_dir.exists() {
+                std::fs::remove_dir_all(&mod_dir)
+                    .with_context(|| format!("failed deleting {}", mod_dir.display()))
+            } else {
+                Ok(())
+            };
+            match (unsub, disk_res) {
+                (Ok(()), Ok(())) => {
+                    deleted_workshop.push(HistoryItem {
+                        workshop_id: wid,
+                        package_id: Some(target.package_id.clone()),
+                        title: target.title.clone(),
+                        action: ChangeKind::Remove,
+                        rolled_back: false,
+                        rolled_back_at: None,
+                    });
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    failed.insert(wid, e.to_string());
+                }
+            }
+        } else {
+            // Local mod: safety-check that folder is strictly inside local_mods_dir
+            let canonical_parent = std::fs::canonicalize(&paths.local_mods_dir).ok();
+            let canonical_target = std::fs::canonicalize(&target.folder_path).ok();
+            match (canonical_parent, canonical_target) {
+                (Some(parent), Some(dir)) if dir.starts_with(&parent) && dir != parent => {
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        local_errors.push(format!("{}: {e}", target.title));
+                    }
+                }
+                _ => {
+                    local_errors.push(format!(
+                        "{}: refused to delete path outside RimWorld/Mods",
+                        target.title
+                    ));
+                }
+            }
+        }
+    }
+
+    drop(session);
+
+    if !deleted_workshop.is_empty() {
+        let mut history = HistoryStore::load(dirs).unwrap_or_default();
+        history.record_delete(deleted_workshop.clone());
+        history.save(dirs)?;
+    }
+
+    if !local_errors.is_empty() && deleted_workshop.is_empty() && failed.is_empty() {
+        bail!("{}", local_errors.join("; "));
+    }
+
+    on_progress(SyncProgress {
+        fraction: 1.0,
+        label: if failed.is_empty() {
+            "Done!".into()
+        } else {
+            format!("Completed with {} failure(s)", failed.len())
+        },
+    });
+
+    Ok(SyncOutcome {
+        succeeded: deleted_workshop,
+        failed,
+        backup_path: None,
     })
 }
 

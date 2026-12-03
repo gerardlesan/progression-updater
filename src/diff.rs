@@ -444,8 +444,14 @@ fn build_preview(
         source_label: source_label.to_string(),
         status_label: status_label.to_string(),
         change_kind,
-        file_size: meta.map(|m| m.file_size).filter(|&s| s > 0),
-        time_updated: meta.map(|m| m.time_updated).filter(|&t| t > 0),
+        file_size: meta
+            .map(|m| m.file_size)
+            .filter(|&s| s > 0)
+            .or_else(|| local.and_then(|l| l.disk_size).filter(|&s| s > 0)),
+        time_updated: meta
+            .map(|m| m.time_updated)
+            .filter(|&t| t > 0)
+            .or_else(|| local.and_then(|l| l.disk_time_updated).filter(|&t| t > 0)),
         subscriptions: meta.map(|m| m.subscriptions).filter(|&s| s > 0),
         supported_versions: local.map(|l| l.supported_versions.clone()).unwrap_or_default(),
         tags: meta.map(|m| m.tags.clone()).unwrap_or_default(),
@@ -481,7 +487,10 @@ mod tests {
             load_before: vec![],
             source,
             workshop_id: wid,
+            folder_path: PathBuf::from("/tmp/mod"),
             preview_image_path: None,
+            disk_size: Some(4096),
+            disk_time_updated: Some(1_700_000_000),
         }
     }
 

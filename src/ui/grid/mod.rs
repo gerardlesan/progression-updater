@@ -8,9 +8,9 @@ mod toolbar;
 pub use drag::DraggedRows;
 
 use crate::ui::app::{Modal, ProgressionApp};
-use crate::ui::widgets::labeled_button;
 use crate::ui::state::{Column, GridKind};
-use crate::ui::theme::{flat, icon, metal, palette};
+use crate::ui::theme::{flat, icon, metal, palette, progress_fill};
+use crate::ui::widgets::labeled_button;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -38,7 +38,11 @@ pub(crate) fn cell(column: Column) -> Div {
 
 impl ProgressionApp {
     /// A tab's grid with its toolbar.
-    pub(crate) fn render_grid_panel(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_grid_panel(
+        &self,
+        kind: GridKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         v_flex()
             .flex_1()
             .min_w_0()
@@ -47,22 +51,32 @@ impl ProgressionApp {
             .child(self.render_grid(kind, cx))
     }
 
-    /// Column header plus rows (or the loading or empty state).
+    /// Column header plus rows (or the real loading bar or confirmed empty state).
     pub(crate) fn render_grid(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
-        let loading = self.mods_config.is_none();
+        let loading_initial = self.mods_config.is_none();
         let count = self.grids.get(kind).order.len();
-        let body = if loading && !self.is_refreshing && self.refresh_error.is_some() {
-            self.render_grid_error(cx).into_any_element()
-        } else if loading {
-            self.render_grid_skeleton().into_any_element()
-        } else if count == 0 {
-            self.render_grid_empty(kind).into_any_element()
+        let waiting_for_delta_confirm =
+            kind == GridKind::Delta && count == 0 && (!self.has_confirmed_delta || self.is_refreshing);
+
+        if loading_initial && !self.is_refreshing && self.refresh_error.is_some() {
+            return self.render_grid_error(cx).into_any_element();
+        }
+        if loading_initial || waiting_for_delta_confirm {
+            return self.render_loading_bar(cx).into_any_element();
+        }
+
+        let slot = Self::slot_for(kind);
+        let body = if count == 0 {
+            self.render_grid_empty(kind, cx).into_any_element()
         } else {
             let scroll = self.scrolls.get(kind).clone();
             div()
+                .id(ElementId::Name(format!("grid-body-{}", kind.slug()).into()))
                 .relative()
                 .flex_1()
                 .min_h_0()
+                // Clicking empty space below the rows in the grid column clears the implicit pin.
+                .on_click(cx.listener(move |this, _, _, cx| this.unpin_preview(slot, cx)))
                 .child(
                     uniform_list(
                         ElementId::Name(format!("grid-{}", kind.slug()).into()),
@@ -79,19 +93,100 @@ impl ProgressionApp {
                 .child(Scrollbar::vertical(&scroll))
                 .into_any_element()
         };
+
         v_flex()
             .flex_1()
             .min_h_0()
             .child(self.render_grid_header(kind, cx))
             .child(body)
+            .into_any_element()
     }
 
-    fn render_grid_empty(&self, kind: GridKind) -> impl IntoElement {
+    /// Real progress loading bar shown while mods and Steam Workshop metadata load,
+    /// with no placeholder skeleton rows or empty templates.
+    pub(crate) fn render_loading_bar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        let frac = self.refresh_progress.fraction.clamp(0.03, 1.0);
+        let percent = (frac * 100.0).round() as u32;
+        let label = self.refresh_progress.label.clone();
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_8()
+            .child(
+                v_flex()
+                    .w(px(360.))
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(p.text_muted)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(format!("{percent}%")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(10.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(p.surface_raised)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset(px(1.))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(progress_fill())
+                                            .with_spring(
+                                                "initial-load-fill",
+                                                SpringAnimation::new(SpringConfig::new(
+                                                    260., 28., 1.,
+                                                ))
+                                                .to(frac)
+                                                .from(0.0),
+                                                |el, f| el.w(relative(f.clamp(0.0, 1.0))),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_grid_empty(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let slot = Self::slot_for(kind);
         let (glyph, title, hint): (&str, &str, String) = match kind {
             GridKind::Delta => (
-                icon::DONE,
-                "Up to date",
+                icon::DELTA,
+                "No delta",
                 format!(
                     "{} active mods match the Progression pack ({} upstream, {} dead entries skipped)",
                     self.snapshot.active.len(),
@@ -112,11 +207,13 @@ impl ProgressionApp {
             GridKind::Entire => (icon::SEARCH, "No matches", "Try fewer letters".into()),
         };
         v_flex()
+            .id(ElementId::Name(format!("empty-area-{}", kind.slug()).into()))
             .flex_1()
             .items_center()
             .justify_center()
             .gap_2()
             .p_8()
+            .on_click(cx.listener(move |this, _, _, cx| this.unpin_preview(slot, cx)))
             .child(
                 metal(glyph, px(34.)).with_animation(
                     ElementId::Name(format!("empty-{}", kind.slug()).into()),
@@ -143,7 +240,7 @@ impl ProgressionApp {
     }
 
     /// The first scan failed (usually RimWorld's files were not found).
-    fn render_grid_error(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_grid_error(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let err = self.refresh_error.clone().unwrap_or_default();
         v_flex()
@@ -184,35 +281,5 @@ impl ProgressionApp {
                             .on_click(cx.listener(|this, _, _, cx| this.trigger_refresh(cx))),
                     ),
             )
-    }
-
-    /// Placeholder rows that breathe while the first scan runs.
-    fn render_grid_skeleton(&self) -> impl IntoElement {
-        let p = palette();
-        v_flex().flex_1().children((0..12).map(move |i| {
-            let width = [0.62, 0.48, 0.71, 0.55, 0.4, 0.66][i % 6];
-            h_flex()
-                .h(px(ROW_HEIGHT))
-                .px_3()
-                .gap_3()
-                .items_center()
-                .border_b_1()
-                .border_color(p.border_subtle)
-                .child(div().size(px(16.)).rounded_full().bg(p.surface_hover))
-                .child(
-                    div()
-                        .h(px(10.))
-                        .w(relative(width))
-                        .rounded_full()
-                        .bg(p.surface_hover),
-                )
-                .with_animation(
-                    ("skeleton-row", i),
-                    Animation::new(Duration::from_millis(1400))
-                        .repeat()
-                        .with_easing(pulsating_between(0.35, 0.9)),
-                    |el, t| el.opacity(t),
-                )
-        }))
     }
 }

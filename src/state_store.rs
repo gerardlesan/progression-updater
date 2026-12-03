@@ -79,6 +79,7 @@ impl HiddenStore {
 pub enum BlockKind {
     Apply,
     Rollback,
+    Delete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +123,9 @@ impl HistoryStore {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed reading history store {}", path.display()))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        store.blocks.retain(|b| b.pending_rollback_count() > 0);
+        Ok(store)
     }
 
     pub fn save(&self, dirs: &AppDirs) -> Result<()> {
@@ -135,6 +138,14 @@ impl HistoryStore {
     }
 
     pub fn record_apply(&mut self, items: Vec<HistoryItem>) -> Option<String> {
+        self.record_block(BlockKind::Apply, items)
+    }
+
+    pub fn record_delete(&mut self, items: Vec<HistoryItem>) -> Option<String> {
+        self.record_block(BlockKind::Delete, items)
+    }
+
+    fn record_block(&mut self, kind: BlockKind, items: Vec<HistoryItem>) -> Option<String> {
         if items.is_empty() {
             return None;
         }
@@ -144,7 +155,7 @@ impl HistoryStore {
             UpdateBlock {
                 id: id.clone(),
                 timestamp: Utc::now(),
-                kind: BlockKind::Apply,
+                kind,
                 source_block_id: None,
                 items,
             },
@@ -152,14 +163,15 @@ impl HistoryStore {
         Some(id)
     }
 
-    /// Records a rollback block and marks the rolled-back items on their source blocks in place.
+    /// Marks rolled-back items on their source blocks and drops any block that has
+    /// been entirely rolled back so finished rollbacks leave the Recent list.
     pub fn record_rollback(
         &mut self,
         source_block_ids: &[(String, u64)],
         applied_inverse_items: Vec<HistoryItem>,
-    ) -> Option<String> {
+    ) {
         if applied_inverse_items.is_empty() {
-            return None;
+            return;
         }
         let now = Utc::now();
         let applied_ids: std::collections::HashSet<u64> = applied_inverse_items
@@ -181,29 +193,7 @@ impl HistoryStore {
             }
         }
 
-        let single_source = {
-            let mut uniq: Vec<&str> = source_block_ids.iter().map(|(b, _)| b.as_str()).collect();
-            uniq.sort_unstable();
-            uniq.dedup();
-            if uniq.len() == 1 {
-                Some(uniq[0].to_string())
-            } else {
-                None
-            }
-        };
-
-        let id = Uuid::new_v4().to_string();
-        self.blocks.insert(
-            0,
-            UpdateBlock {
-                id: id.clone(),
-                timestamp: now,
-                kind: BlockKind::Rollback,
-                source_block_id: single_source,
-                items: applied_inverse_items,
-            },
-        );
-        Some(id)
+        self.blocks.retain(|b| b.pending_rollback_count() > 0);
     }
 }
 
@@ -271,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn history_marks_rolled_back_items_in_place() {
+    fn history_marks_partial_rollback_and_removes_fully_rolled_block() {
         let tmp = tempdir().unwrap();
         let dirs = AppDirs::from_root(tmp.path());
         let mut hist = HistoryStore::default();
@@ -296,6 +286,7 @@ mod tests {
             ])
             .unwrap();
 
+        // Partial rollback: source block stays with 1 remaining item
         hist.record_rollback(
             &[(bid.clone(), 100)],
             vec![HistoryItem {
@@ -309,12 +300,25 @@ mod tests {
         );
         hist.save(&dirs).unwrap();
 
-        let loaded = HistoryStore::load(&dirs).unwrap();
-        assert_eq!(loaded.blocks.len(), 2);
-        assert_eq!(loaded.blocks[0].kind, BlockKind::Rollback);
-        assert_eq!(loaded.blocks[1].id, bid);
-        assert!(loaded.blocks[1].items[0].rolled_back);
-        assert!(!loaded.blocks[1].items[1].rolled_back);
-        assert_eq!(loaded.blocks[1].pending_rollback_count(), 1);
+        let mut loaded = HistoryStore::load(&dirs).unwrap();
+        assert_eq!(loaded.blocks.len(), 1);
+        assert_eq!(loaded.blocks[0].id, bid);
+        assert!(loaded.blocks[0].items[0].rolled_back);
+        assert!(!loaded.blocks[0].items[1].rolled_back);
+        assert_eq!(loaded.blocks[0].pending_rollback_count(), 1);
+
+        // Rolling back the remaining item removes the entire block from Recent
+        loaded.record_rollback(
+            &[(bid.clone(), 200)],
+            vec![HistoryItem {
+                workshop_id: 200,
+                package_id: Some("b.two".into()),
+                title: "Mod Two".into(),
+                action: ChangeKind::Add,
+                rolled_back: false,
+                rolled_back_at: None,
+            }],
+        );
+        assert!(loaded.blocks.is_empty());
     }
 }

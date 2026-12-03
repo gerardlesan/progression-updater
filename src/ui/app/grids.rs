@@ -1,7 +1,7 @@
 //! Keeping the grid models in step with the snapshot, and the pointer
 //! interactions every grid shares: selection, sorting, hover and pin.
 
-use super::{Modal, PreviewSlot, PreviewState, ProgressionApp};
+use super::{ContextMenuState, Modal, PreviewSlot, PreviewState, ProgressionApp};
 use crate::diff::{ModPreviewData, compute_snapshot};
 use crate::ui::overlays::fuzzy_filter_active_mods;
 use crate::ui::state::{Column, GridKind, Tab, build_rows};
@@ -141,6 +141,7 @@ impl ProgressionApp {
     }
 
     pub(crate) fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if self.tab == tab {
             return;
         }
@@ -177,6 +178,7 @@ impl ProgressionApp {
 
     /// Row click pins its preview; clicking the pinned row again unpins it.
     pub(crate) fn click_row(&mut self, kind: GridKind, src_idx: usize, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let slot = Self::slot_for(kind);
         let Some(preview) = self.preview_for(kind, src_idx).cloned() else {
             return;
@@ -192,13 +194,67 @@ impl ProgressionApp {
         cx.notify();
     }
 
-    pub(crate) fn toggle_pin(&mut self, slot: PreviewSlot, cx: &mut Context<Self>) {
-        let state = self.preview_state_mut(slot);
-        state.pinned = match state.pinned {
-            Some(_) => None,
-            None => state.shown.as_ref().map(|p| p.key.clone()),
-        };
+    /// Double-clicking a row selects or deselects it without unpinning its preview.
+    pub(crate) fn double_click_row(
+        &mut self,
+        kind: GridKind,
+        key: &str,
+        locked: bool,
+        src_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if !locked {
+            self.selections.get_mut(kind).toggle_single(key);
+            self.fx.toggled([key]);
+        }
+        let slot = Self::slot_for(kind);
+        if let Some(preview) = self.preview_for(kind, src_idx).cloned() {
+            self.request_lazy_metadata(&preview);
+            let state = self.preview_state_mut(slot);
+            state.pinned = Some(preview.key.clone());
+            state.shown = Some(preview);
+        }
         cx.notify();
+    }
+
+    /// Clicking empty space inside a grid column clears the implicit pin.
+    pub(crate) fn unpin_preview(&mut self, slot: PreviewSlot, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let state = self.preview_state_mut(slot);
+        if state.pinned.is_some() {
+            state.pinned = None;
+            cx.notify();
+        }
+    }
+
+    /// Right-clicking a row opens the contextual menu, automatically selecting
+    /// that row if nothing else in the grid is selected yet.
+    pub(crate) fn open_context_menu(
+        &mut self,
+        kind: GridKind,
+        key: String,
+        locked: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = self.selections.get_mut(kind);
+        if selection.is_empty() && !locked {
+            selection.select_single(&key);
+            self.fx.toggled([key.as_str()]);
+        }
+        self.context_menu = Some(ContextMenuState {
+            kind,
+            position,
+            clicked_key: key,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn press_check(

@@ -1,8 +1,9 @@
+use crate::app_meta::APP_VERSION;
 use crate::state_store::WorkshopItemMeta;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -22,7 +23,7 @@ impl SteamWebClient {
     pub fn new() -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(25))
-            .user_agent("ProgressionUpdater/0.1")
+            .user_agent(format!("ProgressionUpdater/{APP_VERSION}"))
             .build()
             .context("failed building HTTP client")?;
         Ok(Self { http })
@@ -101,70 +102,61 @@ impl SteamWebClient {
         &self,
         workshop_ids: &[u64],
     ) -> Result<(HashMap<u64, WorkshopItemMeta>, HashSet<u64>)> {
+        self.fetch_file_details_with_progress(workshop_ids, |_, _| {})
+    }
+
+    /// Like [`Self::fetch_file_details`], calling `on_batch(completed, total)` after each batch.
+    /// Fetches batches with bounded concurrency (up to 4 workers) so large modpacks load quickly.
+    pub fn fetch_file_details_with_progress<F>(
+        &self,
+        workshop_ids: &[u64],
+        mut on_batch: F,
+    ) -> Result<(HashMap<u64, WorkshopItemMeta>, HashSet<u64>)>
+    where
+        F: FnMut(usize, usize),
+    {
+        if workshop_ids.is_empty() {
+            return Ok((HashMap::new(), HashSet::new()));
+        }
+
+        let chunks: Vec<&[u64]> = workshop_ids.chunks(100).collect();
+        let total_batches = chunks.len();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let worker_count = total_batches.min(4);
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(HashMap<u64, WorkshopItemMeta>, HashSet<u64>)>>();
+
         let mut live: HashMap<u64, WorkshopItemMeta> = HashMap::new();
         let mut dead: HashSet<u64> = HashSet::new();
 
-        for chunk in workshop_ids.chunks(100) {
-            let mut form: Vec<(String, String)> = Vec::with_capacity(chunk.len() + 1);
-            form.push(("itemcount".to_string(), chunk.len().to_string()));
-            for (i, wid) in chunk.iter().enumerate() {
-                form.push((format!("publishedfileids[{i}]"), wid.to_string()));
+        std::thread::scope(|scope| -> Result<()> {
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let chunks = &chunks;
+                let next_idx = &next_idx;
+                let http = &self.http;
+                scope.spawn(move || {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= chunks.len() {
+                            break;
+                        }
+                        let res = fetch_one_details_chunk(http, chunks[i]);
+                        let _ = tx.send(res);
+                    }
+                });
             }
+            drop(tx);
 
-            let resp: PublishedFileDetailsEnvelope = self
-                .http
-                .post(FILE_DETAILS_URL)
-                .form(&form)
-                .send()
-                .context("Steam GetPublishedFileDetails request failed")?
-                .error_for_status()
-                .context("Steam GetPublishedFileDetails returned HTTP error")?
-                .json()
-                .context("failed parsing Steam GetPublishedFileDetails JSON")?;
-
-            let now = Utc::now();
-            for item in resp.response.publishedfiledetails {
-                let Ok(wid) = item.publishedfileid.parse::<u64>() else {
-                    continue;
-                };
-                if item.result != 1 {
-                    dead.insert(wid);
-                    continue;
-                }
-                let file_size = item
-                    .file_size
-                    .as_deref()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let tags = item
-                    .tags
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|t| t.tag)
-                    .collect();
-                let preview_url = item.preview_url.filter(|u| !u.trim().is_empty());
-
-                live.insert(
-                    wid,
-                    WorkshopItemMeta {
-                        workshop_id: wid,
-                        title: item
-                            .title
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| format!("Workshop #{wid}")),
-                        description: item.description.unwrap_or_default(),
-                        preview_url,
-                        file_size,
-                        time_updated: item.time_updated.unwrap_or(0),
-                        time_created: item.time_created.unwrap_or(0),
-                        subscriptions: item.subscriptions.unwrap_or(0),
-                        tags,
-                        creator_steam_id: item.creator,
-                        fetched_at: now,
-                    },
-                );
+            let mut completed = 0usize;
+            for res in rx {
+                let (chunk_live, chunk_dead) = res?;
+                live.extend(chunk_live);
+                dead.extend(chunk_dead);
+                completed += 1;
+                on_batch(completed, total_batches);
             }
-        }
+            Ok(())
+        })?;
 
         Ok((live, dead))
     }
@@ -192,6 +184,71 @@ impl SteamWebClient {
         fs::rename(&tmp, dest)?;
         Ok(())
     }
+}
+
+fn fetch_one_details_chunk(
+    http: &Client,
+    chunk: &[u64],
+) -> Result<(HashMap<u64, WorkshopItemMeta>, HashSet<u64>)> {
+    let mut form: Vec<(String, String)> = Vec::with_capacity(chunk.len() + 1);
+    form.push(("itemcount".to_string(), chunk.len().to_string()));
+    for (i, wid) in chunk.iter().enumerate() {
+        form.push((format!("publishedfileids[{i}]"), wid.to_string()));
+    }
+
+    let resp: PublishedFileDetailsEnvelope = http
+        .post(FILE_DETAILS_URL)
+        .form(&form)
+        .send()
+        .context("Steam GetPublishedFileDetails request failed")?
+        .error_for_status()
+        .context("Steam GetPublishedFileDetails returned HTTP error")?
+        .json()
+        .context("failed parsing Steam GetPublishedFileDetails JSON")?;
+
+    let mut live: HashMap<u64, WorkshopItemMeta> = HashMap::new();
+    let mut dead: HashSet<u64> = HashSet::new();
+    let now = Utc::now();
+
+    for item in resp.response.publishedfiledetails {
+        let Ok(wid) = item.publishedfileid.parse::<u64>() else {
+            continue;
+        };
+        if item.result != 1 {
+            dead.insert(wid);
+            continue;
+        }
+        let file_size = item.file_size.unwrap_or(0);
+        let tags = item
+            .tags
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.tag)
+            .collect();
+        let preview_url = item.preview_url.filter(|u| !u.trim().is_empty());
+
+        live.insert(
+            wid,
+            WorkshopItemMeta {
+                workshop_id: wid,
+                title: item
+                    .title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Workshop #{wid}")),
+                description: item.description.unwrap_or_default(),
+                preview_url,
+                file_size,
+                time_updated: item.time_updated.unwrap_or(0),
+                time_created: item.time_created.unwrap_or(0),
+                subscriptions: item.subscriptions.unwrap_or(0),
+                tags,
+                creator_steam_id: item.creator,
+                fetched_at: now,
+            },
+        );
+    }
+
+    Ok((live, dead))
 }
 
 #[derive(Deserialize)]
@@ -235,12 +292,32 @@ struct PublishedFileDetail {
     title: Option<String>,
     description: Option<String>,
     preview_url: Option<String>,
-    file_size: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    file_size: Option<u64>,
     time_updated: Option<i64>,
     time_created: Option<i64>,
     subscriptions: Option<u64>,
     tags: Option<Vec<WorkshopTag>>,
     creator: Option<String>,
+}
+
+fn deserialize_opt_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        Num(u64),
+        Str(String),
+    }
+
+    let opt: Option<StringOrU64> = Option::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(StringOrU64::Num(n)) => Some(n),
+        Some(StringOrU64::Str(s)) => s.parse::<u64>().ok(),
+        None => None,
+    })
 }
 
 #[derive(Deserialize)]

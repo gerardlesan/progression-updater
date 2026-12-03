@@ -1,4 +1,4 @@
-use crate::state_store::{ChangeKind, HistoryStore};
+use crate::state_store::{BlockKind, ChangeKind, HistoryStore};
 use crate::sync::SyncActionItem;
 use std::collections::HashSet;
 
@@ -31,6 +31,7 @@ pub fn build_rollback_plan(
                 title: item.title.clone(),
                 action: inverse,
                 source_block_id: Some(block.id.clone()),
+                activate_on_add: block.kind != BlockKind::Delete,
             });
         }
     }

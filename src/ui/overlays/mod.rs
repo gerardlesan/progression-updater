@@ -1,6 +1,7 @@
 //! Everything that floats above the main window: the modal shell and its
 //! three popups, and the feedback toast.
 
+mod context_menu;
 mod entire_list;
 mod history;
 mod settings;

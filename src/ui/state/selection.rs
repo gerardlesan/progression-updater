@@ -114,6 +114,20 @@ impl Selection {
         }
     }
 
+    /// Selects a single key without starting a drag-paint (used by right-click when empty).
+    pub fn select_single(&mut self, key: &str) {
+        self.selected.insert(key.to_string());
+        self.anchor = Some(key.to_string());
+    }
+
+    /// Toggles a single key without starting a drag-paint (used by double-click on a row).
+    pub fn toggle_single(&mut self, key: &str) -> bool {
+        let on = !self.selected.contains(key);
+        self.set(key, on);
+        self.anchor = Some(key.to_string());
+        on
+    }
+
     fn set(&mut self, key: &str, on: bool) -> bool {
         if on {
             self.selected.insert(key.to_string())

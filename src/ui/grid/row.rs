@@ -21,6 +21,7 @@ impl ProgressionApp {
             return div().into_any_element();
         };
         let key = row.key.clone();
+        let locked = row.locked;
         let src_idx = row.src_idx;
         let selection = self.selections.get(kind);
         let selected = selection.contains(&row.key);
@@ -76,7 +77,27 @@ impl ProgressionApp {
                     this.hover_row(kind, src_idx, cx);
                 }
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.click_row(kind, src_idx, cx)))
+            .on_click(cx.listener({
+                let key = key.clone();
+                move |this, ev: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count() >= 2 {
+                        this.double_click_row(kind, &key, locked, src_idx, cx);
+                    } else {
+                        this.click_row(kind, src_idx, cx);
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let key = key.clone();
+                    move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(kind, key.clone(), locked, ev.position, cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener({
                 let key = key.clone();
                 move |this, ev: &MouseMoveEvent, _, cx| {
@@ -90,7 +111,7 @@ impl ProgressionApp {
             .children(
                 kind.columns()
                     .iter()
-                    .map(|&column| self.render_cell(column, row, pinned, failed)),
+                    .map(|&column| self.render_cell(column, row, failed)),
             )
             .child(self.render_check_cell(kind, pos, row, selected, cx));
 
@@ -118,7 +139,7 @@ impl ProgressionApp {
         }
     }
 
-    fn render_cell(&self, column: Column, row: &GridRow, pinned: bool, failed: bool) -> Div {
+    fn render_cell(&self, column: Column, row: &GridRow, failed: bool) -> Div {
         let p = palette();
         let muted_text = |text: String| {
             div()
@@ -170,7 +191,6 @@ impl ProgressionApp {
                     el.child(flat(icon::WARNING, px(13.), p.warning))
                 })
                 .when(failed, |el| el.child(flat(icon::WARNING, px(13.), p.danger)))
-                .when(pinned, |el| el.child(metal(icon::PIN, px(13.))))
                 .into_any_element(),
             Column::Author => muted_text(row.author.clone()).into_any_element(),
             Column::Size => muted_text(row.size.map(format_bytes).unwrap_or_default())

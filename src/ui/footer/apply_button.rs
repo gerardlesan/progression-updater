@@ -1,6 +1,7 @@
 //! Apply: idle → live progress bar → "Done!" with sparks → idle. The button
-//! changes width on a spring, the fill follows progress on a spring, and a
-//! sheen sweeps across while Steam works.
+//! changes width on a spring, the fill follows progress on a spring inside a
+//! clean inset clip track so the outer 1px rounded border stays unbroken, and
+//! sparks radiate outside the button frame on completion.
 
 use super::sparks::render_sparks;
 use crate::ui::app::{ApplyState, ProgressionApp};
@@ -25,6 +26,19 @@ impl ProgressionApp {
             ApplyState::Running(_) => RUNNING_WIDTH,
             _ => IDLE_WIDTH,
         };
+        let done_sparks = match self.apply_state {
+            ApplyState::Done { generation, .. } => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .with_animation(
+                        ("apply-sparks", generation as usize),
+                        Animation::new(Duration::from_millis(1700)),
+                        |el, t| el.child(render_sparks(t)),
+                    ),
+            ),
+            _ => None,
+        };
         let body = match &self.apply_state {
             ApplyState::Idle => self.render_apply_idle(cx),
             ApplyState::Running(progress) => {
@@ -36,6 +50,7 @@ impl ProgressionApp {
             .relative()
             .h(px(HEIGHT))
             .flex_none()
+            .children(done_sparks)
             .child(body)
             .with_spring("apply-width", spring().to(px(width)), |el, w| el.w(w))
     }
@@ -59,6 +74,7 @@ impl ProgressionApp {
             .justify_center()
             .gap_2()
             .rounded(px(8.))
+            .overflow_hidden()
             .border_1()
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
@@ -115,6 +131,8 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
     let p = palette();
     let fraction = fraction.clamp(0.03, 1.0);
     let percent = (fraction * 100.0).round() as u32;
+    let show_leading_edge = fraction < 0.985;
+
     div()
         .id("apply-running")
         .relative()
@@ -124,38 +142,43 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
         .bg(p.surface_raised)
         .border_1()
         .border_color(p.border_strong)
-        // Fill
+        // Inset inner track so the fill and sheen never paint over the 1px rounded outer border.
         .child(
             div()
                 .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .bg(progress_fill())
-                .border_r_1()
-                .border_color(p.silver)
-                .with_spring(
-                    "apply-fill",
-                    spring().to(px((RUNNING_WIDTH - 2.0) * fraction)).from(px(0.)),
-                    |el, w| el.w(w),
-                ),
-        )
-        // Sheen sweeping across the track
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(70.))
-                .bg(linear_gradient(
-                    90.,
-                    linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
-                    linear_color_stop(hsla(0.0, 0.0, 1.0, 0.10), 1.0),
-                ))
-                .with_animation(
-                    "apply-sheen",
-                    Animation::new(Duration::from_millis(1600)).repeat(),
-                    |el, t| el.left(px(-70. + (RUNNING_WIDTH + 70.) * t)),
+                .inset(px(1.))
+                .rounded(px(7.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .bg(progress_fill())
+                        .when(show_leading_edge, |el| {
+                            el.border_r_1().border_color(p.silver.opacity(0.65))
+                        })
+                        .with_spring(
+                            "apply-fill",
+                            spring().to(fraction).from(0.0),
+                            |el, f| el.w(relative(f.clamp(0.0, 1.0))),
+                        ),
+                )
+                // Sheen sweeping cleanly inside the clipped inner track.
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(70.))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
+                            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.10), 1.0),
+                        ))
+                        .with_animation(
+                            "apply-sheen",
+                            Animation::new(Duration::from_millis(1600)).repeat(),
+                            |el, t| el.left(px(-70. + (RUNNING_WIDTH + 70.) * t)),
+                        ),
                 ),
         )
         .child(
@@ -190,22 +213,13 @@ fn render_apply_done(generation: u64) -> AnyElement {
         .justify_center()
         .gap_2()
         .rounded(px(8.))
+        .overflow_hidden()
         .bg(metal_fill())
         .border_1()
         .border_color(p.silver)
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.on_silver)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .with_animation(
-                    ("apply-sparks", generation as usize),
-                    Animation::new(Duration::from_millis(1700)),
-                    |el, t| el.child(render_sparks(t)),
-                ),
-        )
         .child(
             flat(icon::CHECK, px(16.), p.on_silver).with_animation(
                 ("apply-check", generation as usize),

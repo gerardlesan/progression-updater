@@ -64,6 +64,35 @@ pub(crate) enum Modal {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct RefreshProgress {
+    pub fraction: f32,
+    pub label: String,
+}
+
+impl Default for RefreshProgress {
+    fn default() -> Self {
+        Self {
+            fraction: 0.05,
+            label: "Checking local mods…".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContextMenuState {
+    pub kind: GridKind,
+    pub position: Point<Pixels>,
+    pub clicked_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncJobKind {
+    Apply,
+    Rollback,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum ApplyState {
     Idle,
     Running(SyncProgress),
@@ -114,6 +143,7 @@ pub struct ProgressionApp {
     // Overlays
     pub(crate) modal: Modal,
     pub(crate) modal_generation: u64,
+    pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) entire_search_input: Entity<InputState>,
     pub(crate) entire_query: String,
     pub(crate) history_selected: HashSet<(String, u64)>,
@@ -123,6 +153,8 @@ pub struct ProgressionApp {
     // Apply, refresh, undo and motion feedback
     pub(crate) apply_state: ApplyState,
     pub(crate) is_refreshing: bool,
+    pub(crate) has_confirmed_delta: bool,
+    pub(crate) refresh_progress: RefreshProgress,
     /// Why the last refresh failed, shown in place of the grid until one succeeds.
     pub(crate) refresh_error: Option<String>,
     pub(crate) undo: UndoStack,
@@ -187,6 +219,7 @@ impl ProgressionApp {
             requested_thumb_wids: HashSet::new(),
             modal: Modal::None,
             modal_generation: 0,
+            context_menu: None,
             entire_search_input,
             entire_query: String::new(),
             history_selected: HashSet::new(),
@@ -194,6 +227,8 @@ impl ProgressionApp {
             toast: None,
             apply_state: ApplyState::Idle,
             is_refreshing: false,
+            has_confirmed_delta: false,
+            refresh_progress: RefreshProgress::default(),
             refresh_error: None,
             undo: UndoStack::default(),
             fx: Feedback::default(),
@@ -220,8 +255,34 @@ impl ProgressionApp {
 }
 
 impl Render for ProgressionApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        let initial_loading = self.mods_config.is_none() && self.is_refreshing;
+        let initial_error =
+            self.mods_config.is_none() && !self.is_refreshing && self.refresh_error.is_some();
+
+        let workspace: AnyElement = if initial_loading {
+            self.render_loading_bar(cx).into_any_element()
+        } else if initial_error {
+            self.render_grid_error(cx).into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.render_grid_panel(self.tab.grid(), cx))
+                .child(
+                    div()
+                        .w(relative(0.28))
+                        .min_w(px(280.))
+                        .max_w(px(380.))
+                        .h_full()
+                        .flex_none()
+                        .child(self.render_preview(PreviewSlot::Main, cx)),
+                )
+                .into_any_element()
+        };
+
         v_flex()
             .id("progression-root")
             .key_context(KEY_CONTEXT)
@@ -238,36 +299,29 @@ impl Render for ProgressionApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    if this.context_menu.is_some() {
+                        this.close_context_menu(cx);
+                    }
                     if this.modal == Modal::None {
                         this.focus_handle.focus(window, cx);
                     }
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && this.modal != Modal::None {
-                    this.close_modal(window, cx);
+                if ev.keystroke.key == "escape" {
+                    if this.context_menu.is_some() {
+                        this.close_context_menu(cx);
+                    } else if this.modal != Modal::None {
+                        this.close_modal(window, cx);
+                    }
                 }
             }))
             .child(self.render_header(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_grid_panel(self.tab.grid(), cx))
-                    .child(
-                        div()
-                            .w(relative(0.28))
-                            .min_w(px(280.))
-                            .max_w(px(380.))
-                            .h_full()
-                            .flex_none()
-                            .child(self.render_preview(PreviewSlot::Main, cx)),
-                    ),
-            )
+            .child(workspace)
             .child(self.render_footer(cx))
             .children(self.render_toast(cx))
             .children(self.render_modal(cx))
+            .children(self.render_context_menu(window, cx))
     }
 }
 

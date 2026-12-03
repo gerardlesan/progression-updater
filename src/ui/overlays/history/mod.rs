@@ -78,7 +78,7 @@ impl ProgressionApp {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Rolling back runs the opposite Steam change and returns mods to Delta"),
+                    .child("Rolling back runs the opposite Steam change and re-downloads deleted mods"),
             )
             .child(
                 h_flex()
@@ -166,6 +166,7 @@ impl ProgressionApp {
         let (glyph, kind_label) = match block.kind {
             BlockKind::Apply => (icon::DONE, "Applied"),
             BlockKind::Rollback => (icon::ROLLBACK, "Rolled back"),
+            BlockKind::Delete => (icon::DELETE, "Deleted from disk"),
         };
 
         let header = h_flex()

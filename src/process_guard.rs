@@ -125,3 +125,14 @@ pub fn open_external_url(url: &str) -> Result<()> {
         .with_context(|| format!("failed opening URL `{url}` via xdg-open"))?;
     Ok(())
 }
+
+pub fn open_local_folder(path: &std::path::Path) -> Result<()> {
+    Command::new("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed opening folder `{}` via xdg-open", path.display()))?;
+    Ok(())
+}

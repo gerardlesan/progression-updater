@@ -152,6 +152,11 @@ impl DiffSnapshot {
             if !meta.tags.is_empty() {
                 preview.tags = meta.tags.clone();
             }
+            if preview.author.is_none()
+                && let Some(name) = meta.creator_name.as_ref().filter(|a| !a.trim().is_empty())
+            {
+                preview.author = Some(name.clone());
+            }
             if preview.preview_url.is_none() {
                 preview.preview_url = meta.preview_url.clone();
             }
@@ -558,7 +563,13 @@ fn build_preview(
         title,
         workshop_id,
         package_id,
-        author: local.map(|l| l.author.clone()).filter(|a| !a.is_empty()),
+        author: local
+            .map(|l| l.author.clone())
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                meta.and_then(|m| m.creator_name.clone())
+                    .filter(|a| !a.trim().is_empty())
+            }),
         description,
         source_label: source_label.to_string(),
         status_label: status_label.to_string(),

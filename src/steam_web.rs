@@ -183,6 +183,75 @@ impl SteamWebClient {
             .with_context(|| format!("failed saving thumbnail to {}", dest.display()))?;
         Ok(())
     }
+
+    /// Resolves a Steam64 ID to a public display name via Steam's lightweight
+    /// miniprofile JSON endpoint. Returns `None` on network errors or rate limits.
+    pub fn fetch_persona_name(&self, creator_steam_id: &str) -> Option<String> {
+        const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
+        let sid64 = creator_steam_id.trim().parse::<u64>().ok()?;
+        let account_id = sid64.checked_sub(STEAM_ID64_BASE)?;
+        let url = format!("https://steamcommunity.com/miniprofile/{account_id}/json");
+        let resp: MiniProfileResponse = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .ok()?;
+        resp.persona_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Fills `creator_name` on `target_wids` inside `items` using `known_creators`
+    /// (already mapped from local `About.xml` / cache) first, falling back to
+    /// [`Self::fetch_persona_name`] once per unique unknown creator SteamID.
+    /// Returns the Workshop IDs whose `creator_name` was newly populated.
+    pub fn resolve_missing_authors(
+        &self,
+        items: &mut HashMap<u64, WorkshopItemMeta>,
+        target_wids: &[u64],
+        known_creators: &mut HashMap<String, String>,
+    ) -> Vec<u64> {
+        let mut updated = Vec::new();
+        let mut failed_sids: HashSet<String> = HashSet::new();
+        for &wid in target_wids {
+            let Some(meta) = items.get(&wid) else {
+                continue;
+            };
+            if meta
+                .creator_name
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
+            {
+                continue;
+            }
+            let Some(sid) = meta.creator_steam_id.clone() else {
+                continue;
+            };
+            let resolved = if let Some(name) = known_creators.get(&sid) {
+                Some(name.clone())
+            } else if failed_sids.contains(&sid) {
+                None
+            } else if let Some(name) = self.fetch_persona_name(&sid) {
+                known_creators.insert(sid.clone(), name.clone());
+                Some(name)
+            } else {
+                failed_sids.insert(sid);
+                None
+            };
+            if let Some(name) = resolved
+                && let Some(m) = items.get_mut(&wid)
+            {
+                m.creator_name = Some(name);
+                updated.push(wid);
+            }
+        }
+        updated
+    }
 }
 
 fn fetch_one_details_chunk(
@@ -242,6 +311,7 @@ fn fetch_one_details_chunk(
                 subscriptions: item.subscriptions.unwrap_or(0),
                 tags,
                 creator_steam_id: item.creator,
+                creator_name: None,
                 fetched_at: now,
             },
         );
@@ -322,4 +392,9 @@ where
 #[derive(Deserialize)]
 struct WorkshopTag {
     tag: String,
+}
+
+#[derive(Deserialize)]
+struct MiniProfileResponse {
+    persona_name: Option<String>,
 }

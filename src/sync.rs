@@ -115,7 +115,7 @@ where
     let mut save_mods_cfg = |cfg: &ModsConfig| -> Result<()> {
         if backup_path.is_none() {
             backup_path = cfg
-                .save_with_backup(&paths.mods_config_path)?
+                .save_with_backup(&paths.mods_config_path, &dirs.backups_dir)?
                 .map(|p| p.display().to_string());
         } else {
             cfg.save_without_backup(&paths.mods_config_path)?;
@@ -413,7 +413,11 @@ where
 }
 
 /// Disables active mods in `ModsConfig.xml` in one write (files and Steam subscriptions stay on disk).
-pub fn disable_mods_in_config(paths: &ResolvedPaths, package_ids: &[String]) -> Result<()> {
+pub fn disable_mods_in_config(
+    paths: &ResolvedPaths,
+    dirs: &AppDirs,
+    package_ids: &[String],
+) -> Result<()> {
     let guard = RuntimeGuardStatus::probe();
     if let Some(reason) = guard.block_reason_for_config() {
         bail!("{reason}");
@@ -422,7 +426,7 @@ pub fn disable_mods_in_config(paths: &ResolvedPaths, package_ids: &[String]) -> 
     for package_id in package_ids {
         cfg.remove_package(package_id)?;
     }
-    cfg.save_with_backup(&paths.mods_config_path)?;
+    cfg.save_with_backup(&paths.mods_config_path, &dirs.backups_dir)?;
     Ok(())
 }
 
@@ -430,6 +434,7 @@ pub fn disable_mods_in_config(paths: &ResolvedPaths, package_ids: &[String]) -> 
 /// full forward + reverse `About.xml` rules, `LoadThemLast` bounds, and tiered placement.
 pub fn reenable_mods_in_config(
     paths: &ResolvedPaths,
+    dirs: &AppDirs,
     hints: &[crate::mods_config::ModOrderHints],
     local_index: &LocalModIndex,
 ) -> Result<()> {
@@ -442,6 +447,6 @@ pub fn reenable_mods_in_config(
     for hint in hints {
         cfg.insert_with_context(hint, &mut ctx);
     }
-    cfg.save_with_backup(&paths.mods_config_path)?;
+    cfg.save_with_backup(&paths.mods_config_path, &dirs.backups_dir)?;
     Ok(())
 }

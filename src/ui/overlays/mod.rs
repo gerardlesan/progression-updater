@@ -1,6 +1,7 @@
 //! Everything that floats above the main window: the modal shell and its
 //! three popups, and the feedback toast.
 
+mod confirm_delete;
 mod context_menu;
 mod entire_list;
 mod history;
@@ -35,6 +36,7 @@ impl ProgressionApp {
             Modal::EntireList => Some(self.render_entire_list(cx)),
             Modal::History => Some(self.render_history(cx)),
             Modal::Settings => Some(self.render_settings(cx)),
+            Modal::ConfirmDelete => Some(self.render_confirm_delete(cx)),
         }
     }
 

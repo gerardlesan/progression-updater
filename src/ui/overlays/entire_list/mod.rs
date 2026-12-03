@@ -6,6 +6,7 @@ mod fuzzy;
 pub use fuzzy::fuzzy_filter_active_mods;
 
 use super::ModalFrame;
+use crate::local_mods::ModSource;
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::state::GridKind;
 use crate::ui::theme::{icon, metal, palette};
@@ -72,6 +73,18 @@ impl ProgressionApp {
             )
             .into_any_element();
 
+        let missing = self
+            .snapshot
+            .active
+            .iter()
+            .filter(|a| a.source == ModSource::Missing)
+            .count();
+        let subtitle = if missing > 0 {
+            format!("{total} active mods · {missing} missing on disk")
+        } else {
+            format!("{total} active mods in load order")
+        };
+
         self.modal_shell(
             ModalFrame {
                 id: "entire-list",
@@ -79,7 +92,7 @@ impl ProgressionApp {
                 height: relative(0.88).into(),
                 glyph: icon::LIST,
                 title: "Entire List",
-                subtitle: format!("{total} active mods in load order"),
+                subtitle,
             },
             body,
             None,

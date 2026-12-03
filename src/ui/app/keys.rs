@@ -48,11 +48,21 @@ impl ProgressionApp {
                 let kind = this.focused_grid();
                 this.toggle_all(kind, cx);
             }))
-            .on_action(cx.listener(|this, _: &ShowDelta, _, cx| this.set_tab(Tab::Delta, cx)))
-            .on_action(cx.listener(|this, _: &ShowHidden, _, cx| this.set_tab(Tab::Hidden, cx)))
-            .on_action(
-                cx.listener(|this, _: &ShowDisabled, _, cx| this.set_tab(Tab::Disabled, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ShowDelta, _, cx| {
+                if this.modal == Modal::None {
+                    this.set_tab(Tab::Delta, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowHidden, _, cx| {
+                if this.modal == Modal::None {
+                    this.set_tab(Tab::Hidden, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowDisabled, _, cx| {
+                if this.modal == Modal::None {
+                    this.set_tab(Tab::Disabled, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.trigger_refresh(cx)))
             .on_action(cx.listener(|this, _: &OpenEntireList, window, cx| {
                 this.open_modal(Modal::EntireList, window, cx)

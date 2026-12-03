@@ -234,6 +234,8 @@ pub struct WorkshopItemMeta {
     pub subscriptions: u64,
     pub tags: Vec<String>,
     pub creator_steam_id: Option<String>,
+    #[serde(default)]
+    pub creator_name: Option<String>,
     pub fetched_at: DateTime<Utc>,
 }
 
@@ -441,6 +443,7 @@ mod tests {
                     subscriptions: 1,
                     tags: vec![],
                     creator_steam_id: None,
+                    creator_name: None,
                     fetched_at: now,
                 },
             );
@@ -507,6 +510,7 @@ mod tests {
             subscriptions: 1,
             tags: vec![],
             creator_steam_id: None,
+            creator_name: None,
             fetched_at: now,
         };
         let mut initial = MetadataCache::default();

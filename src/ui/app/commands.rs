@@ -135,7 +135,8 @@ impl ProgressionApp {
                 wid_keys(entries)
             }
             UndoOp::Disable(packages) => {
-                disable_mods_in_config(&self.paths, packages).map_err(|e| format!("{e:#}"))?;
+                disable_mods_in_config(&self.paths, &self.dirs, packages)
+                    .map_err(|e| format!("{e:#}"))?;
                 self.reload_mods_config();
                 packages.clone()
             }
@@ -150,7 +151,7 @@ impl ProgressionApp {
                             .ok_or_else(|| format!("Mod files for {pkg} are no longer on disk"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                reenable_mods_in_config(&self.paths, &hints, &self.local_index)
+                reenable_mods_in_config(&self.paths, &self.dirs, &hints, &self.local_index)
                     .map_err(|e| format!("{e:#}"))?;
                 self.reload_mods_config();
                 packages.clone()
@@ -239,10 +240,13 @@ impl ProgressionApp {
             .collect()
     }
 
-    /// Permanently deletes the selected disabled mods from disk. Workshop mods
-    /// are unsubscribed via Steam and recorded as a Recent block so rolling
-    /// back downloads them again.
-    pub(crate) fn permanently_delete_selected_disabled(&mut self, cx: &mut Context<Self>) {
+    /// Opens a confirmation popup before permanently deleting disabled mods
+    /// from disk (calling out irreversible local-mod deletions).
+    pub(crate) fn request_permanent_delete_selected_disabled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_syncing() {
             return;
         }
@@ -270,16 +274,29 @@ impl ProgressionApp {
         let needs_steam = targets.iter().any(|t| t.workshop_id.is_some());
         if needs_steam {
             if let Some(reason) = self.guard_status.block_reason_for_sync() {
-                self.show_toast(reason, Tone::Error, false);
+                self.show_toast_and_wake(reason, Tone::Error, false, cx);
                 cx.notify();
                 return;
             }
         } else if let Some(reason) = self.guard_status.block_reason_for_config() {
-            self.show_toast(reason, Tone::Error, false);
+            self.show_toast_and_wake(reason, Tone::Error, false, cx);
             cx.notify();
             return;
         }
-        self.launch_delete_worker(targets, cx);
+        self.pending_delete = targets;
+        self.open_modal(Modal::ConfirmDelete, window, cx);
+    }
+
+    pub(crate) fn confirm_permanent_delete(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = std::mem::take(&mut self.pending_delete);
+        self.close_modal(window, cx);
+        if !targets.is_empty() {
+            self.launch_delete_worker(targets, cx);
+        }
     }
 
     pub(crate) fn rollback_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -328,6 +345,7 @@ impl ProgressionApp {
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.modal = Modal::None;
+        self.pending_delete.clear();
         self.end_drag_paint();
         self.focus_handle.focus(window, cx);
         cx.notify();

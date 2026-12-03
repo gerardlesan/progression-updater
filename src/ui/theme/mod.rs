@@ -101,6 +101,9 @@ pub mod icon {
     pub const DEPENDENCIES: &str = "puzzle";
     pub const DESCRIPTION: &str = "file-text";
     pub const SPARKLES: &str = "sparkles";
+    pub const COPY: &str = "copy";
+    pub const BACK: &str = "chevron-left";
+    pub const FORWARD: &str = "chevron-right";
 }
 
 #[cfg(test)]
@@ -144,6 +147,9 @@ pub(crate) const ICONS_IN_USE: &[&str] = &[
     icon::DEPENDENCIES,
     icon::DESCRIPTION,
     icon::SPARKLES,
+    icon::COPY,
+    icon::BACK,
+    icon::FORWARD,
 ];
 
 /// Starts from GPUI Kit's bundled dark theme (neutral, white primary) and

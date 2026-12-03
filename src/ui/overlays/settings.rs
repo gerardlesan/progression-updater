@@ -140,14 +140,16 @@ impl ProgressionApp {
         let f = &self.settings;
         let field = |label: &'static str, hint: &'static str, input: &Entity<InputState>| {
             v_flex()
-                .gap_1p5()
+                .min_w_0()
+                .gap_1()
                 .child(
                     h_flex()
                         .justify_between()
                         .items_baseline()
+                        .gap_2()
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text)
                                 .child(label),
@@ -157,24 +159,40 @@ impl ProgressionApp {
                 .child(Input::new(input))
         };
 
+        let row = |left: Div, right: Div| {
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(left.flex_1())
+                .child(right.flex_1())
+        };
+
+        // Two-column layout fits all settings without needing a scrollbar while
+        // keeping `overflow_y_scroll()` ready if more settings are added later.
         let body = v_flex()
             .id("settings-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .p_4()
-            .gap_4()
+            .gap_3()
             .child(field(
                 "Workshop collections",
                 "Sub-collections are included",
                 &f.collections,
             ))
-            .child(field("ModsConfig.xml", "Blank detects it", &f.mods_config))
-            .child(field("Workshop content folder", "Blank detects it", &f.workshop))
-            .child(field("Local Mods folder", "Optional", &f.local_mods))
-            .child(field("RimWorld folder", "Optional", &f.rimworld))
-            .child(field("libsteam_api.so", "Optional", &f.steam_so))
-            .child(field("Steam command", "Default: steam", &f.steam_bin))
+            .child(row(
+                field("ModsConfig.xml", "Blank detects it", &f.mods_config),
+                field("Workshop content folder", "Blank detects it", &f.workshop),
+            ))
+            .child(row(
+                field("Local Mods folder", "Optional", &f.local_mods),
+                field("RimWorld folder", "Optional", &f.rimworld),
+            ))
+            .child(row(
+                field("libsteam_api.so", "Optional", &f.steam_so),
+                field("Steam command", "Default: steam", &f.steam_bin),
+            ))
             .into_any_element();
 
         let footer = h_flex()
@@ -228,8 +246,8 @@ impl ProgressionApp {
         self.modal_shell(
             ModalFrame {
                 id: "settings",
-                width: px(620.).into(),
-                height: px(600.).into(),
+                width: px(740.).into(),
+                height: px(416.).into(),
                 glyph: icon::SETTINGS,
                 title: "Settings",
                 subtitle: self.dirs.config_file().display().to_string(),

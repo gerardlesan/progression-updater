@@ -3,9 +3,9 @@
 //! and Open on Steam Workshop.
 
 use crate::app_meta::workshop_url;
-use crate::process_guard::open_external_url;
+use crate::process_guard::{open_external_url, open_local_folder};
 use crate::ui::app::ProgressionApp;
-use crate::ui::state::GridKind;
+use crate::ui::state::{GridKind, Tone};
 use crate::ui::theme::{flat, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -131,7 +131,9 @@ impl ProgressionApp {
                     label: count_suffix("Delete permanently from disk", selected_count),
                     enabled: can_delete,
                     danger: true,
-                    run: Box::new(|this, _, cx| this.permanently_delete_selected_disabled(cx)),
+                    run: Box::new(|this, window, cx| {
+                        this.request_permanent_delete_selected_disabled(window, cx)
+                    }),
                 }));
             }
             GridKind::Entire => {
@@ -146,15 +148,43 @@ impl ProgressionApp {
             }
         }
 
-        // Open on Steam Workshop for the clicked item when available
-        let clicked_wid = self
-            .grids
-            .get(kind)
-            .row_by_key(&menu.clicked_key)
-            .and_then(|r| r.workshop_id);
+        // Utility shortcuts for the clicked item: Open folder, Workshop page, Copy IDs.
+        let clicked_row = self.grids.get(kind).row_by_key(&menu.clicked_key);
+        let clicked_wid = clicked_row.and_then(|r| r.workshop_id);
+        let clicked_pkg = clicked_row.and_then(|r| r.package_id.clone());
+        let clicked_folder = clicked_pkg
+            .as_deref()
+            .and_then(|pkg| self.local_index.by_package_id.get(pkg))
+            .or_else(|| clicked_wid.and_then(|wid| self.local_index.by_workshop_id.get(&wid)))
+            .map(|info| info.folder_path.clone())
+            .filter(|p| p.is_dir());
+
+        let has_utilities =
+            clicked_folder.is_some() || clicked_wid.is_some() || clicked_pkg.is_some();
+        if has_utilities {
+            entries.push(MenuEntry::Separator);
+        }
+        if let Some(folder) = clicked_folder {
+            entries.push(MenuEntry::Item(MenuAction {
+                id: "ctx-open-folder",
+                glyph: icon::LOCAL,
+                label: "Open mod folder".into(),
+                enabled: true,
+                danger: false,
+                run: Box::new(move |this, _, cx| {
+                    if let Err(e) = open_local_folder(&folder) {
+                        this.show_toast_and_wake(
+                            format!("Could not open folder: {e}"),
+                            Tone::Error,
+                            false,
+                            cx,
+                        );
+                    }
+                }),
+            }));
+        }
         if let Some(wid) = clicked_wid {
             let url = workshop_url(wid);
-            entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item(MenuAction {
                 id: "ctx-open-workshop",
                 glyph: icon::EXTERNAL,
@@ -163,6 +193,41 @@ impl ProgressionApp {
                 danger: false,
                 run: Box::new(move |_, _, _| {
                     let _ = open_external_url(&url);
+                }),
+            }));
+            entries.push(MenuEntry::Item(MenuAction {
+                id: "ctx-copy-wid",
+                glyph: icon::COPY,
+                label: "Copy Workshop ID".into(),
+                enabled: true,
+                danger: false,
+                run: Box::new(move |this, _, cx| {
+                    let text = wid.to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    this.show_toast_and_wake(
+                        format!("Copied Workshop ID {text}"),
+                        Tone::Info,
+                        false,
+                        cx,
+                    );
+                }),
+            }));
+        }
+        if let Some(pkg) = clicked_pkg {
+            entries.push(MenuEntry::Item(MenuAction {
+                id: "ctx-copy-pkg",
+                glyph: icon::COPY,
+                label: "Copy Package ID".into(),
+                enabled: true,
+                danger: false,
+                run: Box::new(move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(pkg.clone()));
+                    this.show_toast_and_wake(
+                        format!("Copied {pkg}"),
+                        Tone::Info,
+                        false,
+                        cx,
+                    );
                 }),
             }));
         }

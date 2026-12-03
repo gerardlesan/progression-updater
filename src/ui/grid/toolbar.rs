@@ -3,6 +3,7 @@
 
 use crate::state_store::ChangeKind;
 use crate::ui::app::{ProgressionApp, Redo, Undo};
+use crate::ui::preview::format_bytes;
 use crate::ui::state::GridKind;
 use crate::ui::theme::{icon, palette};
 use crate::ui::widgets::icon_button;
@@ -24,10 +25,27 @@ impl ProgressionApp {
         let p = palette();
         let selected = self.selections.get(kind).len();
         let summary = if selected > 0 {
-            div()
-                .text_sm()
-                .text_color(p.text)
-                .child(format!("{selected} selected"))
+            let label = if kind == GridKind::Delta {
+                let selection = self.selections.get(kind);
+                let dl_bytes: u64 = self
+                    .grids
+                    .get(kind)
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        r.change == Some(ChangeKind::Add) && selection.contains(&r.key)
+                    })
+                    .filter_map(|r| r.size)
+                    .sum();
+                if dl_bytes > 0 {
+                    format!("{selected} selected · {} to download", format_bytes(dl_bytes))
+                } else {
+                    format!("{selected} selected")
+                }
+            } else {
+                format!("{selected} selected")
+            };
+            div().text_sm().text_color(p.text).child(label)
         } else {
             div()
                 .text_sm()

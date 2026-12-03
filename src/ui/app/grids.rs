@@ -3,6 +3,8 @@
 
 use super::{ContextMenuState, Modal, PreviewSlot, PreviewState, ProgressionApp};
 use crate::diff::{ModPreviewData, compute_snapshot};
+use crate::local_mods::ModDependency;
+use crate::process_guard::open_external_url;
 use crate::ui::overlays::fuzzy_filter_active_mods;
 use crate::ui::state::{Column, GridKind, Tab, build_rows};
 use gpui_kit::*;
@@ -146,12 +148,17 @@ impl ProgressionApp {
         }
     }
 
+    pub(crate) fn active_preview_slot(&self) -> PreviewSlot {
+        Self::slot_for(self.focused_grid())
+    }
+
     pub(crate) fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.context_menu = None;
         if self.tab == tab {
             return;
         }
         self.tab = tab;
+        self.main_preview.clear_nav();
         if self.main_preview.pinned.is_none() {
             let kind = tab.grid();
             let first = self
@@ -163,6 +170,194 @@ impl ProgressionApp {
             self.main_preview.set_shown(first);
         }
         cx.notify();
+    }
+
+    // ─── Keyboard & dependency preview navigation ───
+
+    /// Moves the preview cursor up or down in the focused grid, scrolling the
+    /// row into view and pinning its preview so keyboard browsing feels instant.
+    pub(crate) fn step_grid_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let kind = self.focused_grid();
+        let count = self.grids.get(kind).order.len();
+        if count == 0 {
+            return;
+        }
+        let slot = Self::slot_for(kind);
+        let current_pos = self
+            .preview_state(slot)
+            .shown
+            .as_ref()
+            .and_then(|shown| self.visible_pos_for_preview_key(kind, &shown.key));
+        let next_pos = match current_pos {
+            Some(cur) => {
+                if delta < 0 {
+                    cur.saturating_sub(delta.unsigned_abs())
+                } else {
+                    (cur + delta as usize).min(count - 1)
+                }
+            }
+            None => {
+                if delta < 0 {
+                    count - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let Some(src_idx) = self.grids.get(kind).visible_row(next_pos).map(|r| r.src_idx) else {
+            return;
+        };
+        let Some(preview) = self.preview_for(kind, src_idx).cloned() else {
+            return;
+        };
+        self.scrolls
+            .get(kind)
+            .scroll_to_item(next_pos, ScrollStrategy::Nearest);
+        self.request_lazy_metadata(&preview);
+        let state = self.preview_state_mut(slot);
+        state.clear_nav();
+        state.pinned = Some(preview.key.clone());
+        state.set_shown(Some(preview));
+        cx.notify();
+    }
+
+    /// Toggles selection on the currently focused/previewed row via Space.
+    pub(crate) fn toggle_focused_row(&mut self, cx: &mut Context<Self>) {
+        let kind = self.focused_grid();
+        let slot = Self::slot_for(kind);
+        let Some(shown_key) = self
+            .preview_state(slot)
+            .shown
+            .as_ref()
+            .map(|p| p.key.clone())
+        else {
+            return;
+        };
+        let Some(pos) = self.visible_pos_for_preview_key(kind, &shown_key) else {
+            return;
+        };
+        let Some((row_key, locked)) = self
+            .grids
+            .get(kind)
+            .visible_row(pos)
+            .map(|r| (r.key.clone(), r.locked))
+        else {
+            return;
+        };
+        if locked {
+            return;
+        }
+        self.selections.get_mut(kind).toggle_single(&row_key);
+        self.fx.toggled([row_key.as_str()]);
+        self.schedule_transient_wakeup(cx);
+        cx.notify();
+    }
+
+    /// Looks up a dependency across active, disabled, pending, and hidden snapshots.
+    pub(crate) fn find_preview_by_package(&self, package_id: &str) -> Option<ModPreviewData> {
+        let needle = package_id.trim().to_ascii_lowercase();
+        let s = &self.snapshot;
+        s.active
+            .iter()
+            .find(|a| a.package_id == needle)
+            .map(|a| a.preview.clone())
+            .or_else(|| {
+                s.disabled
+                    .iter()
+                    .find(|d| d.package_id == needle)
+                    .map(|d| d.preview.clone())
+            })
+            .or_else(|| {
+                s.pending
+                    .iter()
+                    .find(|p| p.package_id.as_deref() == Some(needle.as_str()))
+                    .map(|p| p.preview.clone())
+            })
+            .or_else(|| {
+                s.hidden
+                    .iter()
+                    .find(|h| h.preview.package_id.as_deref() == Some(needle.as_str()))
+                    .map(|h| h.preview.clone())
+            })
+    }
+
+    /// Jumps the preview pane to a clicked dependency (recording the previous
+    /// mod on the Back stack), or opens its Steam Workshop page if not installed.
+    pub(crate) fn navigate_to_dependency(
+        &mut self,
+        slot: PreviewSlot,
+        dep: &ModDependency,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.find_preview_by_package(&dep.package_id) {
+            self.request_lazy_metadata(&target);
+            self.scroll_grid_to_preview_key(slot, &target.key);
+            self.preview_state_mut(slot).navigate_to(target);
+            cx.notify();
+            return;
+        }
+        if let Some(raw_url) = dep.steam_workshop_url.as_deref()
+            && let Some(url) = normalize_workshop_url(raw_url)
+        {
+            let _ = open_external_url(&url);
+        }
+    }
+
+    pub(crate) fn navigate_preview_back(
+        &mut self,
+        slot: PreviewSlot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(prev) = self.preview_state_mut(slot).go_back() else {
+            return false;
+        };
+        let refreshed = self.find_preview(&prev.key).unwrap_or(prev);
+        self.request_lazy_metadata(&refreshed);
+        self.scroll_grid_to_preview_key(slot, &refreshed.key);
+        let state = self.preview_state_mut(slot);
+        state.pinned = Some(refreshed.key.clone());
+        state.set_shown(Some(refreshed));
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn navigate_preview_forward(
+        &mut self,
+        slot: PreviewSlot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next) = self.preview_state_mut(slot).go_forward() else {
+            return false;
+        };
+        let refreshed = self.find_preview(&next.key).unwrap_or(next);
+        self.request_lazy_metadata(&refreshed);
+        self.scroll_grid_to_preview_key(slot, &refreshed.key);
+        let state = self.preview_state_mut(slot);
+        state.pinned = Some(refreshed.key.clone());
+        state.set_shown(Some(refreshed));
+        cx.notify();
+        true
+    }
+
+    fn visible_pos_for_preview_key(&self, kind: GridKind, preview_key: &str) -> Option<usize> {
+        let grid = self.grids.get(kind);
+        grid.order.iter().position(|&row_idx| {
+            let src_idx = grid.rows[row_idx].src_idx;
+            self.preview_for(kind, src_idx)
+                .is_some_and(|pv| pv.key == preview_key)
+        })
+    }
+
+    fn scroll_grid_to_preview_key(&self, slot: PreviewSlot, preview_key: &str) {
+        let kind = match slot {
+            PreviewSlot::Main => self.tab.grid(),
+            PreviewSlot::Entire => GridKind::Entire,
+        };
+        if let Some(pos) = self.visible_pos_for_preview_key(kind, preview_key) {
+            self.scrolls
+                .get(kind)
+                .scroll_to_item(pos, ScrollStrategy::Center);
+        }
     }
 
     // ─── Pointer interactions ───
@@ -194,6 +389,7 @@ impl ProgressionApp {
         if state.pinned.as_deref() == Some(preview.key.as_str()) {
             state.pinned = None;
         } else {
+            state.clear_nav();
             state.pinned = Some(preview.key.clone());
             self.request_lazy_metadata(&preview);
             self.preview_state_mut(slot).set_shown(Some(preview));
@@ -335,5 +531,97 @@ impl ProgressionApp {
         } else {
             vec![grabbed.to_string()]
         }
+    }
+}
+
+/// Converts Steam protocol URLs (`steam://url/CommunityFilePage/<id>`) into
+/// standard HTTPS Steam Workshop links so `xdg-open` opens them cleanly.
+pub(crate) fn normalize_workshop_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(id_str) = trimmed
+        .strip_prefix("steam://url/CommunityFilePage/")
+        .or_else(|| trimmed.strip_prefix("steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id="))
+    {
+        let digits: String = id_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(format!(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id={digits}"
+            ));
+        }
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_workshop_url;
+    use crate::diff::ModPreviewData;
+    use crate::ui::app::PreviewState;
+
+    fn sample_preview(key: &str) -> ModPreviewData {
+        ModPreviewData {
+            key: key.to_string(),
+            title: key.to_string(),
+            workshop_id: None,
+            package_id: Some(key.to_string()),
+            author: None,
+            description: String::new(),
+            source_label: "Workshop".into(),
+            status_label: "Active".into(),
+            change_kind: None,
+            file_size: None,
+            time_updated: None,
+            subscriptions: None,
+            supported_versions: vec![],
+            tags: vec![],
+            dependencies: vec![],
+            warnings: vec![],
+            preview_image_path: None,
+            preview_url: None,
+            workshop_url: None,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn preview_history_navigates_back_and_forward_and_truncates_on_new_branch() {
+        let mut st = PreviewState::default();
+        st.set_shown(Some(sample_preview("mod.a")));
+        st.navigate_to(sample_preview("mod.b"));
+        st.navigate_to(sample_preview("mod.c"));
+
+        assert_eq!(st.shown.as_ref().unwrap().key, "mod.c");
+        assert!(st.can_go_back());
+        assert!(!st.can_go_forward());
+
+        assert_eq!(st.go_back().unwrap().key, "mod.b");
+        assert_eq!(st.go_back().unwrap().key, "mod.a");
+        assert!(!st.can_go_back());
+        assert!(st.can_go_forward());
+
+        assert_eq!(st.go_forward().unwrap().key, "mod.b");
+        // Navigating to a new dependency from B clears C from forward history
+        st.navigate_to(sample_preview("mod.d"));
+        assert!(!st.can_go_forward());
+        assert_eq!(st.go_back().unwrap().key, "mod.b");
+    }
+
+    #[::core::prelude::v1::test]
+    fn normalizes_steam_protocol_urls() {
+        assert_eq!(
+            normalize_workshop_url("steam://url/CommunityFilePage/2009463077").as_deref(),
+            Some("https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077")
+        );
+        assert_eq!(
+            normalize_workshop_url("https://steamcommunity.com/sharedfiles/filedetails/?id=123")
+                .as_deref(),
+            Some("https://steamcommunity.com/sharedfiles/filedetails/?id=123")
+        );
+        assert_eq!(normalize_workshop_url("not-a-url"), None);
     }
 }

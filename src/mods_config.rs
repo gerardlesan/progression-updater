@@ -200,6 +200,8 @@ impl LoadOrderContext {
     }
 }
 
+const MAX_MODS_CONFIG_BACKUPS: usize = 2;
+
 impl ModsConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
@@ -309,31 +311,54 @@ impl ModsConfig {
         out
     }
 
-    pub fn backup_file(path: &Path) -> Result<PathBuf> {
-        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    /// Copies `ModsConfig.xml` into `backups_dir` and rotates so at most 2
+    /// newest backups are kept, keeping RimWorld's `Config/` directory clean.
+    pub fn backup_file(path: &Path, backups_dir: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(backups_dir).with_context(|| {
+            format!(
+                "failed creating ModsConfig backup directory {}",
+                backups_dir.display()
+            )
+        })?;
+        let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f");
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("ModsConfig.xml");
-        let backup_name = format!("{file_name}.bak-{stamp}");
-        let mut backup_path = path.with_file_name(&backup_name);
-        let mut suffix = 1u32;
-        while backup_path.exists() {
-            backup_path = path.with_file_name(format!("{backup_name}-{suffix}"));
-            suffix += 1;
+        let prefix = format!("{file_name}.bak-");
+        let base_name = format!("{prefix}{stamp}");
+        let mut next_suffix: Option<u32> = None;
+        if let Ok(rd) = fs::read_dir(backups_dir) {
+            for entry in rd.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    if name == base_name {
+                        next_suffix = Some(next_suffix.unwrap_or(0).max(1));
+                    } else if let Some(rest) = name.strip_prefix(&format!("{base_name}-"))
+                        && let Ok(n) = rest.parse::<u32>()
+                    {
+                        next_suffix = Some(next_suffix.unwrap_or(0).max(n + 1));
+                    }
+                }
+            }
         }
+        let backup_name = match next_suffix {
+            Some(n) => format!("{base_name}-{n}"),
+            None => base_name,
+        };
+        let backup_path = backups_dir.join(&backup_name);
         fs::copy(path, &backup_path).with_context(|| {
             format!(
                 "failed creating ModsConfig backup at {}",
                 backup_path.display()
             )
         })?;
+        prune_old_backups(backups_dir, &prefix, MAX_MODS_CONFIG_BACKUPS, &backup_path);
         Ok(backup_path)
     }
 
-    pub fn save_with_backup(&self, path: &Path) -> Result<Option<PathBuf>> {
+    pub fn save_with_backup(&self, path: &Path, backups_dir: &Path) -> Result<Option<PathBuf>> {
         let backup = if path.exists() {
-            Some(Self::backup_file(path)?)
+            Some(Self::backup_file(path, backups_dir)?)
         } else {
             None
         };
@@ -506,6 +531,51 @@ impl ModsConfig {
         self.active_mods.insert(clamped, pkg);
         true
     }
+}
+
+fn prune_old_backups(backups_dir: &Path, prefix: &str, keep: usize, protect: &Path) {
+    let Ok(rd) = fs::read_dir(backups_dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.starts_with(prefix) {
+                return None;
+            }
+            let path = e.path();
+            path.is_file().then_some((name, path))
+        })
+        .collect();
+    if entries.len() <= keep {
+        return;
+    }
+    entries.sort_by(|(a, _), (b, _)| backup_sort_key(a, prefix).cmp(&backup_sort_key(b, prefix)));
+    let mut to_remove = entries.len().saturating_sub(keep);
+    for (_, path) in entries {
+        if to_remove == 0 {
+            break;
+        }
+        if path == protect {
+            continue;
+        }
+        let _ = fs::remove_file(path);
+        to_remove -= 1;
+    }
+}
+
+fn backup_sort_key(name: &str, prefix: &str) -> (String, u32) {
+    let rest = name.strip_prefix(prefix).unwrap_or(name);
+    // Formats: `YYYYMMDD-HHMMSS-mmm[-N]` (19 chars) or legacy `YYYYMMDD-HHMMSS[-N]` (15 chars).
+    for base_len in [19usize, 15usize] {
+        if rest.len() > base_len + 1 && rest.as_bytes().get(base_len) == Some(&b'-') {
+            if let Ok(n) = rest[base_len + 1..].parse::<u32>() {
+                return (rest[..base_len].to_string(), n);
+            }
+        }
+    }
+    (rest.to_string(), 0)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -726,9 +796,10 @@ mod tests {
     }
 
     #[test]
-    fn protects_core_and_creates_backup_on_save() {
+    fn protects_core_and_creates_rotating_backups_in_subfolder() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("ModsConfig.xml");
+        let backups_dir = tmp.path().join("backups");
         fs::write(&path, SAMPLE_XML).unwrap();
 
         let mut cfg = ModsConfig::load(&path).unwrap();
@@ -736,8 +807,21 @@ mod tests {
         assert!(cfg.remove_package("ludeon.rimworld.biotech").is_err());
         assert!(cfg.remove_package("vanillaexpanded.backgrounds").unwrap());
 
-        let backup = cfg.save_with_backup(&path).unwrap().unwrap();
-        assert!(backup.exists());
+        for _ in 0..4 {
+            let backup = cfg.save_with_backup(&path, &backups_dir).unwrap().unwrap();
+            assert!(backup.starts_with(&backups_dir));
+            assert!(backup.exists());
+        }
+
+        // Only 2 newest backups remain in `backups_dir`, and zero `.bak-*` beside `ModsConfig.xml`.
+        let bak_count = fs::read_dir(&backups_dir).unwrap().count();
+        assert_eq!(bak_count, 2);
+        let root_baks = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .count();
+        assert_eq!(root_baks, 0);
 
         let reloaded = ModsConfig::load(&path).unwrap();
         assert!(!reloaded.contains("vanillaexpanded.backgrounds"));

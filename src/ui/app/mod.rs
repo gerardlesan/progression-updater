@@ -16,7 +16,7 @@ use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
-use crate::sync::SyncProgress;
+use crate::sync::{DeleteTarget, SyncProgress};
 use crate::ui::overlays::SettingsForm;
 use crate::ui::preview::{BbBlock, parse_bbcode};
 use crate::ui::state::{Feedback, GridData, GridKind, Selection, Tab, Toast, UndoStack};
@@ -64,6 +64,7 @@ pub(crate) enum Modal {
     EntireList,
     History,
     Settings,
+    ConfirmDelete,
 }
 
 #[derive(Debug, Clone)]
@@ -109,11 +110,15 @@ pub(crate) enum PreviewSlot {
     Entire,
 }
 
+const MAX_NAV_HISTORY: usize = 50;
+
 #[derive(Default)]
 pub(crate) struct PreviewState {
     pub shown: Option<ModPreviewData>,
     pub pinned: Option<String>,
     pub parsed_description: Arc<Vec<BbBlock>>,
+    pub back_stack: Vec<ModPreviewData>,
+    pub forward_stack: Vec<ModPreviewData>,
 }
 
 impl PreviewState {
@@ -131,6 +136,57 @@ impl PreviewState {
             );
         }
         self.shown = next;
+    }
+
+    pub(crate) fn clear_nav(&mut self) {
+        self.back_stack.clear();
+        self.forward_stack.clear();
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    /// Navigates from the current preview to a dependency, pushing the current
+    /// preview onto the back stack and clearing forward history.
+    pub(crate) fn navigate_to(&mut self, next: ModPreviewData) {
+        if self.shown.as_ref().map(|p| p.key.as_str()) == Some(next.key.as_str()) {
+            self.pinned = Some(next.key.clone());
+            return;
+        }
+        if let Some(current) = self.shown.clone() {
+            if self.back_stack.len() >= MAX_NAV_HISTORY {
+                self.back_stack.remove(0);
+            }
+            self.back_stack.push(current);
+        }
+        self.forward_stack.clear();
+        self.pinned = Some(next.key.clone());
+        self.set_shown(Some(next));
+    }
+
+    pub(crate) fn go_back(&mut self) -> Option<ModPreviewData> {
+        let prev = self.back_stack.pop()?;
+        if let Some(current) = self.shown.clone() {
+            self.forward_stack.push(current);
+        }
+        self.pinned = Some(prev.key.clone());
+        self.set_shown(Some(prev.clone()));
+        Some(prev)
+    }
+
+    pub(crate) fn go_forward(&mut self) -> Option<ModPreviewData> {
+        let next = self.forward_stack.pop()?;
+        if let Some(current) = self.shown.clone() {
+            self.back_stack.push(current);
+        }
+        self.pinned = Some(next.key.clone());
+        self.set_shown(Some(next.clone()));
+        Some(next)
     }
 }
 
@@ -170,6 +226,7 @@ pub struct ProgressionApp {
     pub(crate) entire_search_input: Entity<InputState>,
     pub(crate) entire_query: String,
     pub(crate) history_selected: HashSet<(String, u64)>,
+    pub(crate) pending_delete: Vec<DeleteTarget>,
     pub(crate) settings: SettingsForm,
     pub(crate) toast: Option<Toast>,
 
@@ -280,6 +337,7 @@ impl ProgressionApp {
             entire_search_input,
             entire_query: String::new(),
             history_selected: HashSet::new(),
+            pending_delete: Vec::new(),
             settings,
             toast: None,
             apply_state: ApplyState::Idle,
@@ -366,12 +424,46 @@ impl Render for ProgressionApp {
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| {
+                    let slot = this.active_preview_slot();
+                    if this.navigate_preview_back(slot, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| {
+                    let slot = this.active_preview_slot();
+                    if this.navigate_preview_forward(slot, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
+                let key = ev.keystroke.key.as_str();
+                if key == "escape" {
                     if this.context_menu.is_some() {
                         this.close_context_menu(cx);
                     } else if this.modal != Modal::None {
                         this.close_modal(window, cx);
+                    }
+                } else if ev.keystroke.modifiers.alt && key == "left" {
+                    let slot = this.active_preview_slot();
+                    this.navigate_preview_back(slot, cx);
+                } else if ev.keystroke.modifiers.alt && key == "right" {
+                    let slot = this.active_preview_slot();
+                    this.navigate_preview_forward(slot, cx);
+                } else if this.context_menu.is_none()
+                    && matches!(this.modal, Modal::None | Modal::EntireList)
+                {
+                    match key {
+                        "up" => this.step_grid_cursor(-1, cx),
+                        "down" => this.step_grid_cursor(1, cx),
+                        "space" if this.modal == Modal::None => this.toggle_focused_row(cx),
+                        _ => {}
                     }
                 }
             }))

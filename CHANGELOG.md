@@ -4,7 +4,17 @@ All notable user-facing changes to Progression Updater are documented here.
 
 ## Unreleased
 
+### Added
+- Resolved Workshop author display names on pending additions (matching installed mods' authors first, with a cached Steam miniprofile fallback) so the **Author** column and preview pane fill in immediately.
+- Added a confirmation dialog before **Delete permanently from disk**, clearly calling out irreversible deletions for Local mods versus Workshop mods that can be re-downloaded via **Recent**.
+- Added keyboard navigation across grids (`Up`/`Down` to step through rows and update the preview, `Space` to toggle selection) and right-click context menu shortcuts for **Open mod folder**, **Copy Workshop ID**, and **Copy Package ID**.
+- Made preview **Dependency** pills clickable to jump straight to that dependency (or open its Steam Workshop page if uninstalled), with full **Back / Forward** history supporting mouse Back/Forward buttons, `Alt+Left`/`Alt+Right`, and preview navigation buttons.
+- Added total selected download size to the **Delta** toolbar (`N selected · X MB to download`) and missing-on-disk count to the **Entire List** subtitle.
+
 ### Changed
+- Moved `ModsConfig.xml` backups into `~/.local/share/progressionupdt/backups/` and rotated to keep only the 2 newest backups, keeping RimWorld's `Config/` directory clean.
+- Arranged the **Settings** popup into a compact two-column layout that fits cleanly in the window without needing a scrollbar (while retaining scroll support for future settings).
+- Guarded `Ctrl+1`–`3` tab shortcuts so tabs cannot switch behind an open modal.
 - Startup is dramatically faster on warm caches: local scans run in parallel across CPU cores, `MetadataCache` loads and saves strictly off the UI thread, known live and dead Workshop IDs are reused across launches, and unneeded cached metadata and thumbnails are pruned automatically in the background.
 - Replaced 80 ms UI polling with a reactive async channel and on-demand transient timers (0% idle CPU, instant event delivery), cached parsed preview BBCode so preview fades never re-parse descriptions per frame, and patched thumbnail/metadata arrivals in place instead of rebuilding the full 1,500+ mod snapshot.
 - Smoothed all UI animations for 100+ fps without increasing durations: GPU scale transform on checkbox toggles, fixed the clamped tab badge pulse animation, removed layout-reflowing margins on modal/toast/empty-state entrances, added a subtle enter animation on context menus, and added a sheen sweep on the loading bar.

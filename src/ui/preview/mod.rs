@@ -11,13 +11,14 @@ use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::theme::{change_icon, flat, icon, metal, palette};
 use crate::ui::widgets::icon_button;
 use chrono::{DateTime, Utc};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 
 impl ProgressionApp {
-    pub(crate) fn render_preview(&self, slot: PreviewSlot, _cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_preview(&self, slot: PreviewSlot, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let state = self.preview_state(slot);
         let pane = v_flex()
@@ -44,10 +45,10 @@ impl ProgressionApp {
             .p_4()
             .gap_4()
             .child(render_banner(data, loading))
-            .child(self.render_title_row(slot, data))
+            .child(self.render_title_row(slot, data, cx))
             .children(render_warnings(data))
             .child(render_properties(data))
-            .children(render_dependencies(data))
+            .children(self.render_dependencies(slot, data, cx))
             .child(render_description(&state.parsed_description, loading))
             // Content eases in when the previewed mod changes; the pane itself stays put.
             .with_animation(
@@ -58,9 +59,52 @@ impl ProgressionApp {
         pane.child(content).into_any_element()
     }
 
-    fn render_title_row(&self, slot: PreviewSlot, data: &ModPreviewData) -> impl IntoElement {
+    fn render_title_row(
+        &self,
+        slot: PreviewSlot,
+        data: &ModPreviewData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = palette();
         let change = data.change_kind;
+        let state = self.preview_state(slot);
+        let show_nav = state.can_go_back() || state.can_go_forward();
+        let can_back = state.can_go_back();
+        let can_forward = state.can_go_forward();
+
+        let nav_buttons = show_nav.then(|| {
+            h_flex()
+                .gap_0p5()
+                .items_center()
+                .child(
+                    icon_button(
+                        ElementId::Name(format!("preview-back-{slot:?}").into()),
+                        icon::BACK,
+                        "Back (Mouse Back / Alt+Left)",
+                        None,
+                        can_back,
+                    )
+                    .when(can_back, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_preview_back(slot, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    icon_button(
+                        ElementId::Name(format!("preview-fwd-{slot:?}").into()),
+                        icon::FORWARD,
+                        "Forward (Mouse Forward / Alt+Right)",
+                        None,
+                        can_forward,
+                    )
+                    .when(can_forward, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_preview_forward(slot, cx);
+                        }))
+                    }),
+                )
+        });
 
         let workshop = data.workshop_url.clone().map(|url| {
             icon_button(
@@ -80,7 +124,7 @@ impl ProgressionApp {
             .child(
                 h_flex()
                     .items_start()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex_1()
@@ -91,6 +135,7 @@ impl ProgressionApp {
                             .text_color(p.text)
                             .child(data.title.clone()),
                     )
+                    .children(nav_buttons)
                     .children(workshop),
             )
             .child(
@@ -104,6 +149,83 @@ impl ProgressionApp {
                     .child(div().text_color(p.text_subtle).child("·"))
                     .child(data.source_label.clone()),
             )
+    }
+
+    fn render_dependencies(
+        &self,
+        slot: PreviewSlot,
+        data: &ModPreviewData,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if data.dependencies.is_empty() {
+            return None;
+        }
+        let p = palette();
+        let slug = match slot {
+            PreviewSlot::Main => "main",
+            PreviewSlot::Entire => "entire",
+        };
+        let pills: Vec<AnyElement> = data
+            .dependencies
+            .iter()
+            .enumerate()
+            .map(|(i, dep)| {
+                let in_app = self.find_preview_by_package(&dep.package_id).is_some();
+                let has_url = dep
+                    .steam_workshop_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty());
+                let clickable = in_app || has_url;
+                let label = dep
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| dep.package_id.clone());
+                let tip = if in_app {
+                    format!("Preview {label} (Mouse Back returns)")
+                } else if has_url {
+                    format!("Open {label} on Steam Workshop")
+                } else {
+                    dep.package_id.clone()
+                };
+                let dep_cloned = dep.clone();
+                h_flex()
+                    .id(ElementId::Name(format!("dep-{slug}-{}-{i}", data.key).into()))
+                    .px_2()
+                    .py_0p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if in_app { p.border } else { p.warning.opacity(0.45) })
+                    .text_xs()
+                    .text_color(if in_app { p.text_muted } else { p.warning })
+                    .child(label)
+                    .when(!in_app && has_url, |el| {
+                        el.child(flat(icon::EXTERNAL, px(10.), p.warning))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(clickable, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(p.wash_selected)
+                                    .border_color(p.border_strong)
+                                    .text_color(p.text)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.navigate_to_dependency(slot, &dep_cloned, cx);
+                            }))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            v_flex()
+                .gap_2()
+                .child(section_title(icon::DEPENDENCIES, "Dependencies"))
+                .child(h_flex().flex_wrap().gap_1().children(pills)),
+        )
     }
 }
 
@@ -276,35 +398,6 @@ fn section_title(glyph: &'static str, title: &'static str) -> impl IntoElement {
         .text_color(p.text_muted)
         .child(metal(glyph, px(12.)).opacity(0.75))
         .child(title)
-}
-
-fn render_dependencies(data: &ModPreviewData) -> Option<impl IntoElement> {
-    if data.dependencies.is_empty() {
-        return None;
-    }
-    let p = palette();
-    Some(
-        v_flex()
-            .gap_2()
-            .child(section_title(icon::DEPENDENCIES, "Dependencies"))
-            .child(h_flex().flex_wrap().gap_1().children(data.dependencies.iter().map(
-                move |dep| {
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(p.border)
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(
-                            dep.display_name
-                                .clone()
-                                .unwrap_or_else(|| dep.package_id.clone()),
-                        )
-                },
-            ))),
-    )
 }
 
 fn render_description(blocks: &[BbBlock], loading: bool) -> impl IntoElement {

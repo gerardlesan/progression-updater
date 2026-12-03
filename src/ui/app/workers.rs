@@ -296,6 +296,11 @@ impl ProgressionApp {
                 if !meta.tags.is_empty() {
                     updated.tags = meta.tags.clone();
                 }
+                if updated.author.is_none()
+                    && let Some(name) = meta.creator_name.as_ref().filter(|a| !a.trim().is_empty())
+                {
+                    updated.author = Some(name.clone());
+                }
                 if updated.preview_url.is_none() {
                     updated.preview_url = meta.preview_url.clone();
                 }
@@ -635,6 +640,28 @@ impl ProgressionApp {
                     }
                 }
 
+                // Resolve missing author display names for pending additions (installed mods
+                // already have authors from About.xml; we seed `known_creators` from them first
+                // so known modpack authors like `ferny` resolve with zero extra network calls).
+                let addition_wids: Vec<u64> = upstream_live_ids
+                    .iter()
+                    .copied()
+                    .filter(|wid| !local_index.by_workshop_id.contains_key(wid))
+                    .collect();
+                if !addition_wids.is_empty() {
+                    let mut known_creators = build_known_creators(&local_index, &cache.items);
+                    let updated_author_wids = client.resolve_missing_authors(
+                        &mut cache.items,
+                        &addition_wids,
+                        &mut known_creators,
+                    );
+                    for wid in updated_author_wids {
+                        if let Some(meta) = cache.items.get(&wid) {
+                            fetched_live.insert(wid, meta.clone());
+                        }
+                    }
+                }
+
                 if !fetched_live.is_empty() || !fetched_dead.is_empty() {
                     let _ = MetadataCache::update_on_disk(&dirs, |disk| {
                         for (wid, meta) in fetched_live {
@@ -678,8 +705,10 @@ impl ProgressionApp {
             let tx = self.event_tx.clone();
             thread::spawn(move || {
                 if let Ok(client) = SteamWebClient::new()
-                    && let Ok((live, _)) = client.fetch_file_details(&[wid])
+                    && let Ok((mut live, _)) = client.fetch_file_details(&[wid])
                 {
+                    let mut known = HashMap::new();
+                    client.resolve_missing_authors(&mut live, &[wid], &mut known);
                     let _ = tx.send_blocking(WorkerEvent::MetaFetched {
                         items: live,
                         persist: true,
@@ -768,4 +797,46 @@ impl ProgressionApp {
         });
         cx.notify();
     }
+}
+
+/// Maps `creator_steam_id -> display author` using cached persona names and
+/// already-installed Workshop mods' `About.xml` `<author>` values (picking the
+/// most common non-empty author string per creator ID).
+fn build_known_creators(
+    local_index: &LocalModIndex,
+    cached: &HashMap<u64, WorkshopItemMeta>,
+) -> HashMap<String, String> {
+    let mut known: HashMap<String, String> = HashMap::new();
+    let mut vote_counts: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+
+    for (wid, meta) in cached {
+        let Some(sid) = meta.creator_steam_id.as_deref() else {
+            continue;
+        };
+        if let Some(name) = meta.creator_name.as_deref().filter(|n| !n.trim().is_empty()) {
+            known.entry(sid.to_string()).or_insert_with(|| name.to_string());
+        }
+        if let Some(local) = local_index.by_workshop_id.get(wid) {
+            let author = local.author.trim();
+            if !author.is_empty() {
+                *vote_counts.entry(sid).or_default().entry(author).or_insert(0) += 1;
+            }
+        }
+    }
+
+    for (sid, counts) in vote_counts {
+        if known.contains_key(sid) {
+            continue;
+        }
+        if let Some((best_author, _)) = counts
+            .into_iter()
+            .max_by(|(a_name, a_cnt), (b_name, b_cnt)| {
+                a_cnt.cmp(b_cnt).then_with(|| b_name.len().cmp(&a_name.len()))
+            })
+        {
+            known.insert(sid.to_string(), best_author.to_string());
+        }
+    }
+
+    known
 }

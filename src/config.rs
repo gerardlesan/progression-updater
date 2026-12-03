@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct AppDirs {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub backups_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub thumbnails_dir: PathBuf,
 }
@@ -20,12 +21,14 @@ impl AppDirs {
 
         let config_dir = config_base.join(APP_SLUG);
         let data_dir = data_base.join(APP_SLUG);
+        let backups_dir = data_dir.join("backups");
         let cache_dir = cache_base.join(APP_SLUG);
         let thumbnails_dir = cache_dir.join("thumbnails");
 
         Ok(Self {
             config_dir,
             data_dir,
+            backups_dir,
             cache_dir,
             thumbnails_dir,
         })
@@ -34,11 +37,13 @@ impl AppDirs {
     pub fn from_root(root: &Path) -> Self {
         let config_dir = root.join("config");
         let data_dir = root.join("data");
+        let backups_dir = data_dir.join("backups");
         let cache_dir = root.join("cache");
         let thumbnails_dir = cache_dir.join("thumbnails");
         Self {
             config_dir,
             data_dir,
+            backups_dir,
             cache_dir,
             thumbnails_dir,
         }
@@ -47,6 +52,7 @@ impl AppDirs {
     pub fn ensure_all(&self) -> Result<()> {
         fs::create_dir_all(&self.config_dir)?;
         fs::create_dir_all(&self.data_dir)?;
+        fs::create_dir_all(&self.backups_dir)?;
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.thumbnails_dir)?;
         Ok(())

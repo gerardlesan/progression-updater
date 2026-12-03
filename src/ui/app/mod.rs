@@ -18,14 +18,16 @@ use crate::process_guard::RuntimeGuardStatus;
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
 use crate::sync::SyncProgress;
 use crate::ui::overlays::SettingsForm;
+use crate::ui::preview::{BbBlock, parse_bbcode};
 use crate::ui::state::{Feedback, GridData, GridKind, Selection, Tab, Toast, UndoStack};
 use crate::ui::theme::palette;
+use async_channel::{Receiver, Sender};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Instant;
 use workers::WorkerEvent;
 
@@ -110,6 +112,25 @@ pub(crate) enum PreviewSlot {
 pub(crate) struct PreviewState {
     pub shown: Option<ModPreviewData>,
     pub pinned: Option<String>,
+    pub parsed_description: Arc<Vec<BbBlock>>,
+}
+
+impl PreviewState {
+    pub(crate) fn set_shown(&mut self, next: Option<ModPreviewData>) {
+        let same_desc = match (&self.shown, &next) {
+            (Some(a), Some(b)) => a.description == b.description,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_desc {
+            self.parsed_description = Arc::new(
+                next.as_ref()
+                    .map(|d| parse_bbcode(&d.description))
+                    .unwrap_or_default(),
+            );
+        }
+        self.shown = next;
+    }
 }
 
 pub struct ProgressionApp {
@@ -162,6 +183,7 @@ pub struct ProgressionApp {
 
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
+    pub(crate) transient_wake_task: Option<Task<()>>,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -191,14 +213,15 @@ impl ProgressionApp {
             },
         )];
 
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = async_channel::unbounded();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
         let mut app = Self {
             hidden_store: HiddenStore::load(&dirs).unwrap_or_default(),
             history_store: HistoryStore::load(&dirs).unwrap_or_default(),
-            metadata_cache: MetadataCache::load(&dirs).unwrap_or_default(),
+            // Loaded off the UI thread by the first refresh so the window opens immediately.
+            metadata_cache: MetadataCache::default(),
             dirs,
             config,
             paths,
@@ -234,6 +257,7 @@ impl ProgressionApp {
             fx: Feedback::default(),
             event_tx,
             event_rx,
+            transient_wake_task: None,
             focus_handle,
             _subscriptions: subscriptions,
         };

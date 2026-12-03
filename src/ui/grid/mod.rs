@@ -174,6 +174,24 @@ impl ProgressionApp {
                                                 .from(0.0),
                                                 |el, f| el.w(relative(f.clamp(0.0, 1.0))),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(72.))
+                                            .bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
+                                                linear_color_stop(hsla(0.0, 0.0, 1.0, 0.14), 1.0),
+                                            ))
+                                            .with_animation(
+                                                "initial-load-sheen",
+                                                Animation::new(Duration::from_millis(1400))
+                                                    .repeat(),
+                                                |el, t| el.left(px(-72. + 432. * t)),
+                                            ),
                                     ),
                             ),
                     ),
@@ -215,11 +233,14 @@ impl ProgressionApp {
             .p_8()
             .on_click(cx.listener(move |this, _, _, cx| this.unpin_preview(slot, cx)))
             .child(
-                metal(glyph, px(34.)).with_animation(
-                    ElementId::Name(format!("empty-{}", kind.slug()).into()),
-                    Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t).mt(px(8. * (1. - t))),
-                ),
+                div()
+                    .relative()
+                    .child(metal(glyph, px(34.)))
+                    .with_animation(
+                        ElementId::Name(format!("empty-{}", kind.slug()).into()),
+                        Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).top(px(8. * (1. - t))),
+                    ),
             )
             .child(
                 div()

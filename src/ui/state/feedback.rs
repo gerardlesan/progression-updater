@@ -71,6 +71,20 @@ impl Feedback {
         self.tab_bumps[index]
     }
 
+    /// How long until the soonest active toggle or flash animation expires.
+    pub fn next_expiry(&self) -> Option<Duration> {
+        let mut soonest: Option<Duration> = None;
+        for (_, at) in self.toggles.values() {
+            let rem = TOGGLE_WINDOW.saturating_sub(at.elapsed());
+            soonest = Some(soonest.map_or(rem, |p| p.min(rem)));
+        }
+        for (_, at) in self.flashes.values() {
+            let rem = FLASH_WINDOW.saturating_sub(at.elapsed());
+            soonest = Some(soonest.map_or(rem, |p| p.min(rem)));
+        }
+        soonest
+    }
+
     /// Forgets expired events. Returns whether any were dropped.
     pub fn prune(&mut self) -> bool {
         let before = self.toggles.len() + self.flashes.len();
@@ -99,13 +113,17 @@ pub struct Toast {
 }
 
 impl Toast {
-    pub fn expired(&self) -> bool {
+    pub fn remaining(&self) -> Duration {
         let lifetime = if self.tone == Tone::Error {
             ERROR_TOAST_LIFETIME
         } else {
             TOAST_LIFETIME
         };
-        self.shown_at.elapsed() >= lifetime
+        lifetime.saturating_sub(self.shown_at.elapsed())
+    }
+
+    pub fn expired(&self) -> bool {
+        self.remaining().is_zero()
     }
 }
 

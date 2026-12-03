@@ -50,10 +50,10 @@ impl ProgressionApp {
         };
         match self.run_op(&op) {
             Ok(()) => {
-                self.show_toast(op.summary(), Tone::Success, true);
+                self.show_toast_and_wake(op.summary(), Tone::Success, true, cx);
                 self.undo.record(op);
             }
-            Err(err) => self.show_toast(err, Tone::Error, false),
+            Err(err) => self.show_toast_and_wake(err, Tone::Error, false, cx),
         }
         cx.notify();
     }
@@ -65,12 +65,12 @@ impl ProgressionApp {
         let inverse = op.inverse();
         match self.run_op(&inverse) {
             Ok(()) => {
-                self.show_toast(format!("Undone: {}", op.summary()), Tone::Info, false);
+                self.show_toast_and_wake(format!("Undone: {}", op.summary()), Tone::Info, false, cx);
                 self.undo.undone(op);
             }
             Err(err) => {
                 self.undo.undo_failed(op);
-                self.show_toast(format!("Could not undo: {err}"), Tone::Error, false);
+                self.show_toast_and_wake(format!("Could not undo: {err}"), Tone::Error, false, cx);
             }
         }
         cx.notify();
@@ -82,12 +82,12 @@ impl ProgressionApp {
         };
         match self.run_op(&op) {
             Ok(()) => {
-                self.show_toast(format!("Redone: {}", op.summary()), Tone::Info, false);
+                self.show_toast_and_wake(format!("Redone: {}", op.summary()), Tone::Info, false, cx);
                 self.undo.redone(op);
             }
             Err(err) => {
                 self.undo.redo_failed(op);
-                self.show_toast(format!("Could not redo: {err}"), Tone::Error, false);
+                self.show_toast_and_wake(format!("Could not redo: {err}"), Tone::Error, false, cx);
             }
         }
         cx.notify();
@@ -214,10 +214,10 @@ impl ProgressionApp {
         let op = UndoOp::Disable(packages);
         match self.run_op(&op) {
             Ok(()) => {
-                self.show_toast(op.summary(), Tone::Success, true);
+                self.show_toast_and_wake(op.summary(), Tone::Success, true, cx);
                 self.undo.record(op);
             }
-            Err(err) => self.show_toast(err, Tone::Error, false),
+            Err(err) => self.show_toast_and_wake(err, Tone::Error, false, cx),
         }
         cx.notify();
     }
@@ -301,8 +301,8 @@ impl ProgressionApp {
 
     pub(crate) fn launch_game(&mut self, cx: &mut Context<Self>) {
         match launch_rimworld(&self.paths.steam_bin) {
-            Ok(()) => self.show_toast("Launching RimWorld through Steam", Tone::Info, false),
-            Err(e) => self.show_toast(format!("Could not launch RimWorld: {e}"), Tone::Error, false),
+            Ok(()) => self.show_toast_and_wake("Launching RimWorld through Steam", Tone::Info, false, cx),
+            Err(e) => self.show_toast_and_wake(format!("Could not launch RimWorld: {e}"), Tone::Error, false, cx),
         }
         cx.notify();
     }
@@ -338,19 +338,30 @@ impl ProgressionApp {
                 self.config = config;
                 self.paths = self.config.resolve_paths();
                 if let Err(e) = self.config.save(&self.dirs) {
-                    self.show_toast(format!("Could not save settings: {e}"), Tone::Error, false);
+                    self.show_toast_and_wake(format!("Could not save settings: {e}"), Tone::Error, false, cx);
                 } else {
                     self.close_modal(window, cx);
-                    self.show_toast("Settings saved", Tone::Success, false);
+                    self.show_toast_and_wake("Settings saved", Tone::Success, false, cx);
                     self.trigger_refresh(cx);
                 }
             }
-            Err(message) => self.show_toast(message, Tone::Error, false),
+            Err(message) => self.show_toast_and_wake(message, Tone::Error, false, cx),
         }
         cx.notify();
     }
 
     // ─── Feedback ───
+
+    pub(crate) fn show_toast_and_wake(
+        &mut self,
+        text: impl Into<String>,
+        tone: Tone,
+        undoable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast(text, tone, undoable);
+        self.schedule_transient_wakeup(cx);
+    }
 
     pub(crate) fn show_toast(&mut self, text: impl Into<String>, tone: Tone, undoable: bool) {
         self.toast = Some(Toast {

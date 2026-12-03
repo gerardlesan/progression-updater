@@ -3,12 +3,13 @@
 
 mod bbcode;
 
+pub use bbcode::{BbBlock, parse_bbcode};
+
 use crate::diff::ModPreviewData;
 use crate::process_guard::open_external_url;
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::theme::{change_icon, flat, icon, metal, palette};
 use crate::ui::widgets::icon_button;
-use bbcode::{BbBlock, parse_bbcode};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -47,7 +48,7 @@ impl ProgressionApp {
             .children(render_warnings(data))
             .child(render_properties(data))
             .children(render_dependencies(data))
-            .child(render_description(data, loading))
+            .child(render_description(&state.parsed_description, loading))
             // Content eases in when the previewed mod changes; the pane itself stays put.
             .with_animation(
                 ElementId::Name(format!("preview-{slug}-{}", data.key).into()),
@@ -306,9 +307,8 @@ fn render_dependencies(data: &ModPreviewData) -> Option<impl IntoElement> {
     )
 }
 
-fn render_description(data: &ModPreviewData, loading: bool) -> impl IntoElement {
+fn render_description(blocks: &[BbBlock], loading: bool) -> impl IntoElement {
     let p = palette();
-    let blocks = parse_bbcode(&data.description);
     let body = if blocks.is_empty() {
         vec![
             div()
@@ -323,7 +323,7 @@ fn render_description(data: &ModPreviewData, loading: bool) -> impl IntoElement 
         ]
     } else {
         blocks
-            .into_iter()
+            .iter()
             .take(60)
             .map(|block| match block {
                 BbBlock::Heading(h) => div()
@@ -331,13 +331,13 @@ fn render_description(data: &ModPreviewData, loading: bool) -> impl IntoElement 
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
-                    .child(h)
+                    .child(h.clone())
                     .into_any_element(),
                 BbBlock::Paragraph(text) => div()
                     .text_xs()
                     .line_height(relative(1.5))
                     .text_color(p.text_muted)
-                    .child(text)
+                    .child(text.clone())
                     .into_any_element(),
                 BbBlock::Bullet(text) => h_flex()
                     .items_start()
@@ -350,7 +350,7 @@ fn render_description(data: &ModPreviewData, loading: bool) -> impl IntoElement 
                             .text_xs()
                             .line_height(relative(1.45))
                             .text_color(p.text_muted)
-                            .child(text),
+                            .child(text.clone()),
                     )
                     .into_any_element(),
                 BbBlock::Quote(text) => div()
@@ -359,7 +359,7 @@ fn render_description(data: &ModPreviewData, loading: bool) -> impl IntoElement 
                     .border_color(p.border_strong)
                     .text_xs()
                     .text_color(p.text_subtle)
-                    .child(text)
+                    .child(text.clone())
                     .into_any_element(),
                 BbBlock::Divider => div()
                     .h(px(1.))

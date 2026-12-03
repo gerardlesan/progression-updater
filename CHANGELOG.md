@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Changed
+- Startup is dramatically faster on warm caches: local scans run in parallel across CPU cores, `MetadataCache` loads and saves strictly off the UI thread, known live and dead Workshop IDs are reused across launches, and unneeded cached metadata and thumbnails are pruned automatically in the background.
+- Replaced 80 ms UI polling with a reactive async channel and on-demand transient timers (0% idle CPU, instant event delivery), cached parsed preview BBCode so preview fades never re-parse descriptions per frame, and patched thumbnail/metadata arrivals in place instead of rebuilding the full 1,500+ mod snapshot.
+- Smoothed all UI animations for 100+ fps without increasing durations: GPU scale transform on checkbox toggles, fixed the clamped tab badge pulse animation, removed layout-reflowing margins on modal/toast/empty-state entrances, added a subtle enter animation on context menus, and added a sheen sweep on the loading bar.
+- Repositioned **Apply** to the right of **Entire List** and **Recent** on the left side of the bottom bar, with a smaller symmetrical layout placing the selection count directly beside the label.
+
 ## 0.2 - 2026-12-03
 
 Install: download `progressionupdt-0.2-linux-x86_64.sh` and run `bash progressionupdt-0.2-linux-x86_64.sh`. Needs Linux x86_64 with Vulkan, Steam and RimWorld.

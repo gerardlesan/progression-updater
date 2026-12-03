@@ -88,25 +88,60 @@ impl LocalModIndex {
             }
         }
 
-        // 3. Steam Workshop content/294100/<id>
+        // 3. Steam Workshop content/294100/<id> (parallelized across CPU cores for fast startup)
         if paths.workshop_content_dir.is_dir() {
-            for entry in read_dir_sorted(&paths.workshop_content_dir) {
-                let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let Ok(wid) = name.parse::<u64>() else {
-                    continue;
-                };
-                if let Some(mut info) = parse_mod_folder(&entry, ModSource::Workshop, Some(wid)) {
-                    if let Some(acf) = acf_meta.get(&wid) {
-                        if acf.size > 0 {
-                            info.disk_size = Some(acf.size);
-                        }
-                        if acf.time_updated > 0 {
-                            info.disk_time_updated = Some(acf.time_updated);
+            let entries: Vec<(PathBuf, u64)> = read_dir_sorted(&paths.workshop_content_dir)
+                .into_iter()
+                .filter_map(|entry| {
+                    let wid = entry.file_name()?.to_str()?.parse::<u64>().ok()?;
+                    Some((entry, wid))
+                })
+                .collect();
+
+            if !entries.is_empty() {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(entries.len());
+                let chunk_size = entries.len().div_ceil(workers);
+                let mut parsed_chunks: Vec<Vec<LocalModInfo>> = Vec::with_capacity(workers);
+
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in entries.chunks(chunk_size) {
+                        let acf_ref = &acf_meta;
+                        handles.push(scope.spawn(move || {
+                            let mut local_out = Vec::with_capacity(chunk.len());
+                            for (entry, wid) in chunk {
+                                if let Some(mut info) =
+                                    parse_mod_folder(entry, ModSource::Workshop, Some(*wid))
+                                {
+                                    if let Some(acf) = acf_ref.get(wid) {
+                                        if acf.size > 0 {
+                                            info.disk_size = Some(acf.size);
+                                        }
+                                        if acf.time_updated > 0 {
+                                            info.disk_time_updated = Some(acf.time_updated);
+                                        }
+                                    }
+                                    local_out.push(info);
+                                }
+                            }
+                            local_out
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok(list) = h.join() {
+                            parsed_chunks.push(list);
                         }
                     }
-                    index.insert(info);
+                });
+
+                for list in parsed_chunks {
+                    for info in list {
+                        index.insert(info);
+                    }
                 }
             }
         }

@@ -5280,6 +5280,7 @@ name = "progressionupdt"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "chrono",
  "dirs 6.0.0",
  "gpui-kit",

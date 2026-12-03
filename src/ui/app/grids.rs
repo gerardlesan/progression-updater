@@ -31,6 +31,10 @@ impl ProgressionApp {
         ]);
     }
 
+    pub(crate) fn rebuild_grids_only(&mut self) {
+        self.rebuild_grids();
+    }
+
     fn rebuild_grids(&mut self) {
         for kind in GridKind::ALL {
             let rows = build_rows(kind, &self.snapshot);
@@ -55,12 +59,13 @@ impl ProgressionApp {
             data.order = fuzzy_filter_active_mods(&self.snapshot.active, &self.entire_query);
         }
         if self.entire_preview.shown.is_none() {
-            self.entire_preview.shown = self
+            let first = self
                 .grids
                 .get(GridKind::Entire)
                 .visible_row(0)
                 .and_then(|r| self.preview_for(GridKind::Entire, r.src_idx))
                 .cloned();
+            self.entire_preview.set_shown(first);
         }
     }
 
@@ -79,7 +84,7 @@ impl ProgressionApp {
                 None
             };
             let state = self.preview_state_mut(slot);
-            state.shown = refreshed.or(fallback);
+            state.set_shown(refreshed.or(fallback));
             if state.pinned.is_some()
                 && state.pinned.as_deref() != state.shown.as_ref().map(|p| p.key.as_str())
             {
@@ -148,12 +153,13 @@ impl ProgressionApp {
         self.tab = tab;
         if self.main_preview.pinned.is_none() {
             let kind = tab.grid();
-            self.main_preview.shown = self
+            let first = self
                 .grids
                 .get(kind)
                 .visible_row(0)
                 .and_then(|r| self.preview_for(kind, r.src_idx))
                 .cloned();
+            self.main_preview.set_shown(first);
         }
         cx.notify();
     }
@@ -172,7 +178,7 @@ impl ProgressionApp {
             return;
         }
         self.request_lazy_metadata(&preview);
-        self.preview_state_mut(slot).shown = Some(preview);
+        self.preview_state_mut(slot).set_shown(Some(preview));
         cx.notify();
     }
 
@@ -189,7 +195,7 @@ impl ProgressionApp {
         } else {
             state.pinned = Some(preview.key.clone());
             self.request_lazy_metadata(&preview);
-            self.preview_state_mut(slot).shown = Some(preview);
+            self.preview_state_mut(slot).set_shown(Some(preview));
         }
         cx.notify();
     }
@@ -213,8 +219,9 @@ impl ProgressionApp {
             self.request_lazy_metadata(&preview);
             let state = self.preview_state_mut(slot);
             state.pinned = Some(preview.key.clone());
-            state.shown = Some(preview);
+            state.set_shown(Some(preview));
         }
+        self.schedule_transient_wakeup(cx);
         cx.notify();
     }
 
@@ -242,6 +249,7 @@ impl ProgressionApp {
         if selection.is_empty() && !locked {
             selection.select_single(&key);
             self.fx.toggled([key.as_str()]);
+        self.schedule_transient_wakeup(cx);
         }
         self.context_menu = Some(ContextMenuState {
             kind,
@@ -268,12 +276,14 @@ impl ProgressionApp {
         let keys = data.visible_keys();
         let changed = self.selections.get_mut(kind).press(&keys, pos, shift);
         self.fx.toggled(changed.iter().map(String::as_str));
+        self.schedule_transient_wakeup(cx);
         cx.notify();
     }
 
     pub(crate) fn paint_check(&mut self, kind: GridKind, key: &str, cx: &mut Context<Self>) {
         if self.selections.get_mut(kind).paint_over(key) {
             self.fx.toggled([key]);
+            self.schedule_transient_wakeup(cx);
             cx.notify();
         }
     }
@@ -295,6 +305,7 @@ impl ProgressionApp {
             .collect();
         self.selections.get_mut(kind).toggle_all(&keys);
         self.fx.toggled(keys);
+        self.schedule_transient_wakeup(cx);
         cx.notify();
     }
 

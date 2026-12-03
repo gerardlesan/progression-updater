@@ -95,6 +95,105 @@ impl DiffSnapshot {
             .filter(|c| c.kind == ChangeKind::Remove)
             .count()
     }
+
+    /// Patches the cached thumbnail path for a single Workshop ID in-place without
+    /// rebuilding the entire 1,500+ mod snapshot.
+    pub fn patch_thumbnail(&mut self, workshop_id: u64, path: &std::path::Path) -> bool {
+        let mut changed = false;
+        let p = Some(path.to_path_buf());
+        for item in &mut self.pending {
+            if item.workshop_id == workshop_id {
+                item.preview.preview_image_path = p.clone();
+                changed = true;
+            }
+        }
+        for item in &mut self.hidden {
+            if item.workshop_id == workshop_id {
+                item.preview.preview_image_path = p.clone();
+                changed = true;
+            }
+        }
+        for item in &mut self.disabled {
+            if item.workshop_id == Some(workshop_id) {
+                item.preview.preview_image_path = p.clone();
+                changed = true;
+            }
+        }
+        for item in &mut self.active {
+            if item.workshop_id == Some(workshop_id) {
+                item.preview.preview_image_path = p.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Patches freshly fetched Workshop metadata for one Workshop ID in-place so
+    /// lazy hover fetches and background refreshes never rebuild the full snapshot.
+    pub fn patch_metadata(&mut self, meta: &WorkshopItemMeta) -> bool {
+        let mut changed = false;
+        let apply = |preview: &mut ModPreviewData| {
+            if !meta.title.trim().is_empty() {
+                preview.title = meta.title.clone();
+            }
+            if !meta.description.trim().is_empty() {
+                preview.description = meta.description.clone();
+            }
+            if meta.file_size > 0 {
+                preview.file_size = Some(meta.file_size);
+            }
+            if meta.time_updated > 0 {
+                preview.time_updated = Some(meta.time_updated);
+            }
+            if meta.subscriptions > 0 {
+                preview.subscriptions = Some(meta.subscriptions);
+            }
+            if !meta.tags.is_empty() {
+                preview.tags = meta.tags.clone();
+            }
+            if preview.preview_url.is_none() {
+                preview.preview_url = meta.preview_url.clone();
+            }
+        };
+
+        for item in &mut self.pending {
+            if item.workshop_id == meta.workshop_id {
+                if !meta.title.trim().is_empty() {
+                    item.title = meta.title.clone();
+                }
+                apply(&mut item.preview);
+                changed = true;
+            }
+        }
+        for item in &mut self.hidden {
+            if item.workshop_id == meta.workshop_id {
+                if !meta.title.trim().is_empty() {
+                    item.title = meta.title.clone();
+                }
+                apply(&mut item.preview);
+                changed = true;
+            }
+        }
+        for item in &mut self.disabled {
+            if item.workshop_id == Some(meta.workshop_id) {
+                if !meta.title.trim().is_empty() {
+                    item.title = meta.title.clone();
+                }
+                apply(&mut item.preview);
+                changed = true;
+            }
+        }
+        for item in &mut self.active {
+            if item.workshop_id == Some(meta.workshop_id) {
+                if !meta.title.trim().is_empty() {
+                    item.title = meta.title.clone();
+                }
+                apply(&mut item.preview);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 pub fn compute_snapshot(

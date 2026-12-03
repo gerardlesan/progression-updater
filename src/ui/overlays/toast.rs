@@ -20,6 +20,7 @@ impl ProgressionApp {
         };
         let pill = h_flex()
             .id(("toast", toast.id as usize))
+            .relative()
             .max_w(px(560.))
             .min_h(px(38.))
             .pl_3()
@@ -68,7 +69,7 @@ impl ProgressionApp {
             .with_animation(
                 ("toast-in", toast.id as usize),
                 Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t).mt(px(12. * (1. - t))),
+                |el, t| el.opacity(t).top(px(10. * (1. - t))),
             );
 
         Some(

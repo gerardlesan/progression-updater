@@ -1,7 +1,8 @@
-//! Background threads (Steam Web API, thumbnails, Steam sync) and the event
-//! pump that brings their results back onto the UI thread.
+//! Background threads (Steam Web API, thumbnails, Steam sync, cache pruning)
+//! and a reactive async channel loop that delivers results onto the UI thread
+//! with zero polling and zero idle CPU.
 
-use super::{ApplyState, ProgressionApp, RefreshProgress, SyncJobKind};
+use super::{ApplyState, PreviewSlot, ProgressionApp, RefreshProgress, SyncJobKind};
 use crate::diff::ModPreviewData;
 use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
@@ -13,19 +14,34 @@ use crate::sync::{
     execute_sync,
 };
 use crate::ui::state::Tone;
+use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long "Done!" and its sparks stay before the Apply button returns.
 pub(crate) const DONE_DURATION: Duration = Duration::from_millis(1900);
 
+/// Cached live metadata older than this is gently refreshed in the background.
+const STALE_META_AGE_HOURS: i64 = 24;
+/// Pending delta additions older than this are re-checked on refresh.
+const DELTA_FRESH_AGE_HOURS: i64 = 1;
+/// Dead Workshop IDs (`result != 1`) are remembered for this long before re-checking.
+const DEAD_ID_TTL_HOURS: i64 = 24;
+
 pub(crate) enum WorkerEvent {
     RefreshProgress(RefreshProgress),
     RefreshComplete(Result<RefreshPayload, String>),
-    MetaFetched { items: HashMap<u64, WorkshopItemMeta> },
-    ThumbnailReady { workshop_id: u64 },
+    MetaFetched {
+        items: HashMap<u64, WorkshopItemMeta>,
+        persist: bool,
+    },
+    ThumbnailReady {
+        workshop_id: u64,
+        path: PathBuf,
+    },
     SyncProgress(SyncProgress),
     SyncFinished {
         job: SyncJobKind,
@@ -35,28 +51,31 @@ pub(crate) enum WorkerEvent {
 
 pub(crate) struct RefreshPayload {
     upstream_live_ids: HashSet<u64>,
+    raw_upstream_ids: HashSet<u64>,
     dead_upstream_count: usize,
     mods_config: ModsConfig,
     local_index: LocalModIndex,
-    metadata: HashMap<u64, WorkshopItemMeta>,
+    metadata_cache: MetadataCache,
 }
 
 impl ProgressionApp {
+    /// Reactive event receiver: sleeps completely when idle, wakes in <1ms when
+    /// any background worker sends an event, and batches simultaneous events in
+    /// one frame.
     pub(super) fn start_event_pump(&mut self, cx: &mut Context<Self>) {
+        let rx = self.event_rx.clone();
         cx.spawn(async move |this, cx| {
-            loop {
-                let tick_ms = this
-                    .read_with(cx, |app, _| match app.apply_state {
-                        ApplyState::Running(_) => 50u64,
-                        _ => 80u64,
-                    })
-                    .unwrap_or(100);
-                cx.background_executor()
-                    .timer(Duration::from_millis(tick_ms))
-                    .await;
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
                 let alive = this.update(cx, |app, cx| {
-                    app.drain_worker_events(cx);
-                    app.expire_transients(cx);
+                    for ev in batch {
+                        app.handle_worker_event(ev, cx);
+                    }
+                    app.schedule_transient_wakeup(cx);
+                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -88,6 +107,42 @@ impl ProgressionApp {
         .detach();
     }
 
+    /// Schedules a single wake-up for the soonest transient deadline (toast,
+    /// Done! celebration, or row/checkbox feedback expiry). When nothing is
+    /// pending, no timer runs at all.
+    pub(crate) fn schedule_transient_wakeup(&mut self, cx: &mut Context<Self>) {
+        let mut soonest: Option<Duration> = None;
+        let mut consider = |d: Duration| {
+            soonest = Some(match soonest {
+                Some(prev) => prev.min(d),
+                None => d,
+            });
+        };
+
+        if let ApplyState::Done { at, .. } = self.apply_state {
+            consider(DONE_DURATION.saturating_sub(at.elapsed()));
+        }
+        if let Some(toast) = &self.toast {
+            consider(toast.remaining());
+        }
+        if let Some(fx_rem) = self.fx.next_expiry() {
+            consider(fx_rem);
+        }
+
+        let Some(delay) = soonest else {
+            self.transient_wake_task = None;
+            return;
+        };
+        let wait = delay.max(Duration::from_millis(16));
+        self.transient_wake_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |app, cx| {
+                app.expire_transients(cx);
+                app.schedule_transient_wakeup(cx);
+            });
+        }));
+    }
+
     /// Ends "Done!", hides old toasts and forgets finished motion events.
     fn expire_transients(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
@@ -107,80 +162,213 @@ impl ProgressionApp {
         }
     }
 
-    fn drain_worker_events(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        while let Ok(ev) = self.event_rx.try_recv() {
-            changed = true;
-            match ev {
-                WorkerEvent::RefreshProgress(progress) => {
-                    self.refresh_progress = progress;
-                }
-                WorkerEvent::RefreshComplete(Ok(payload)) => {
-                    self.is_refreshing = false;
-                    self.has_confirmed_delta = true;
-                    self.refresh_progress = RefreshProgress {
-                        fraction: 1.0,
-                        label: "Up to date".into(),
-                    };
-                    self.refresh_error = None;
-                    self.upstream_live_ids = payload.upstream_live_ids;
-                    self.dead_upstream_count = payload.dead_upstream_count;
-                    self.mods_config = Some(payload.mods_config);
-                    self.local_index = payload.local_index;
-                    self.metadata_cache.items.extend(payload.metadata);
-                    let _ = self.metadata_cache.save(&self.dirs);
-                    self.rebuild_snapshot();
+    fn handle_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
+        match ev {
+            WorkerEvent::RefreshProgress(progress) => {
+                self.refresh_progress = progress;
+            }
+            WorkerEvent::RefreshComplete(Ok(payload)) => {
+                self.is_refreshing = false;
+                self.has_confirmed_delta = true;
+                self.refresh_progress = RefreshProgress {
+                    fraction: 1.0,
+                    label: "Up to date".into(),
+                };
+                self.refresh_error = None;
+                self.upstream_live_ids = payload.upstream_live_ids;
+                self.dead_upstream_count = payload.dead_upstream_count;
+                self.mods_config = Some(payload.mods_config);
+                self.local_index = payload.local_index;
+                self.metadata_cache = payload.metadata_cache;
+                self.rebuild_snapshot();
 
-                    // Pre-fetch pending thumbnails so hover previews are instant.
-                    let wanted: Vec<(u64, String)> = self
-                        .snapshot
-                        .pending
-                        .iter()
-                        .filter(|p| p.preview.preview_image_path.is_none())
-                        .filter_map(|p| {
-                            p.preview
-                                .preview_url
-                                .clone()
-                                .map(|url| (p.workshop_id, url))
-                        })
-                        .collect();
-                    for (wid, url) in wanted {
+                // Pre-fetch pending thumbnails so hover previews are instant.
+                let wanted: Vec<(u64, String)> = self
+                    .snapshot
+                    .pending
+                    .iter()
+                    .filter(|p| p.preview.preview_image_path.is_none())
+                    .filter_map(|p| {
+                        p.preview
+                            .preview_url
+                            .clone()
+                            .map(|url| (p.workshop_id, url))
+                    })
+                    .collect();
+                for (wid, url) in wanted {
+                    self.request_thumbnail_download(wid, url);
+                }
+
+                // Prune unneeded cache entries/thumbnails & refresh stale metadata silently in background.
+                self.spawn_background_cache_maintenance(payload.raw_upstream_ids);
+            }
+            WorkerEvent::RefreshComplete(Err(err)) => {
+                self.is_refreshing = false;
+                self.show_toast(format!("Refresh failed: {err}"), Tone::Error, false);
+                self.refresh_error = Some(err);
+            }
+            WorkerEvent::MetaFetched { items, persist } => {
+                let mut any_patched = false;
+                for (wid, meta) in items {
+                    self.loading_meta_wids.remove(&wid);
+                    let thumb_url = meta.preview_url.clone();
+                    any_patched |= self.snapshot.patch_metadata(&meta);
+                    self.patch_preview_meta(&meta);
+                    self.metadata_cache.items.insert(wid, meta);
+                    if let Some(url) = thumb_url {
                         self.request_thumbnail_download(wid, url);
                     }
                 }
-                WorkerEvent::RefreshComplete(Err(err)) => {
-                    self.is_refreshing = false;
-                    self.show_toast(format!("Refresh failed: {err}"), Tone::Error, false);
-                    self.refresh_error = Some(err);
+                if any_patched {
+                    self.rebuild_grids_only();
                 }
-                WorkerEvent::MetaFetched { items } => {
-                    for (wid, meta) in items {
-                        self.loading_meta_wids.remove(&wid);
-                        let thumb_url = meta.preview_url.clone();
-                        self.metadata_cache.items.insert(wid, meta);
-                        if let Some(url) = thumb_url {
-                            self.request_thumbnail_download(wid, url);
-                        }
-                    }
-                    let _ = self.metadata_cache.save(&self.dirs);
-                    self.rebuild_snapshot();
-                }
-                WorkerEvent::ThumbnailReady { workshop_id } => {
-                    self.requested_thumb_wids.remove(&workshop_id);
-                    self.rebuild_snapshot();
-                }
-                WorkerEvent::SyncProgress(progress) => {
-                    self.apply_state = ApplyState::Running(progress);
-                }
-                WorkerEvent::SyncFinished { job, result } => {
-                    self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
-                    self.finish_sync(job, result, cx);
+                if persist {
+                    self.save_metadata_cache_async();
                 }
             }
+            WorkerEvent::ThumbnailReady { workshop_id, path } => {
+                self.requested_thumb_wids.remove(&workshop_id);
+                self.snapshot.patch_thumbnail(workshop_id, &path);
+                self.patch_preview_thumbnail(workshop_id, &path);
+            }
+            WorkerEvent::SyncProgress(progress) => {
+                self.apply_state = ApplyState::Running(progress);
+            }
+            WorkerEvent::SyncFinished { job, result } => {
+                self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
+                self.finish_sync(job, result, cx);
+            }
         }
-        if changed {
-            cx.notify();
+    }
+
+    fn patch_preview_thumbnail(&mut self, workshop_id: u64, path: &std::path::Path) {
+        for slot in [PreviewSlot::Main, PreviewSlot::Entire] {
+            let state = match slot {
+                PreviewSlot::Main => &mut self.main_preview,
+                PreviewSlot::Entire => &mut self.entire_preview,
+            };
+            if let Some(shown) = &mut state.shown
+                && shown.workshop_id == Some(workshop_id)
+            {
+                shown.preview_image_path = Some(path.to_path_buf());
+            }
         }
+    }
+
+    fn patch_preview_meta(&mut self, meta: &WorkshopItemMeta) {
+        for slot in [PreviewSlot::Main, PreviewSlot::Entire] {
+            let state = match slot {
+                PreviewSlot::Main => &mut self.main_preview,
+                PreviewSlot::Entire => &mut self.entire_preview,
+            };
+            let matches = state
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.workshop_id == Some(meta.workshop_id));
+            if matches && let Some(mut updated) = state.shown.clone() {
+                if !meta.title.trim().is_empty() {
+                    updated.title = meta.title.clone();
+                }
+                if !meta.description.trim().is_empty() {
+                    updated.description = meta.description.clone();
+                }
+                if meta.file_size > 0 {
+                    updated.file_size = Some(meta.file_size);
+                }
+                if meta.time_updated > 0 {
+                    updated.time_updated = Some(meta.time_updated);
+                }
+                if meta.subscriptions > 0 {
+                    updated.subscriptions = Some(meta.subscriptions);
+                }
+                if !meta.tags.is_empty() {
+                    updated.tags = meta.tags.clone();
+                }
+                if updated.preview_url.is_none() {
+                    updated.preview_url = meta.preview_url.clone();
+                }
+                state.set_shown(Some(updated));
+            }
+        }
+    }
+
+    /// Saves `metadata_cache` strictly on a background thread so the UI thread never blocks on disk I/O.
+    fn save_metadata_cache_async(&self) {
+        let cache = self.metadata_cache.clone();
+        let dirs = self.dirs.clone();
+        thread::spawn(move || {
+            let _ = cache.save(&dirs);
+        });
+    }
+
+    /// Runs silently after the UI is already interactive:
+    /// 1. Prunes metadata, dead IDs, and thumbnails for mods no longer needed anywhere.
+    /// 2. Gently refreshes a bounded batch of stale (>24h) cached metadata entries.
+    /// 3. Persists the trimmed cache atomically on the background thread.
+    fn spawn_background_cache_maintenance(&self, raw_upstream_ids: HashSet<u64>) {
+        let dirs = self.dirs.clone();
+        let mut cache = self.metadata_cache.clone();
+        let tx = self.event_tx.clone();
+
+        let mut keep_ids: HashSet<u64> = self.upstream_live_ids.clone();
+        keep_ids.extend(self.local_index.by_workshop_id.keys().copied());
+        keep_ids.extend(self.hidden_store.entries.keys().copied());
+        for block in &self.history_store.blocks {
+            for item in &block.items {
+                keep_ids.insert(item.workshop_id);
+            }
+        }
+        let keep_dead_ids = raw_upstream_ids;
+
+        thread::spawn(move || {
+            let (pruned_meta, pruned_thumbs) = cache.prune_unused(&dirs, &keep_ids, &keep_dead_ids);
+            if pruned_meta > 0 || pruned_thumbs > 0 {
+                tracing::info!(
+                    "Background cache prune: removed {pruned_meta} metadata entries and {pruned_thumbs} thumbnails"
+                );
+            }
+
+            // Gently refresh up to 200 stale (>24h) items in the background
+            let stale_cutoff = Utc::now() - ChronoDuration::hours(STALE_META_AGE_HOURS);
+            let stale_ids: Vec<u64> = keep_ids
+                .iter()
+                .copied()
+                .filter(|wid| {
+                    cache
+                        .items
+                        .get(wid)
+                        .is_some_and(|m| m.fetched_at < stale_cutoff)
+                })
+                .take(200)
+                .collect();
+
+            let mut updated_any = pruned_meta > 0;
+            if !stale_ids.is_empty()
+                && let Ok(client) = SteamWebClient::new()
+                && let Ok((live, dead)) = client.fetch_file_details(&stale_ids)
+            {
+                let now = Utc::now();
+                for wid in dead {
+                    cache.items.remove(&wid);
+                    cache.dead_ids.insert(wid, now);
+                    updated_any = true;
+                }
+                if !live.is_empty() {
+                    for (wid, meta) in &live {
+                        cache.items.insert(*wid, meta.clone());
+                    }
+                    updated_any = true;
+                    let _ = tx.send_blocking(WorkerEvent::MetaFetched {
+                        items: live,
+                        persist: false,
+                    });
+                }
+            }
+
+            if updated_any {
+                let _ = cache.save(&dirs);
+            }
+        });
     }
 
     fn finish_sync(
@@ -216,7 +404,9 @@ impl ProgressionApp {
                     let msg = match job {
                         SyncJobKind::Delete if n > 0 => {
                             let noun = if n == 1 { "mod" } else { "mods" };
-                            format!("Deleted {n} {noun} from disk (roll back in Recent to re-download)")
+                            format!(
+                                "Deleted {n} {noun} from disk (roll back in Recent to re-download)"
+                            )
                         }
                         SyncJobKind::Delete => "Deleted from disk".into(),
                         _ => {
@@ -227,7 +417,6 @@ impl ProgressionApp {
                     self.show_toast(msg, Tone::Success, false);
                 } else {
                     self.apply_state = ApplyState::Idle;
-                    // Keep only the failed items checked so a retry is one click.
                     let delta = self.selections.get_mut(GridKind::Delta);
                     delta.clear();
                     let failed: Vec<String> =
@@ -258,77 +447,156 @@ impl ProgressionApp {
         }
         self.is_refreshing = true;
         self.refresh_progress = RefreshProgress {
-            fraction: 0.05,
-            label: "Reading ModsConfig.xml…".into(),
+            fraction: 0.06,
+            label: "Scanning local mods & cache…".into(),
         };
         let tx = self.event_tx.clone();
+        let dirs = self.dirs.clone();
         let paths = self.paths.clone();
         let collection_ids = self.config.collection_ids.clone();
-        let existing_cache = self.metadata_cache.items.clone();
+        let in_memory_cache = if self.metadata_cache.items.is_empty()
+            && self.metadata_cache.dead_ids.is_empty()
+        {
+            None
+        } else {
+            Some(self.metadata_cache.clone())
+        };
 
         thread::spawn(move || {
             let emit = |fraction: f32, label: String| {
-                let _ = tx.send(WorkerEvent::RefreshProgress(RefreshProgress {
+                let _ = tx.send_blocking(WorkerEvent::RefreshProgress(RefreshProgress {
                     fraction,
                     label,
                 }));
             };
             let res = (|| -> anyhow::Result<RefreshPayload> {
-                emit(0.08, "Reading ModsConfig.xml…".into());
-                let mods_config = ModsConfig::load(&paths.mods_config_path)?;
-                emit(0.18, "Scanning installed mods & Workshop manifest…".into());
-                let local_index = LocalModIndex::scan(&paths);
+                emit(0.10, "Reading ModsConfig.xml & cache…".into());
+                let (mods_config, local_index, mut cache) = std::thread::scope(|s| {
+                    let h_cfg = s.spawn(|| ModsConfig::load(&paths.mods_config_path));
+                    let h_local = s.spawn(|| LocalModIndex::scan(&paths));
+                    let h_cache = s.spawn(|| {
+                        in_memory_cache
+                            .unwrap_or_else(|| MetadataCache::load(&dirs).unwrap_or_default())
+                    });
+                    let cfg = h_cfg
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("ModsConfig worker panicked"))??;
+                    let local = h_local
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("local scan worker panicked"))?;
+                    let cache = h_cache
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("cache load worker panicked"))?;
+                    Ok::<_, anyhow::Error>((cfg, local, cache))
+                })?;
+
+                emit(0.28, "Checking Steam Workshop collections…".into());
                 let client = SteamWebClient::new()?;
-
-                emit(0.30, "Fetching Steam Workshop collections…".into());
                 let raw_upstream = client.fetch_collections_recursive(&collection_ids)?;
-                // Always validate upstream items so dead (result != 1) entries are dropped.
-                let (live_map, dead_set) =
-                    client.fetch_file_details_with_progress(&raw_upstream, |done, total| {
-                        let frac = if total > 0 {
-                            0.34 + 0.56 * (done as f32 / total as f32)
-                        } else {
-                            0.90
-                        };
-                        emit(
-                            frac,
-                            format!("Fetching Workshop metadata ({done}/{total})…"),
-                        );
-                    })?;
-                let upstream_live_ids: HashSet<u64> = live_map.keys().copied().collect();
+                let raw_upstream_set: HashSet<u64> = raw_upstream.iter().copied().collect();
 
-                // Also fetch metadata for active Workshop mods outside upstream (removal candidates).
+                let now = Utc::now();
+                let dead_cutoff = now - ChronoDuration::hours(DEAD_ID_TTL_HOURS);
+                let delta_fresh_cutoff = now - ChronoDuration::hours(DELTA_FRESH_AGE_HOURS);
+
+                // Only fetch Workshop details for:
+                // 1) Upstream IDs not yet cached as live and not freshly verified dead
+                // 2) Pending Additions whose cached metadata is > 1h old
+                // 3) Active Removal candidates not yet cached and not freshly verified dead
+                let mut ids_to_fetch: Vec<u64> = Vec::new();
+                let mut seen_fetch: HashSet<u64> = HashSet::new();
+
+                for &wid in &raw_upstream {
+                    let is_fresh_dead = cache
+                        .dead_ids
+                        .get(&wid)
+                        .is_some_and(|ts| *ts >= dead_cutoff);
+                    if is_fresh_dead {
+                        continue;
+                    }
+                    let needs_fetch = match cache.items.get(&wid) {
+                        None => true,
+                        Some(m) => {
+                            !local_index.by_workshop_id.contains_key(&wid)
+                                && m.fetched_at < delta_fresh_cutoff
+                        }
+                    };
+                    if needs_fetch && seen_fetch.insert(wid) {
+                        ids_to_fetch.push(wid);
+                    }
+                }
+
                 let active_set: HashSet<&str> =
                     mods_config.active_mods.iter().map(String::as_str).collect();
-                let extra_removal_ids: Vec<u64> = local_index
-                    .by_workshop_id
-                    .iter()
-                    .filter(|(wid, info)| {
-                        active_set.contains(info.package_id.as_str())
-                            && !upstream_live_ids.contains(wid)
-                            && !existing_cache.contains_key(wid)
-                    })
-                    .map(|(&wid, _)| wid)
-                    .collect();
-
-                let mut metadata = live_map;
-                if !extra_removal_ids.is_empty() {
-                    emit(0.93, "Fetching details for local Workshop mods…".into());
-                    if let Ok((extra_live, _)) = client.fetch_file_details(&extra_removal_ids) {
-                        metadata.extend(extra_live);
+                for (&wid, info) in &local_index.by_workshop_id {
+                    if !active_set.contains(info.package_id.as_str())
+                        || raw_upstream_set.contains(&wid)
+                    {
+                        continue;
                     }
+                    let is_fresh_dead = cache
+                        .dead_ids
+                        .get(&wid)
+                        .is_some_and(|ts| *ts >= dead_cutoff);
+                    if !cache.items.contains_key(&wid)
+                        && !is_fresh_dead
+                        && seen_fetch.insert(wid)
+                    {
+                        ids_to_fetch.push(wid);
+                    }
+                }
+
+                let mut cache_dirty = false;
+                if !ids_to_fetch.is_empty() {
+                    let (live_map, dead_set) =
+                        client.fetch_file_details_with_progress(&ids_to_fetch, |done, total| {
+                            let frac = if total > 0 {
+                                0.34 + 0.58 * (done as f32 / total as f32)
+                            } else {
+                                0.92
+                            };
+                            emit(
+                                frac,
+                                format!("Fetching Workshop metadata ({done}/{total})…"),
+                            );
+                        })?;
+                    for (wid, meta) in live_map {
+                        cache.dead_ids.remove(&wid);
+                        cache.items.insert(wid, meta);
+                        cache_dirty = true;
+                    }
+                    for wid in dead_set {
+                        cache.items.remove(&wid);
+                        cache.dead_ids.insert(wid, now);
+                        cache_dirty = true;
+                    }
+                }
+
+                let mut upstream_live_ids: HashSet<u64> = HashSet::with_capacity(raw_upstream.len());
+                let mut dead_upstream_count = 0usize;
+                for &wid in &raw_upstream {
+                    if cache.items.contains_key(&wid) {
+                        upstream_live_ids.insert(wid);
+                    } else if cache.dead_ids.contains_key(&wid) {
+                        dead_upstream_count += 1;
+                    }
+                }
+
+                if cache_dirty {
+                    let _ = cache.save(&dirs);
                 }
 
                 emit(0.98, "Computing delta…".into());
                 Ok(RefreshPayload {
                     upstream_live_ids,
-                    dead_upstream_count: dead_set.len(),
+                    raw_upstream_ids: raw_upstream_set,
+                    dead_upstream_count,
                     mods_config,
                     local_index,
-                    metadata,
+                    metadata_cache: cache,
                 })
             })();
-            let _ = tx.send(WorkerEvent::RefreshComplete(
+            let _ = tx.send_blocking(WorkerEvent::RefreshComplete(
                 res.map_err(|e| format!("{e:#}")),
             ));
         });
@@ -339,13 +607,20 @@ impl ProgressionApp {
         let Some(wid) = preview.workshop_id else {
             return;
         };
-        if !self.metadata_cache.items.contains_key(&wid) && self.loading_meta_wids.insert(wid) {
+        let is_known_dead = self.metadata_cache.dead_ids.contains_key(&wid);
+        if !self.metadata_cache.items.contains_key(&wid)
+            && !is_known_dead
+            && self.loading_meta_wids.insert(wid)
+        {
             let tx = self.event_tx.clone();
             thread::spawn(move || {
                 if let Ok(client) = SteamWebClient::new()
                     && let Ok((live, _)) = client.fetch_file_details(&[wid])
                 {
-                    let _ = tx.send(WorkerEvent::MetaFetched { items: live });
+                    let _ = tx.send_blocking(WorkerEvent::MetaFetched {
+                        items: live,
+                        persist: true,
+                    });
                 }
             });
         } else if preview.preview_image_path.is_none()
@@ -365,7 +640,10 @@ impl ProgressionApp {
             if let Ok(client) = SteamWebClient::new()
                 && client.download_thumbnail(&url, &dest).is_ok()
             {
-                let _ = tx.send(WorkerEvent::ThumbnailReady { workshop_id });
+                let _ = tx.send_blocking(WorkerEvent::ThumbnailReady {
+                    workshop_id,
+                    path: dest,
+                });
             }
         });
     }
@@ -392,9 +670,9 @@ impl ProgressionApp {
         thread::spawn(move || {
             let tx_progress = tx.clone();
             let res = execute_sync(&paths, &dirs, &items, is_rollback, move |progress| {
-                let _ = tx_progress.send(WorkerEvent::SyncProgress(progress));
+                let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(progress));
             });
-            let _ = tx.send(WorkerEvent::SyncFinished {
+            let _ = tx.send_blocking(WorkerEvent::SyncFinished {
                 job,
                 result: res.map_err(|e| format!("{e:#}")),
             });
@@ -418,9 +696,9 @@ impl ProgressionApp {
         thread::spawn(move || {
             let tx_progress = tx.clone();
             let res = execute_permanent_delete(&paths, &dirs, &targets, move |progress| {
-                let _ = tx_progress.send(WorkerEvent::SyncProgress(progress));
+                let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(progress));
             });
-            let _ = tx.send(WorkerEvent::SyncFinished {
+            let _ = tx.send_blocking(WorkerEvent::SyncFinished {
                 job: SyncJobKind::Delete,
                 result: res.map_err(|e| format!("{e:#}")),
             });

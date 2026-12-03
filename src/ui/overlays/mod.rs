@@ -91,6 +91,7 @@ impl ProgressionApp {
 
         let panel = v_flex()
             .id((frame.id, 1usize))
+            .relative()
             .w(frame.width)
             .h(frame.height)
             .rounded(px(12.))
@@ -106,7 +107,7 @@ impl ProgressionApp {
             .with_animation(
                 (frame.id, generation),
                 Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t).mt(px(14. * (1. - t))),
+                |el, t| el.opacity(t).top(px(10. * (1. - t))),
             );
 
         div()

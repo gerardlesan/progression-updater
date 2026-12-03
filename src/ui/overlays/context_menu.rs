@@ -10,6 +10,7 @@ use crate::ui::theme::{flat, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::time::Duration;
 
 const MENU_WIDTH: f32 = 236.;
 const MARGIN: f32 = 8.;
@@ -274,7 +275,11 @@ impl ProgressionApp {
                         this.close_context_menu(cx);
                     }),
                 )
-                .child(panel)
+                .child(panel.with_animation(
+                    "context-menu-enter",
+                    Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                    move |el, t| el.opacity(t).top(px(y + 4. * (1. - t))),
+                ))
                 .into_any_element(),
         )
     }

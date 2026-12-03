@@ -55,7 +55,7 @@ impl ProgressionApp {
             .shadow_sm()
             .with_spring(
                 "tab-indicator",
-                SpringAnimation::new(SpringConfig::new(420., 36., 1.)).to(target_left),
+                SpringAnimation::new(SpringConfig::new(460., 42., 1.)).to(target_left),
                 |el, left| el.left(left),
             );
 
@@ -101,12 +101,12 @@ impl ProgressionApp {
             .text_color(if active { p.text } else { p.text_muted })
             .child(count.to_string());
         let badge = if bump > 0 {
-            let base = p.wash_selected;
+            let base_a = p.wash_selected.a;
             badge
                 .with_animation(
                     ElementId::Name(format!("tab-bump-{index}-{bump}").into()),
                     Animation::new(Duration::from_millis(650)).with_easing(ease_out_quint()),
-                    move |el, t| el.bg(base.opacity(1.0 + 3.0 * (1.0 - t))),
+                    move |el, t| el.bg(hsla(0.0, 0.0, 1.0, base_a + 0.22 * (1.0 - t))),
                 )
                 .into_any_element()
         } else {

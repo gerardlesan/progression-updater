@@ -215,6 +215,10 @@ pub struct WorkshopItemMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetadataCache {
     pub items: HashMap<u64, WorkshopItemMeta>,
+    /// Workshop IDs verified dead/unlisted (`result != 1`) with the check timestamp,
+    /// so warm startups skip re-querying dead entries on every launch.
+    #[serde(default)]
+    pub dead_ids: HashMap<u64, DateTime<Utc>>,
 }
 
 impl MetadataCache {
@@ -228,13 +232,53 @@ impl MetadataCache {
         Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
+    /// Saves the cache atomically via a temporary file so concurrent reads never see partial JSON.
     pub fn save(&self, dirs: &AppDirs) -> Result<()> {
         dirs.ensure_all()?;
         let path = dirs.metadata_cache_file();
-        let json = serde_json::to_string(&self)?;
-        fs::write(&path, json)
-            .with_context(|| format!("failed writing metadata cache {}", path.display()))?;
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_string(self)?;
+        fs::write(&tmp, json)
+            .with_context(|| format!("failed writing temp metadata cache {}", tmp.display()))?;
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("failed replacing metadata cache {}", path.display()))?;
         Ok(())
+    }
+
+    /// Removes metadata, dead-ID markers, and cached thumbnails for Workshop IDs
+    /// that are no longer referenced anywhere (not upstream, installed, hidden, or in history).
+    /// Returns `(pruned_meta, pruned_thumbs)`.
+    pub fn prune_unused(
+        &mut self,
+        dirs: &AppDirs,
+        keep_ids: &std::collections::HashSet<u64>,
+        keep_dead_ids: &std::collections::HashSet<u64>,
+    ) -> (usize, usize) {
+        let before_meta = self.items.len() + self.dead_ids.len();
+        self.items.retain(|wid, _| keep_ids.contains(wid));
+        let now = Utc::now();
+        self.dead_ids.retain(|wid, seen_at| {
+            (keep_ids.contains(wid) || keep_dead_ids.contains(wid))
+                && (now - *seen_at) < chrono::Duration::days(7)
+        });
+        let pruned_meta = before_meta.saturating_sub(self.items.len() + self.dead_ids.len());
+
+        let mut pruned_thumbs = 0usize;
+        if let Ok(entries) = fs::read_dir(&dirs.thumbnails_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Ok(wid) = stem.parse::<u64>()
+                    && !keep_ids.contains(&wid)
+                    && fs::remove_file(&path).is_ok()
+                {
+                    pruned_thumbs += 1;
+                }
+            }
+        }
+        (pruned_meta, pruned_thumbs)
     }
 
     pub fn thumbnail_path(dirs: &AppDirs, workshop_id: u64) -> PathBuf {
@@ -320,5 +364,46 @@ mod tests {
             }],
         );
         assert!(loaded.blocks.is_empty());
+    }
+
+    #[test]
+    fn metadata_cache_prunes_unneeded_entries_and_thumbnails() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        dirs.ensure_all().unwrap();
+
+        let mut cache = MetadataCache::default();
+        let now = Utc::now();
+        for wid in [10u64, 20u64] {
+            cache.items.insert(
+                wid,
+                WorkshopItemMeta {
+                    workshop_id: wid,
+                    title: format!("Mod {wid}"),
+                    description: String::new(),
+                    preview_url: None,
+                    file_size: 100,
+                    time_updated: 1_700_000_000,
+                    time_created: 1_700_000_000,
+                    subscriptions: 1,
+                    tags: vec![],
+                    creator_steam_id: None,
+                    fetched_at: now,
+                },
+            );
+            fs::write(MetadataCache::thumbnail_path(&dirs, wid), b"img").unwrap();
+        }
+        cache.dead_ids.insert(30, now);
+        cache.dead_ids.insert(40, now);
+
+        let keep: std::collections::HashSet<u64> = [10].into_iter().collect();
+        let keep_dead: std::collections::HashSet<u64> = [30].into_iter().collect();
+        let (pruned_meta, pruned_thumbs) = cache.prune_unused(&dirs, &keep, &keep_dead);
+        assert_eq!(pruned_meta, 2); // item 20 + dead 40
+        assert_eq!(pruned_thumbs, 1); // thumb 20
+        assert!(cache.items.contains_key(&10) && !cache.items.contains_key(&20));
+        assert!(cache.dead_ids.contains_key(&30) && !cache.dead_ids.contains_key(&40));
+        assert!(MetadataCache::thumbnail_path(&dirs, 10).is_file());
+        assert!(!MetadataCache::thumbnail_path(&dirs, 20).exists());
     }
 }

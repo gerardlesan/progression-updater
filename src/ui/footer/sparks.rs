@@ -24,8 +24,8 @@ pub fn render_sparks(t: f32) -> impl IntoElement {
     let mut layer = div().absolute().inset_0();
     for i in 0..COUNT {
         let angle = (i as f32 / COUNT as f32) * TAU + if i % 2 == 0 { 0.17 } else { -0.09 };
-        let radius_x = 62.0 + (i % 3) as f32 * 9.0;
-        let radius_y = 19.0 + (i % 2) as f32 * 5.0;
+        let radius_x = 46.0 + (i % 3) as f32 * 8.0;
+        let radius_y = 18.0 + (i % 2) as f32 * 5.0;
         let travel = 12.0 + (i % 4) as f32 * 7.0;
         let dx = angle.cos() * (radius_x + travel * travel_ease);
         let dy = angle.sin() * (radius_y + travel * travel_ease) - 5.0 * travel_ease;

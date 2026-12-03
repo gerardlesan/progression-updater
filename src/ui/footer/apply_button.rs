@@ -12,19 +12,26 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 
-const IDLE_WIDTH: f32 = 150.;
-const RUNNING_WIDTH: f32 = 340.;
+const IDLE_EMPTY_WIDTH: f32 = 86.;
+const IDLE_SELECTED_WIDTH: f32 = 104.;
+const DONE_WIDTH: f32 = 104.;
+const RUNNING_WIDTH: f32 = 320.;
 const HEIGHT: f32 = 36.;
 
 fn spring() -> SpringAnimation {
-    SpringAnimation::new(SpringConfig::new(300., 30., 1.))
+    SpringAnimation::new(SpringConfig::new(360., 36., 1.))
 }
 
 impl ProgressionApp {
     pub(super) fn render_apply_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.selections.get(GridKind::Delta).len();
         let width = match self.apply_state {
             ApplyState::Running(_) => RUNNING_WIDTH,
-            _ => IDLE_WIDTH,
+            ApplyState::Done { .. } => DONE_WIDTH,
+            ApplyState::Idle if selected >= 100 => IDLE_SELECTED_WIDTH + 12.,
+            ApplyState::Idle if selected >= 10 => IDLE_SELECTED_WIDTH + 6.,
+            ApplyState::Idle if selected > 0 => IDLE_SELECTED_WIDTH,
+            ApplyState::Idle => IDLE_EMPTY_WIDTH,
         };
         let done_sparks = match self.apply_state {
             ApplyState::Done { generation, .. } => Some(
@@ -69,10 +76,11 @@ impl ProgressionApp {
         div()
             .id("apply")
             .size_full()
+            .px_3()
             .flex()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap_1p5()
             .rounded(px(8.))
             .overflow_hidden()
             .border_1()
@@ -93,31 +101,24 @@ impl ProgressionApp {
                         .text_color(p.text_subtle)
                 }
             })
-            .relative()
             .child("Apply")
-            // The count sits at the right edge so the label itself stays centered.
             .when(selected > 0, |el| {
                 el.child(
                     div()
-                        .absolute()
-                        .right(px(8.))
-                        .top_0()
-                        .bottom_0()
+                        .min_w(px(18.))
+                        .h(px(18.))
+                        .px_1p5()
                         .flex()
                         .items_center()
-                        .child(
-                            div()
-                                .min_w(px(20.))
-                                .h(px(18.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .text_xs()
-                                .bg(p.on_silver.opacity(if enabled { 0.12 } else { 0.0 }))
-                                .child(selected.to_string()),
-                        ),
+                        .justify_center()
+                        .rounded_full()
+                        .text_xs()
+                        .bg(if enabled {
+                            p.on_silver.opacity(0.14)
+                        } else {
+                            p.wash_pinned
+                        })
+                        .child(selected.to_string()),
                 )
             })
             .when_some(blocker, |el, why| {

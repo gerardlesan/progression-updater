@@ -2,7 +2,9 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.0 - 2026-12-03
+
+Install: download `progressionupdt-1.0-linux-x86_64.sh` and run `bash progressionupdt-1.0-linux-x86_64.sh`. Needs Linux x86_64 with Vulkan, Steam and RimWorld.
 
 ### Added
 - Resolved Workshop author display names on pending additions (matching installed mods' authors first, with a cached Steam miniprofile fallback) so the **Author** column and preview pane fill in immediately.
@@ -25,6 +27,8 @@ All notable user-facing changes to Progression Updater are documented here.
 ### Fixed
 - Fixed unlisted or hidden Steam Workshop mods that are still present in the Progression collections (where Steam's anonymous Web API returns `result != 1`) being falsely flagged as Pending Removals and losing their Pack badge.
 - Fixed active `ModsConfig.xml` entries whose files are missing from disk (such as unsubscribed mods still referenced in `ModsConfig.xml`) misleadingly displaying a **Local** folder icon in **Entire List**; they now display a warning icon, `"Missing from disk"` source label, and an explanation warning in the preview pane.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v0.2...v1.0
 
 ## 0.2 - 2026-12-03
 

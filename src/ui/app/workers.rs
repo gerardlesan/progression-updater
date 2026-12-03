@@ -110,6 +110,7 @@ impl ProgressionApp {
             match ev {
                 WorkerEvent::RefreshComplete(Ok(payload)) => {
                     self.is_refreshing = false;
+                    self.refresh_error = None;
                     self.upstream_live_ids = payload.upstream_live_ids;
                     self.dead_upstream_count = payload.dead_upstream_count;
                     self.mods_config = Some(payload.mods_config);
@@ -138,6 +139,7 @@ impl ProgressionApp {
                 WorkerEvent::RefreshComplete(Err(err)) => {
                     self.is_refreshing = false;
                     self.show_toast(format!("Refresh failed: {err}"), Tone::Error, false);
+                    self.refresh_error = Some(err);
                 }
                 WorkerEvent::MetaFetched { items } => {
                     for (wid, meta) in items {

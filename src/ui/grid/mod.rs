@@ -7,9 +7,10 @@ mod toolbar;
 
 pub use drag::DraggedRows;
 
-use crate::ui::app::ProgressionApp;
+use crate::ui::app::{Modal, ProgressionApp};
+use crate::ui::widgets::labeled_button;
 use crate::ui::state::{Column, GridKind};
-use crate::ui::theme::{icon, metal, palette};
+use crate::ui::theme::{flat, icon, metal, palette};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -50,7 +51,9 @@ impl ProgressionApp {
     pub(crate) fn render_grid(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
         let loading = self.mods_config.is_none();
         let count = self.grids.get(kind).order.len();
-        let body = if loading {
+        let body = if loading && !self.is_refreshing && self.refresh_error.is_some() {
+            self.render_grid_error(cx).into_any_element()
+        } else if loading {
             self.render_grid_skeleton().into_any_element()
         } else if count == 0 {
             self.render_grid_empty(kind).into_any_element()
@@ -136,6 +139,50 @@ impl ProgressionApp {
                     .text_center()
                     .text_color(p.text_muted)
                     .child(hint),
+            )
+    }
+
+    /// The first scan failed (usually RimWorld's files were not found).
+    fn render_grid_error(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let err = self.refresh_error.clone().unwrap_or_default();
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_8()
+            .child(flat(icon::WARNING, px(30.), p.warning))
+            .child(
+                div()
+                    .mt_1()
+                    .text_base()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child("Could not read your mods"),
+            )
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .text_sm()
+                    .text_center()
+                    .text_color(p.text_muted)
+                    .child(err),
+            )
+            .child(
+                h_flex()
+                    .mt_2()
+                    .gap_2()
+                    .child(
+                        labeled_button("error-settings", icon::SETTINGS, "Open Settings", true)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_modal(Modal::Settings, window, cx)
+                            })),
+                    )
+                    .child(
+                        labeled_button("error-retry", icon::REFRESH, "Try again", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.trigger_refresh(cx))),
+                    ),
             )
     }
 

@@ -20,4 +20,5 @@ All notable user-facing changes to Progression Updater are documented here.
 - In-app **Entire List** popup with instant fuzzy search over all active mods in the same grid, disabling the selection (Core/DLC protected), and a matching preview pane.
 - In-app **Recent Additions/Removals** popup grouping updates into timestamped Update Blocks with whole-block and per-mod cherry-pick rollback.
 - Popups block the window underneath, so the main list cannot be clicked or hovered while one is open.
+- When your mods cannot be read (for example RimWorld is not where expected), the list says why and offers Settings and Try again.
 - Bottom-right **Launch RimWorld** button launching RimWorld directly through Steam, plus live Steam / RimWorld / RimSort runtime guards.

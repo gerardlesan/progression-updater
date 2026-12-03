@@ -123,6 +123,8 @@ pub struct ProgressionApp {
     // Apply, refresh, undo and motion feedback
     pub(crate) apply_state: ApplyState,
     pub(crate) is_refreshing: bool,
+    /// Why the last refresh failed, shown in place of the grid until one succeeds.
+    pub(crate) refresh_error: Option<String>,
     pub(crate) undo: UndoStack,
     pub(crate) fx: Feedback,
 
@@ -192,6 +194,7 @@ impl ProgressionApp {
             toast: None,
             apply_state: ApplyState::Idle,
             is_refreshing: false,
+            refresh_error: None,
             undo: UndoStack::default(),
             fx: Feedback::default(),
             event_tx,

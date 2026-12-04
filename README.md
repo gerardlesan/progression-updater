@@ -2,7 +2,7 @@
 
 <img src="assets/icons/progressionupdticon-128.png" width="96" height="96" alt="Progression Updater icon">
 
-# Progression Updater
+# Progression: Updater
 
 **Keep RimWorld's Progression modpack in sync in place — without redownloading your whole mod list or losing personal mods.**
 

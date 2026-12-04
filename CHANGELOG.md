@@ -2,7 +2,9 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.1 - 2026-12-04
+
+Install: on Windows, download `progressionupdt-1.1-windows-x86_64-setup.exe` and open it (Windows 10 or 11, x64; no admin rights needed). On Linux, download `progressionupdt-1.1-linux-x86_64.sh` and run `bash progressionupdt-1.1-linux-x86_64.sh` (x86_64 with Vulkan). Both need Steam and RimWorld.
 
 ### Added
 - Windows support: a per-user installer with a Start menu entry, Steam and RimWorld found in any Steam library, and the same features as on Linux.

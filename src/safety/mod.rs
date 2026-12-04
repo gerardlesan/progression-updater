@@ -85,9 +85,11 @@ pub struct SafetyReport {
     pub tier: SafetyTier,
     /// Save filename checked (e.g. `"Starlance.rws"`), or `None` in static-only mode.
     pub checked_save: Option<String>,
-    /// Concise 1-line summary for tooltips and compact display.
+    /// Direct explanation of the exact deciding reason(s) this tier was assigned.
+    pub why: String,
+    /// Concise 1-line summary for `--check` and compact display.
     pub summary: String,
-    /// Structured evidence items rendered in the Preview pane's Removal Safety card.
+    /// Structured evidence items rendered in the hover tooltip and Preview pane.
     pub evidence: Vec<EvidenceItem>,
 }
 
@@ -636,10 +638,16 @@ fn score_candidate(
     let pkg_lower = st.cand.package_id.to_ascii_lowercase();
     let mut evidence: Vec<EvidenceItem> = Vec::new();
     let mut tier = SafetyTier::Safe;
+    // Tracks the exact deciding reason(s) that pushed `tier` to its final level.
+    let mut tier_reasons: Vec<String> = Vec::new();
 
-    let raise = |cur: &mut SafetyTier, next: SafetyTier| {
-        if next > *cur {
-            *cur = next;
+    let mut raise = |next: SafetyTier, reason: String| {
+        if next > tier {
+            tier = next;
+            tier_reasons.clear();
+            tier_reasons.push(reason);
+        } else if next == tier && next != SafetyTier::Safe && !tier_reasons.contains(&reason) {
+            tier_reasons.push(reason);
         }
     };
 
@@ -664,7 +672,10 @@ fn score_candidate(
     also_removing_deps.dedup();
 
     if !staying_about_deps.is_empty() {
-        raise(&mut tier, SafetyTier::Unsafe);
+        raise(
+            SafetyTier::Unsafe,
+            "required by staying active mod(s)".into(),
+        );
         evidence.push(EvidenceItem {
             tone: EvidenceTone::Danger,
             text: format!(
@@ -712,7 +723,10 @@ fn score_candidate(
         }
     }
     if !hard_code_deps.is_empty() {
-        raise(&mut tier, SafetyTier::Unsafe);
+        raise(
+            SafetyTier::Unsafe,
+            "staying mod DLL(s) inherit types from this mod".into(),
+        );
         for (asm, mods) in hard_code_deps.iter().take(2) {
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Danger,
@@ -736,7 +750,10 @@ fn score_candidate(
     }
 
     if !also_removing_deps.is_empty() {
-        raise(&mut tier, SafetyTier::LikelySafe);
+        raise(
+            SafetyTier::LikelySafe,
+            "dependent mod(s) are also pending removal and should be removed together".into(),
+        );
         evidence.push(EvidenceItem {
             tone: EvidenceTone::Note,
             text: format!(
@@ -837,7 +854,10 @@ fn score_candidate(
             onetime_class_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             if !structural_hits.is_empty() {
-                raise(&mut tier, SafetyTier::Unsafe);
+                raise(
+                    SafetyTier::Unsafe,
+                    format!("structural Def references exist in {}", save.save_name),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Danger,
                     text: format!(
@@ -848,7 +868,10 @@ fn score_candidate(
                 });
             }
             if !persistent_hits.is_empty() {
-                raise(&mut tier, SafetyTier::Unsafe);
+                raise(
+                    SafetyTier::Unsafe,
+                    format!("active entities from this mod exist in {}", save.save_name),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Danger,
                     text: format!(
@@ -859,7 +882,10 @@ fn score_candidate(
                 });
             }
             if !entity_class_hits.is_empty() {
-                raise(&mut tier, SafetyTier::Unsafe);
+                raise(
+                    SafetyTier::Unsafe,
+                    format!("saved C# entity classes exist in {}", save.save_name),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Danger,
                     text: format!(
@@ -895,7 +921,10 @@ fn score_candidate(
 
             // Evaluate unhit static signals when the mod IS present in the save.
             if !sneaky_scribe.is_empty() {
-                raise(&mut tier, SafetyTier::Risky);
+                raise(
+                    SafetyTier::Risky,
+                    "custom Harmony Scribe_* save hooks can write opaque save fields".into(),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Warn,
                     text: format!(
@@ -905,7 +934,10 @@ fn score_candidate(
                 });
             }
             if !structural_defs.is_empty() && structural_hits.is_empty() {
-                raise(&mut tier, SafetyTier::Risky);
+                raise(
+                    SafetyTier::Risky,
+                    "defines structural world/anatomy/ideology Defs that may hold indirect references".into(),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Warn,
                     text: format!(
@@ -917,7 +949,10 @@ fn score_candidate(
                 });
             }
             if custom_structural_patches {
-                raise(&mut tier, SafetyTier::Risky);
+                raise(
+                    SafetyTier::Risky,
+                    "XML patches inject custom components or structural fields into existing Defs".into(),
+                );
                 for note in &st.xml.structural_patch_notes {
                     evidence.push(EvidenceItem {
                         tone: EvidenceTone::Warn,
@@ -929,13 +964,27 @@ fn score_candidate(
                 && persistent_hits.is_empty()
                 && entity_class_hits.is_empty()
             {
-                raise(&mut tier, SafetyTier::LikelySafe);
+                raise(
+                    SafetyTier::LikelySafe,
+                    format!(
+                        "defines saveable content/classes, though 0 references were found in {}",
+                        save.save_name
+                    ),
+                );
                 let mut parts = Vec::new();
                 if !persistent_defs.is_empty() {
-                    parts.push(format!("{} persistent Def(s)", persistent_defs.len()));
+                    parts.push(format!(
+                        "{} persistent Def(s) ({})",
+                        persistent_defs.len(),
+                        format_def_types(&persistent_defs)
+                    ));
                 }
                 if !entity_saveables.is_empty() {
-                    parts.push(format!("{} entity class(es)", entity_saveables.len()));
+                    parts.push(format!(
+                        "{} entity class(es) ({})",
+                        entity_saveables.len(),
+                        format_str_sample(&entity_saveables, 2)
+                    ));
                 }
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Note,
@@ -947,14 +996,20 @@ fn score_candidate(
                 });
             }
             if injects_vanilla_comps {
-                raise(&mut tier, SafetyTier::LikelySafe);
+                raise(
+                    SafetyTier::LikelySafe,
+                    "injects vanilla RimWorld component(s) onto existing Defs (no custom save classes)".into(),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Note,
                     text: "Injects vanilla RimWorld component(s) onto existing Defs; no custom saveable classes".into(),
                 });
             }
             if unreadable_dlls > 0 {
-                raise(&mut tier, SafetyTier::Risky);
+                raise(
+                    SafetyTier::Risky,
+                    "contains an assembly that could not be parsed statically".into(),
+                );
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Warn,
                     text: format!(
@@ -967,9 +1022,15 @@ fn score_candidate(
         // ─── Static-Only Mode (no save selected or no saves found) ───
         if !structural_defs.is_empty() {
             if !entity_saveables.is_empty() || !persistent_defs.is_empty() {
-                raise(&mut tier, SafetyTier::Unsafe);
+                raise(
+                    SafetyTier::Unsafe,
+                    "defines structural world/anatomy/ideology Defs alongside saveable content (static-only)".into(),
+                );
             } else {
-                raise(&mut tier, SafetyTier::Risky);
+                raise(
+                    SafetyTier::Risky,
+                    "defines structural world/anatomy/ideology Defs (no save checked)".into(),
+                );
             }
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Danger,
@@ -981,7 +1042,10 @@ fn score_candidate(
             });
         }
         if !sneaky_scribe.is_empty() {
-            raise(&mut tier, SafetyTier::Risky);
+            raise(
+                SafetyTier::Risky,
+                "custom Harmony Scribe_* save hooks can write opaque save fields".into(),
+            );
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Warn,
                 text: format!(
@@ -991,7 +1055,10 @@ fn score_candidate(
             });
         }
         if !entity_saveables.is_empty() {
-            raise(&mut tier, SafetyTier::Risky);
+            raise(
+                SafetyTier::Risky,
+                "defines saveable C# entity classes (no save checked to verify usage)".into(),
+            );
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Warn,
                 text: format!(
@@ -1002,7 +1069,10 @@ fn score_candidate(
             });
         }
         if !persistent_defs.is_empty() {
-            raise(&mut tier, SafetyTier::Risky);
+            raise(
+                SafetyTier::Risky,
+                "defines persistent content Defs (no save checked to verify usage)".into(),
+            );
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Warn,
                 text: format!(
@@ -1013,7 +1083,10 @@ fn score_candidate(
             });
         }
         if custom_structural_patches {
-            raise(&mut tier, SafetyTier::Risky);
+            raise(
+                SafetyTier::Risky,
+                "XML patches inject custom components or structural fields into existing Defs".into(),
+            );
             for note in &st.xml.structural_patch_notes {
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Warn,
@@ -1022,7 +1095,10 @@ fn score_candidate(
             }
         }
         if injects_vanilla_comps {
-            raise(&mut tier, SafetyTier::LikelySafe);
+            raise(
+                SafetyTier::LikelySafe,
+                "injects vanilla RimWorld component(s) onto existing Defs".into(),
+            );
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Note,
                 text: "Injects vanilla RimWorld component(s) onto existing Defs".into(),
@@ -1048,7 +1124,10 @@ fn score_candidate(
             });
         }
         if unreadable_dlls > 0 {
-            raise(&mut tier, SafetyTier::Risky);
+            raise(
+                SafetyTier::Risky,
+                "contains an assembly that could not be parsed statically".into(),
+            );
             evidence.push(EvidenceItem {
                 tone: EvidenceTone::Warn,
                 text: format!(
@@ -1064,7 +1143,10 @@ fn score_candidate(
         match note {
             AuthorRemovalNote::ExplicitlyUnsafe { quote } => {
                 if affects_selected_save {
-                    raise(&mut tier, SafetyTier::Risky);
+                    raise(
+                        SafetyTier::Risky,
+                        "mod author explicitly warns against mid-save removal".into(),
+                    );
                 }
                 evidence.push(EvidenceItem {
                     tone: if affects_selected_save {
@@ -1077,7 +1159,10 @@ fn score_candidate(
             }
             AuthorRemovalNote::Caution { quote } => {
                 if affects_selected_save {
-                    raise(&mut tier, SafetyTier::LikelySafe);
+                    raise(
+                        SafetyTier::LikelySafe,
+                        "mod author notes removal caveats".into(),
+                    );
                 }
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Note,
@@ -1143,15 +1228,31 @@ fn score_candidate(
         }
     }
 
+    let why = if tier == SafetyTier::Safe {
+        if in_save == Some(false) {
+            format!(
+                "Safe because this mod is not present in {} and has no staying dependents.",
+                checked_save.as_deref().unwrap_or("the selected save")
+            )
+        } else if !onetime_comps.is_empty() || !transient_defs.is_empty() {
+            "Safe — no save-breaking entities or staying dependents (at most a one-time load warning auto-cleaned on re-save).".into()
+        } else {
+            "Safe — no save-bound classes, persistent Defs, or staying dependents found.".into()
+        }
+    } else {
+        format!("Rated {} because {}.", tier.label(), tier_reasons.join("; "))
+    };
+
     let summary = evidence
         .first()
         .map(|e| e.text.clone())
-        .unwrap_or_else(|| "No save-breaking signals detected".into());
+        .unwrap_or_else(|| why.clone());
 
     SafetyReport {
         workshop_id: st.cand.workshop_id,
         tier,
         checked_save,
+        why,
         summary,
         evidence,
     }

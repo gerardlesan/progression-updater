@@ -2,6 +2,9 @@ use crate::atomic_fs::{atomic_write, atomic_write_with, sweep_orphaned_tmps};
 use crate::config::AppDirs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -252,13 +255,20 @@ pub struct MetadataCache {
 impl MetadataCache {
     pub fn load(dirs: &AppDirs) -> Result<Self> {
         let path = dirs.metadata_cache_file();
-        if !path.exists() {
-            return Ok(Self::default());
+        if path.exists() {
+            let file = File::open(&path)
+                .with_context(|| format!("failed opening metadata cache {}", path.display()))?;
+            let decoder = GzDecoder::new(BufReader::new(file));
+            return Ok(serde_json::from_reader(decoder).unwrap_or_default());
         }
-        let file = File::open(&path)
-            .with_context(|| format!("failed opening metadata cache {}", path.display()))?;
-        let reader = BufReader::new(file);
-        Ok(serde_json::from_reader(reader).unwrap_or_default())
+        let legacy = dirs.legacy_metadata_cache_file();
+        if legacy.exists() {
+            let file = File::open(&legacy)
+                .with_context(|| format!("failed opening metadata cache {}", legacy.display()))?;
+            let reader = BufReader::new(file);
+            return Ok(serde_json::from_reader(reader).unwrap_or_default());
+        }
+        Ok(Self::default())
     }
 
     /// Saves the cache atomically under `CACHE_IO_LOCK` so concurrent background
@@ -288,12 +298,14 @@ impl MetadataCache {
         dirs.ensure_all()?;
         let path = dirs.metadata_cache_file();
         atomic_write_with(&path, false, |file| {
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, self)?;
+            let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
+            serde_json::to_writer(&mut encoder, self)?;
+            let mut writer = encoder.finish()?;
             writer.flush()?;
             Ok(())
         })
         .with_context(|| format!("failed writing metadata cache {}", path.display()))?;
+        let _ = fs::remove_file(dirs.legacy_metadata_cache_file());
         Ok(())
     }
 
@@ -534,5 +546,53 @@ mod tests {
         let reloaded = MetadataCache::load(&dirs).unwrap();
         assert!(reloaded.items.contains_key(&100));
         assert!(reloaded.items.contains_key(&200));
+    }
+
+    #[test]
+    fn metadata_cache_compresses_and_migrates_legacy_uncompressed_file() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        dirs.ensure_all().unwrap();
+
+        let now = Utc::now();
+        let mut legacy = MetadataCache::default();
+        legacy.items.insert(
+            42,
+            Arc::new(WorkshopItemMeta {
+                workshop_id: 42,
+                title: "Big Mod".into(),
+                description: "Detailed RimWorld mod description. ".repeat(200),
+                preview_url: None,
+                file_size: 1024,
+                time_updated: 1_700_000_000,
+                time_created: 1_700_000_000,
+                subscriptions: 500,
+                tags: vec!["1.5".into(), "Mod".into()],
+                creator_steam_id: None,
+                creator_name: None,
+                fetched_at: now,
+            }),
+        );
+        let raw_json = serde_json::to_vec(&legacy).unwrap();
+        fs::write(dirs.legacy_metadata_cache_file(), &raw_json).unwrap();
+
+        // Loads seamlessly from legacy uncompressed metadata.json.
+        let loaded = MetadataCache::load(&dirs).unwrap();
+        assert_eq!(loaded.items[&42].title, "Big Mod");
+        assert_eq!(loaded.items[&42].description, legacy.items[&42].description);
+
+        // Saving writes gzip-compressed metadata.json.gz and removes the legacy file.
+        loaded.save(&dirs).unwrap();
+        assert!(dirs.metadata_cache_file().is_file());
+        assert!(!dirs.legacy_metadata_cache_file().exists());
+        let gz_size = fs::metadata(dirs.metadata_cache_file()).unwrap().len() as usize;
+        assert!(
+            gz_size < raw_json.len() / 2,
+            "expected gzipped cache ({gz_size} B) to be well under raw JSON ({} B)",
+            raw_json.len()
+        );
+
+        let reloaded = MetadataCache::load(&dirs).unwrap();
+        assert_eq!(reloaded.items[&42].description, legacy.items[&42].description);
     }
 }

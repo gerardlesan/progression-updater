@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Added
+- One-line Linux installer command (`curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh`) that fetches the latest release and installs into `~/.local/`.
+
+### Changed
+- Compress the Workshop metadata cache with gzip (`metadata.json.gz`), shrinking it by ~67% on disk while transparently migrating existing uncompressed `metadata.json` caches.
+
 ## 1.2 - 2026-12-04
 
 Install: on Linux, download `ProgressionUpdater-x86_64.AppImage` (`chmod +x` and run, or integrate with AppImageLauncher) or extract `progressionupdt-1.2-linux-x86_64.tar.gz` and run `./install.sh` (Ubuntu 22.04 / glibc 2.35 build for Arch, Debian 12+, Ubuntu 22.04+, Fedora, Gentoo, NixOS, and more). On Windows, download and open `progressionupdt-1.2-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
@@ -53,7 +61,7 @@ Install: download `progressionupdt-1.0-linux-x86_64.sh` and run `bash progressio
 - Fixed unlisted or hidden Steam Workshop mods that are still present in the Progression collections (where Steam's anonymous Web API returns `result != 1`) being falsely flagged as Pending Removals and losing their Pack badge.
 - Fixed active `ModsConfig.xml` entries whose files are missing from disk (such as unsubscribed mods still referenced in `ModsConfig.xml`) misleadingly displaying a **Local** folder icon in **Entire List**; they now display a warning icon, `"Missing from disk"` source label, and an explanation warning in the preview pane.
 
-**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v0.2...v1.0
+**Full changelog:** https://github.com/gerardlesan/aithings/compare/progressionupdt-v0.2...progressionupdt-v1.0
 
 ## 0.2 - 2026-12-03
 
@@ -75,7 +83,7 @@ Install: download `progressionupdt-0.2-linux-x86_64.sh` and run `bash progressio
 - Fixed borders clipping and double-drawing during the **Apply** progress fill and **"Done!"** spark animations.
 - Fixed missing **Size** and **Last Updated** values in the main **Delta** list and **Last Updated** in **Entire List** for unlisted/removed Workshop mods and local mods by falling back to Steam's `appworkshop_294100.acf` manifest and disk timestamps.
 
-**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v0.1...v0.2
+**Full changelog:** https://github.com/gerardlesan/aithings/compare/progressionupdt-v0.1...progressionupdt-v0.2
 
 ## 0.1 - 2026-12-03
 

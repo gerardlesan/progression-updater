@@ -71,6 +71,10 @@ impl AppDirs {
     }
 
     pub fn metadata_cache_file(&self) -> PathBuf {
+        self.cache_dir.join("metadata.json.gz")
+    }
+
+    pub fn legacy_metadata_cache_file(&self) -> PathBuf {
         self.cache_dir.join("metadata.json")
     }
 }

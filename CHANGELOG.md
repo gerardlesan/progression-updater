@@ -2,10 +2,17 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.4 - 2026-12-04
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.4-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.4-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Added
-- Removal safety confidence scoring in the **Delta** and **Hidden** grids (for active removals) and Preview pane: a 4-tier indicator (`Safe`, `Likely Safe`, `Risky`, `Unsafe`) with progressive dots backed by reverse `About.xml` and `.NET` `AssemblyRef` dependency checks, active-version `LoadFolders.xml` / XML Def & Patch / ECMA-335 DLL & CIL `Scribe_*` analysis, automatic `.rws` save-file cross-referencing with a toolbar save picker (including static-only mode), and author-intent detection.
+- Sortable **Safety** column in **Delta** (for pending removals) and **Hidden** (for removals still active in `ModsConfig.xml`) with a 4-tier indicator (`Safe`, `Likely Safe`, `Risky`, `Unsafe`) using bold labels over four progressive dots.
+- 4-layer local removal safety analysis combining reverse `About.xml` and `.NET` `AssemblyRef` dependency checks (distinguishing hard type-inheritance crashes from soft compat hooks), active-version `LoadFolders.xml` / XML Def & Patch / ECMA-335 DLL & CIL `Scribe_*` scanning, automatic `.rws` save-file cross-referencing against your newest RimWorld save, and author-intent detection.
+- Toolbar save picker in **Delta** and **Hidden** to switch which `.rws` save is checked or toggle **Static only** mode for new colonies.
+- Detailed hover tooltip on every Safety indicator and a **Removal safety** card in the Preview pane explaining the exact deciding reason and concrete evidence (active save entity counts, staying dependents, one-time component warnings, and author notes).
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.3...v1.4
 
 ## 1.3 - 2026-12-04
 

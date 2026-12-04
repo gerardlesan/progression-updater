@@ -1,8 +1,9 @@
 [package]
 name = "progressionupdt"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
-description = "RimWorld Progression Steam Workshop modpack updater with GPUI Kit"
+license = "MIT"
+description = "RimWorld Progression Steam Workshop modpack updater"
 
 [dependencies]
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "bdf3987dc049b4350616a61ff94f8905d7fed22a" }

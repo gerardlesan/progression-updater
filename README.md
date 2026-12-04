@@ -1,48 +1,82 @@
+<div align="center">
+
+<img src="assets/icons/progressionupdticon-128.png" width="96" height="96" alt="Progression Updater icon">
+
 # Progression Updater
 
-A fast native desktop app for Linux and Windows (Rust + GPUI Kit) for keeping your RimWorld **Progression** Steam Workshop modpack up to date in-place—without redownloading existing mods or losing your personal mods.
+**Keep RimWorld's Progression modpack in sync in place — without redownloading your whole mod list or losing personal mods.**
 
-## Features
+![Linux](https://img.shields.io/badge/Linux-AppImage-FCC624?logo=linux&logoColor=black)
+![Windows](https://img.shields.io/badge/Windows-Installer-0078D6?logo=windows&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
-![Progression Updater](assets/screenshot.png)
+<br>
 
-- **Live Collection Diff**: Compares the 3 Progression Steam Workshop collections (configurable in Settings) against your active Workshop mods. Additions show a green plus, removals a red minus, each with a soft glow of its color from the row's edge.
-- **A real grid**: Title, author, size and update date in sortable columns (click a header).
-- **Delta / Hidden / Disabled tabs**: The pill selector at the top switches views. Select rows and press the toolbar icon to hide, unhide or re-enable them, or drag them onto the Hidden (or Delta) tab. Hidden changes are never part of Apply.
-- **Fast Multi-Select**: Click, drag down the checkbox column, `Shift+Click` for a range, or the header checkbox (`Ctrl+A`) for everything.
-- **Undo**: `Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo hiding, unhiding, disabling and re-enabling.
-- **Live Preview**: Hover any mod (or click its row to pin it) to see its Workshop thumbnail, description, size, update date, versions, dependencies and warnings.
-- **In-Place Apply with Live Progress**: Talks directly to your running Steam client via RimWorld's Steamworks library (`libsteam_api.so` / `steam_api64.dll`) with real download progress, automatic `ModsConfig.xml` backups, `loadAfter`/`loadBefore` anchor insertion, and celebratory sparks on completion.
-- **Entire List (Fuzzy Search)**: Browse and fuzzy-search all active mods (~1,500+) in the same grid, and disable a selection (Core & DLCs protected). `Ctrl+F` opens it.
-- **Recent Additions / Removals**: Roll back an entire Update Block or cherry-pick individual mods right inside the app (`Ctrl+E`).
-- **Launch RimWorld**: Launch directly via Steam from the bottom-right button.
+<img src="assets/screenshot.png" width="820" alt="Progression Updater main window showing pending mod additions and removals alongside the mod preview pane">
 
-## Building & Installing (Linux)
+</div>
+
+## Overview
+
+Progression Updater is a native desktop app written in Rust for Linux and Windows. It compares the Progression Steam Workshop collections against your currently active RimWorld Workshop mods, shows exactly what was added or dropped, and applies only the changes you select through your local Steam client.
+
+- **Live Collection Diff** — Checks the Progression Workshop collections (configurable in Settings) against your active mods. Additions and removals are clearly marked in a sortable grid.
+- **Selective Sync** — Click, drag across checkboxes, `Shift+Click` ranges, or `Ctrl+A` to pick what to apply. Hide mods you never want offered again, or undo/redo (`Ctrl+Z` / `Ctrl+Y`) any hide or disable action.
+- **Mod Preview** — Hover or click any mod to inspect its Workshop thumbnail, description, size, last update date, supported versions, and dependencies.
+- **Safe In-Place Apply** — Subscribes and unsubscribes via RimWorld's local Steamworks library (`libsteam_api.so` / `steam_api64.dll`) with live download progress, rotating `ModsConfig.xml` backups, and automatic `loadAfter` / `loadBefore` load-order placement.
+- **Active Mod Search & Rollback** — Fuzzy-search your entire active mod list (`Ctrl+F`) to disable mods (Core & DLCs protected), or roll back recent update blocks (`Ctrl+E`).
+
+## Installation
+
+Download the latest release from the [Releases](../../releases) page:
+
+- **Linux (Universal AppImage)** — Download `ProgressionUpdater-x86_64.AppImage`, make it executable (`chmod +x`), and run it. It bundles the desktop entry and icon so tools like **AppImageLauncher** integrate it cleanly into your launcher. Works across Arch, Debian, Ubuntu, Fedora, Gentoo, NixOS (`appimage-run`), and other modern x86_64 distributions.
+- **Windows** — Download and run `progressionupdt-<version>-windows-x86_64-setup.exe`. Installs per-user (no admin rights required) with a Start menu entry; re-run to update.
+
+> **Requirement:** Steam must be running to apply or roll back changes, and RimWorld / RimSort must be closed so `ModsConfig.xml` can be updated safely.
+
+### Building from source
 
 ```bash
-cd progressionupdt
-./install.sh
+cargo build --release
 ```
 
-Or run directly from source:
+On Linux, `./install.sh` installs the binary, icons, and `.desktop` entry into `~/.local/`, and `./package-appimage.sh` builds the universal AppImage. On Windows, `.\package.ps1` builds the Inno Setup installer.
 
-```bash
-cargo run --release
-```
+## Usage
 
-## Installing (Windows)
+1. Launch **Progression Updater** — Steam and RimWorld paths are detected automatically (override them anytime in **Settings**).
+2. Review pending additions and removals in the **Delta** tab, or switch to **Hidden** / **Disabled** at the top.
+3. Select the mods you want to sync and click **Apply**.
+4. Click **Launch RimWorld** when done.
 
-Download `progressionupdt-<version>-windows-x86_64-setup.exe` from the release and open it. It installs for your user only (no admin rights) and adds a Start menu entry; run it again to update. Uninstall from Settings → Apps.
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+A` | Select / deselect all visible rows |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo hide, unhide, disable, re-enable |
+| `Ctrl+F` | Search all active mods |
+| `Ctrl+E` | Open recent updates & rollback |
 
-To build the installer yourself: install Rust (MSVC toolchain) and Inno Setup 6, then run `.\package.ps1`.
-
-## Configuration & Data Paths
+<details>
+<summary>Configuration & data paths</summary>
 
 | | Linux | Windows |
 | --- | --- | --- |
 | Settings (`config.json`) | `~/.config/progressionupdt/` | `%APPDATA%\progressionupdt\` |
 | Hidden mods, history, backups | `~/.local/share/progressionupdt/` | `%LOCALAPPDATA%\progressionupdt\` |
 | Workshop metadata & thumbnails | `~/.cache/progressionupdt/` | `%LOCALAPPDATA%\progressionupdt\` |
-| RimWorld's `ModsConfig.xml` | `~/.config/unity3d/Ludeon Studios/…` | `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\…` |
+| RimWorld `ModsConfig.xml` | `~/.config/unity3d/Ludeon Studios/…` | `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\…` |
 
-Steam and RimWorld are found automatically (Steam's registry entry and `libraryfolders.vdf` on Windows); override any path in Settings.
+</details>
+
+## Maintenance
+
+I use Progression Updater myself and am committed to maintaining it for the long run — keeping it compatible with RimWorld, Progression collection changes, Steam updates, and Linux/Windows releases. Bug reports and pull requests are welcome.
+
+## Disclaimer
+
+Progression Updater is an unofficial community tool. It is not affiliated with, endorsed by, or sponsored by Ferny, the Progression Modpack, Ludeon Studios, or Valve / Steam.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

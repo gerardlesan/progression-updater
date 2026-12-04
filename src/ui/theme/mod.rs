@@ -58,9 +58,7 @@ pub fn change_glow(kind: ChangeKind, strength: f32) -> Div {
         .child(fade(0.16, CHANGE_GLOW_WIDTH * 0.55))
 }
 
-/// Lucide icon names used by the interface, in one place so a test can check
-/// they all exist. All are official Lucide 1.43.0 icons (checked byte for byte
-/// against github.com/lucide-icons/lucide at that tag).
+/// Lucide icon names used by the interface.
 pub mod icon {
     pub const ADD: &str = "plus";
     pub const REMOVE: &str = "minus";

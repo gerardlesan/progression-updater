@@ -8,8 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Unified preview/detail model built **on demand** for the currently hovered or
-/// pinned mod (never eagerly materialized for all 1,550+ rows in `DiffSnapshot`).
+/// Preview details built on demand for the currently hovered or pinned mod.
 #[derive(Debug, Clone)]
 pub struct ModPreviewData {
     pub key: String,

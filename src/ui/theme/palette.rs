@@ -1,10 +1,6 @@
 use gpui_kit::{Background, Hsla, hsla, linear_color_stop, linear_gradient, rgb};
 
 /// Metallic dark palette: graphite surfaces, white text, silver accents.
-///
-/// This is the product's token layer. Views read colors from here (or from
-/// `cx.theme()`, which [`super::apply_theme`] fills from the same values) and
-/// never hard-code their own.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub canvas: Hsla,

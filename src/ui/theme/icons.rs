@@ -16,12 +16,8 @@ const APP_LOGO_PATH: &str = "app/logo.png";
 /// The Progression Modpack emblem, cut out by `assets/make_icon.py`.
 const APP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icons/progressionupdticon-64.png");
 
-/// Chrome gradient in the 24×24 Lucide space: white over the top third, then a
-/// soft fade to cool silver. Picked from a sheet of variants: a darker
-/// "horizon band" looked more like chrome but split icons mid-height, so
-/// parallel lines (like the list icon's) came out unequal.
-/// User-space units, because a perfectly horizontal stroke has a zero-height
-/// bounding box and would not paint with the default units.
+/// Chrome gradient in the 24×24 Lucide space: white over the top third, fading to cool silver.
+/// Uses user-space units because horizontal strokes have a zero-height bounding box.
 const CHROME_DEFS: &str = r##"<defs><linearGradient id="chrome" gradientUnits="userSpaceOnUse" x1="12" y1="2" x2="12" y2="22"><stop offset="0" stop-color="#ffffff"/><stop offset="0.3" stop-color="#f6f7f9"/><stop offset="1" stop-color="#b4bbc5"/></linearGradient></defs>"##;
 
 /// Application assets: the logo, the generated icon variants, and GPUI Kit's Lucide catalog.

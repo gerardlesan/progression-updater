@@ -8,3 +8,4 @@ Terminal=false
 Categories=Game;Utility;
 Keywords=RimWorld;Steam;Workshop;Mods;Progression;
 StartupWMClass=progressionupdt
+X-AppImage-Name=Progression Updater

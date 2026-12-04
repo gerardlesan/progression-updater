@@ -4,12 +4,13 @@
 
 use super::{CHECK_COLUMN_WIDTH, DraggedRows, ROW_HEIGHT, cell};
 use crate::local_mods::ModSource;
+use crate::safety::SafetyTier;
 use crate::ui::app::ProgressionApp;
 use crate::ui::preview::{format_bytes, format_date};
 use crate::ui::state::{Column, GridKind, GridRow};
-use crate::ui::theme::{change_glow, change_icon, flat, icon, metal, palette};
+use crate::ui::theme::{change_glow, change_icon, flat, icon, metal, metallic_red_fill, palette};
 use crate::ui::widgets::{CheckState, check_box};
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -194,6 +195,19 @@ impl ProgressionApp {
                 .text_color(p.text_muted)
                 .child(row.author.clone())
                 .into_any_element(),
+            Column::Safety => {
+                if let Some(tier) = row.safety {
+                    render_safety_indicator(tier).into_any_element()
+                } else if row.eligible_for_safety && self.safety_scanning {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_subtle)
+                        .child("…")
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
             Column::Size => muted_text(row.size.map(format_bytes).unwrap_or_default())
                 .into_any_element(),
             Column::Updated => muted_text(row.updated.map(format_date).unwrap_or_default())
@@ -244,4 +258,48 @@ impl ProgressionApp {
             )
             .into_any_element()
     }
+}
+
+/// Bold tier label with four progressive dots underneath (~2/3 row height, no pill),
+/// ramping from green -> yellowish green -> light orange -> metallic red as dots fill up.
+pub(crate) fn render_safety_indicator(tier: SafetyTier) -> impl IntoElement {
+    let p = palette();
+    let color = match tier {
+        SafetyTier::Safe => p.safety_safe,
+        SafetyTier::LikelySafe => p.safety_likely,
+        SafetyTier::Risky => p.safety_risky,
+        SafetyTier::Unsafe => p.safety_unsafe,
+    };
+    let filled = tier.filled_dots();
+
+    v_flex()
+        .h(px(25.))
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color)
+                .child(tier.label()),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(4.))
+                .children((0..4).map(move |idx| {
+                    let dot = div().size(px(4.5)).rounded_full();
+                    if idx < filled {
+                        if tier == SafetyTier::Unsafe {
+                            dot.bg(metallic_red_fill())
+                        } else {
+                            dot.bg(color)
+                        }
+                    } else {
+                        dot.bg(p.safety_dot_off)
+                    }
+                })),
+        )
 }

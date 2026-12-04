@@ -6,6 +6,7 @@ mod row;
 mod toolbar;
 
 pub use drag::DraggedRows;
+pub(crate) use row::render_safety_indicator;
 
 use crate::ui::app::{Modal, ProgressionApp};
 use crate::ui::state::{Column, GridKind};

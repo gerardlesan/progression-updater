@@ -1,8 +1,11 @@
 use crate::diff::DiffSnapshot;
 use crate::local_mods::ModSource;
+use crate::safety::{SafetyReport, SafetyTier};
 use crate::state_store::ChangeKind;
 use gpui_kit::SharedString;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The three views of the main window, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,6 +74,7 @@ impl GridKind {
             GridKind::Delta => &[
                 Column::Change,
                 Column::Title,
+                Column::Safety,
                 Column::Author,
                 Column::Size,
                 Column::Updated,
@@ -78,6 +82,7 @@ impl GridKind {
             GridKind::Hidden => &[
                 Column::Change,
                 Column::Title,
+                Column::Safety,
                 Column::Author,
                 Column::Status,
                 Column::Updated,
@@ -124,6 +129,7 @@ pub enum Column {
     Change,
     Source,
     Title,
+    Safety,
     Author,
     Pack,
     Status,
@@ -138,6 +144,7 @@ impl Column {
             Column::Change => "",
             Column::Source => "",
             Column::Title => "Title",
+            Column::Safety => "Safety",
             Column::Author => "Author",
             Column::Pack => "Pack",
             Column::Status => "Status",
@@ -153,6 +160,7 @@ impl Column {
             Column::Change => "Addition or removal",
             Column::Source => "Workshop, local, DLC, or missing",
             Column::Title => "Title",
+            Column::Safety => "Removal safety confidence",
             Column::Author => "Author",
             Column::Pack => "Part of the Progression pack",
             Column::Status => "Whether the change is still pending",
@@ -167,6 +175,7 @@ impl Column {
             Column::LoadOrder => Some(52.),
             Column::Change | Column::Source => Some(40.),
             Column::Title => None,
+            Column::Safety => Some(104.),
             Column::Author => Some(150.),
             Column::Pack => Some(56.),
             Column::Status => Some(86.),
@@ -180,7 +189,10 @@ impl Column {
     }
 
     pub fn centered(self) -> bool {
-        matches!(self, Column::Change | Column::Source | Column::Pack)
+        matches!(
+            self,
+            Column::Change | Column::Source | Column::Pack | Column::Safety
+        )
     }
 }
 
@@ -227,6 +239,10 @@ pub struct GridRow {
     pub size: Option<u64>,
     pub updated: Option<i64>,
     pub has_warning: bool,
+    /// True for Delta removals and still-active Hidden removals.
+    pub eligible_for_safety: bool,
+    /// Computed removal safety tier (when available for eligible removal rows).
+    pub safety: Option<SafetyTier>,
     /// Hidden rows that are no longer part of the delta.
     pub settled: bool,
     /// Core and DLC rows in the Entire List cannot be disabled.
@@ -280,6 +296,19 @@ fn compare(a: &GridRow, b: &GridRow, sort: SortSpec) -> Ordering {
         Column::Change => change_rank(a.change).cmp(&change_rank(b.change)),
         Column::Source => source_rank(a.source).cmp(&source_rank(b.source)),
         Column::Author => a.author.to_lowercase().cmp(&b.author.to_lowercase()),
+        Column::Safety => {
+            // Keep unrated rows (additions / settled hidden) at the bottom in both sort directions.
+            let ord = match (a.safety, b.safety) {
+                (Some(x), Some(y)) => {
+                    let c = x.cmp(&y);
+                    if sort.descending { c.reverse() } else { c }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            return ord.then_with(|| a.title_lower.cmp(&b.title_lower));
+        }
         Column::Pack => b.in_pack.cmp(&a.in_pack),
         Column::Status => a.settled.cmp(&b.settled),
         Column::Size => none_last(a.size, b.size),
@@ -326,54 +355,75 @@ fn source_rank(s: Option<ModSource>) -> u8 {
 }
 
 /// Builds the rows of one grid from the slim diff snapshot.
-pub fn build_rows(kind: GridKind, snapshot: &DiffSnapshot) -> Vec<GridRow> {
+pub fn build_rows(
+    kind: GridKind,
+    snapshot: &DiffSnapshot,
+    safety_reports: &HashMap<u64, Arc<SafetyReport>>,
+) -> Vec<GridRow> {
     match kind {
         GridKind::Delta => snapshot
             .pending
             .iter()
             .enumerate()
-            .map(|(i, p)| GridRow {
-                key: SharedString::from(p.workshop_id.to_string()),
-                preview_key: SharedString::from(p.preview_key.clone()),
-                src_idx: i,
-                title: SharedString::from(p.title.clone()),
-                title_lower: p.title.to_lowercase(),
-                author: SharedString::from(p.author.clone()),
-                change: Some(p.kind),
-                source: None,
-                in_pack: false,
-                load_order: None,
-                size: p.file_size,
-                updated: p.time_updated,
-                has_warning: !p.warnings.is_empty(),
-                settled: false,
-                locked: false,
-                workshop_id: Some(p.workshop_id),
-                package_id: p.package_id.clone(),
+            .map(|(i, p)| {
+                let eligible = p.kind == ChangeKind::Remove;
+                let safety = eligible
+                    .then(|| safety_reports.get(&p.workshop_id).map(|r| r.tier))
+                    .flatten();
+                GridRow {
+                    key: SharedString::from(p.workshop_id.to_string()),
+                    preview_key: SharedString::from(p.preview_key.clone()),
+                    src_idx: i,
+                    title: SharedString::from(p.title.clone()),
+                    title_lower: p.title.to_lowercase(),
+                    author: SharedString::from(p.author.clone()),
+                    change: Some(p.kind),
+                    source: None,
+                    in_pack: false,
+                    load_order: None,
+                    size: p.file_size,
+                    updated: p.time_updated,
+                    has_warning: !p.warnings.is_empty(),
+                    eligible_for_safety: eligible,
+                    safety,
+                    settled: false,
+                    locked: false,
+                    workshop_id: Some(p.workshop_id),
+                    package_id: p.package_id.clone(),
+                }
             })
             .collect(),
         GridKind::Hidden => snapshot
             .hidden
             .iter()
             .enumerate()
-            .map(|(i, h)| GridRow {
-                key: SharedString::from(h.workshop_id.to_string()),
-                preview_key: SharedString::from(h.preview_key.clone()),
-                src_idx: i,
-                title: SharedString::from(h.title.clone()),
-                title_lower: h.title.to_lowercase(),
-                author: SharedString::from(h.author.clone()),
-                change: Some(h.kind),
-                source: None,
-                in_pack: false,
-                load_order: None,
-                size: None,
-                updated: h.time_updated,
-                has_warning: false,
-                settled: !h.still_in_delta,
-                locked: false,
-                workshop_id: Some(h.workshop_id),
-                package_id: h.package_id.clone(),
+            .map(|(i, h)| {
+                // Only still-active hidden removals receive a removal safety score.
+                let eligible = h.kind == ChangeKind::Remove && h.is_active;
+                let safety = eligible
+                    .then(|| safety_reports.get(&h.workshop_id).map(|r| r.tier))
+                    .flatten();
+                GridRow {
+                    key: SharedString::from(h.workshop_id.to_string()),
+                    preview_key: SharedString::from(h.preview_key.clone()),
+                    src_idx: i,
+                    title: SharedString::from(h.title.clone()),
+                    title_lower: h.title.to_lowercase(),
+                    author: SharedString::from(h.author.clone()),
+                    change: Some(h.kind),
+                    source: None,
+                    in_pack: false,
+                    load_order: None,
+                    size: None,
+                    updated: h.time_updated,
+                    has_warning: false,
+                    eligible_for_safety: eligible,
+                    safety,
+                    settled: !h.still_in_delta,
+                    locked: false,
+                    workshop_id: Some(h.workshop_id),
+                    package_id: h.package_id.clone(),
+                }
             })
             .collect(),
         GridKind::Disabled => snapshot
@@ -394,6 +444,8 @@ pub fn build_rows(kind: GridKind, snapshot: &DiffSnapshot) -> Vec<GridRow> {
                 size: None,
                 updated: d.time_updated,
                 has_warning: !d.warnings.is_empty(),
+                eligible_for_safety: false,
+                safety: None,
                 settled: false,
                 locked: false,
                 workshop_id: d.workshop_id,
@@ -418,6 +470,8 @@ pub fn build_rows(kind: GridKind, snapshot: &DiffSnapshot) -> Vec<GridRow> {
                 size: None,
                 updated: a.time_updated,
                 has_warning: !a.warnings.is_empty(),
+                eligible_for_safety: false,
+                safety: None,
                 settled: false,
                 locked: !a.can_disable,
                 workshop_id: a.workshop_id,
@@ -446,6 +500,8 @@ mod tests {
             size,
             updated: None,
             has_warning: false,
+            eligible_for_safety: false,
+            safety: None,
             settled: false,
             locked: false,
             workshop_id: None,
@@ -493,5 +549,27 @@ mod tests {
         data.sort = data.sort.clicked(Column::Title);
         data.sort_rows();
         assert_eq!(sorted_keys(&data), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn safety_sort_orders_tiers_and_keeps_unrated_rows_last() {
+        let mut data = GridData::new(GridKind::Delta);
+        let mut r_add = row("add", "alpha", Some(ChangeKind::Add), None);
+        r_add.safety = None;
+        let mut r_unsafe = row("u", "beta", Some(ChangeKind::Remove), None);
+        r_unsafe.safety = Some(SafetyTier::Unsafe);
+        let mut r_safe = row("s", "gamma", Some(ChangeKind::Remove), None);
+        r_safe.safety = Some(SafetyTier::Safe);
+        let mut r_likely = row("l", "delta", Some(ChangeKind::Remove), None);
+        r_likely.safety = Some(SafetyTier::LikelySafe);
+        data.rows = vec![r_add, r_unsafe, r_safe, r_likely];
+
+        data.sort = data.sort.clicked(Column::Safety);
+        data.sort_rows();
+        assert_eq!(sorted_keys(&data), vec!["s", "l", "u", "add"]);
+
+        data.sort = data.sort.clicked(Column::Safety);
+        data.sort_rows();
+        assert_eq!(sorted_keys(&data), vec!["u", "l", "s", "add"]);
     }
 }

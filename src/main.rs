@@ -8,6 +8,7 @@ mod diff;
 mod local_mods;
 mod mods_config;
 mod process_guard;
+mod safety;
 mod state_store;
 mod steam_ugc;
 mod steam_web;
@@ -86,18 +87,45 @@ fn run_readonly_check() -> anyhow::Result<()> {
         snap.disabled.len(),
         snap.hidden.len()
     );
+    let candidates =
+        safety::collect_removal_candidates(&snap, &mods_cfg, &local_index, &live_arc_map);
+    let save_sel = safety::SaveSelection::from_config_value(cfg.safety_save.as_deref());
+    let (safety_batch, _) = safety::analyze_removals(
+        &candidates,
+        &mods_cfg,
+        &local_index,
+        &paths.saves_dir,
+        &save_sel,
+        None,
+    );
+
     println!(
         "Pending delta: {} total (+{} additions, -{} removals)",
         snap.pending.len(),
         snap.pending_additions_count(),
         snap.pending_removals_count()
     );
+    if let Some(save_name) = &safety_batch.scanned_save {
+        println!("Removal safety save: {save_name}");
+    } else {
+        println!("Removal safety mode: static only");
+    }
     for item in &snap.pending {
         let sym = match item.kind {
             state_store::ChangeKind::Add => "+",
             state_store::ChangeKind::Remove => "-",
         };
-        println!("  [{sym}] {} ({})", item.title, item.workshop_id);
+        if let Some(rep) = safety_batch.reports.get(&item.workshop_id) {
+            println!(
+                "  [{sym}] {} ({}) — {} ({})",
+                item.title,
+                item.workshop_id,
+                rep.tier.label(),
+                rep.summary
+            );
+        } else {
+            println!("  [{sym}] {} ({})", item.title, item.workshop_id);
+        }
     }
     Ok(())
 }

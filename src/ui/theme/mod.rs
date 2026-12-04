@@ -5,7 +5,8 @@ pub(crate) mod palette;
 
 pub use icons::{MetalAssets, flat, logo, metal};
 pub use palette::{
-    chrome_fill, graphite_fill, metal_fill, metal_fill_hover, palette, progress_fill,
+    chrome_fill, graphite_fill, metal_fill, metal_fill_hover, metallic_red_fill, palette,
+    progress_fill,
 };
 
 use crate::state_store::ChangeKind;
@@ -102,6 +103,8 @@ pub mod icon {
     pub const COPY: &str = "copy";
     pub const BACK: &str = "chevron-left";
     pub const FORWARD: &str = "chevron-right";
+    pub const SHIELD: &str = "shield";
+    pub const SAVE: &str = "save";
 }
 
 #[cfg(test)]
@@ -148,6 +151,8 @@ pub(crate) const ICONS_IN_USE: &[&str] = &[
     icon::COPY,
     icon::BACK,
     icon::FORWARD,
+    icon::SHIELD,
+    icon::SAVE,
 ];
 
 /// Starts from GPUI Kit's bundled dark theme (neutral, white primary) and

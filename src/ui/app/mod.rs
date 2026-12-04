@@ -15,6 +15,7 @@ use crate::diff::{DiffSnapshot, ModPreviewData};
 use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
+use crate::safety::{SafetyReport, SaveFileInfo, StayingAssemblyCache};
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
 use crate::steam_web::SteamWebClient;
 use crate::sync::{DeleteTarget, SyncProgress};
@@ -204,6 +205,13 @@ pub struct ProgressionApp {
     pub(crate) local_index: LocalModIndex,
     pub(crate) snapshot: DiffSnapshot,
     pub(crate) guard_status: RuntimeGuardStatus,
+    pub(crate) safety_reports: HashMap<u64, Arc<SafetyReport>>,
+    pub(crate) safety_saves: Vec<SaveFileInfo>,
+    pub(crate) safety_scanned_save: Option<String>,
+    pub(crate) safety_asm_cache: Option<StayingAssemblyCache>,
+    pub(crate) safety_scanning: bool,
+    pub(crate) safety_generation: u64,
+    pub(crate) save_picker_pos: Option<Point<Pixels>>,
 
     // Grids
     pub(crate) tab: Tab,
@@ -333,6 +341,13 @@ impl ProgressionApp {
             local_index: LocalModIndex::default(),
             snapshot: DiffSnapshot::default(),
             guard_status: RuntimeGuardStatus::probe(),
+            safety_reports: HashMap::new(),
+            safety_saves: Vec::new(),
+            safety_scanned_save: None,
+            safety_asm_cache: None,
+            safety_scanning: false,
+            safety_generation: 0,
+            save_picker_pos: None,
             tab: Tab::Delta,
             grids: PerGrid::new(|i| GridData::new(GridKind::ALL[i])),
             selections: PerGrid::new(|_| Selection::default()),
@@ -433,6 +448,10 @@ impl Render for ProgressionApp {
                     if this.context_menu.is_some() {
                         this.close_context_menu(cx);
                     }
+                    if this.save_picker_pos.is_some() {
+                        this.save_picker_pos = None;
+                        cx.notify();
+                    }
                     if this.modal == Modal::None {
                         this.focus_handle.focus(window, cx);
                     }
@@ -461,6 +480,9 @@ impl Render for ProgressionApp {
                 if key == "escape" {
                     if this.context_menu.is_some() {
                         this.close_context_menu(cx);
+                    } else if this.save_picker_pos.is_some() {
+                        this.save_picker_pos = None;
+                        cx.notify();
                     } else if this.modal != Modal::None {
                         this.close_modal(window, cx);
                     }
@@ -486,6 +508,7 @@ impl Render for ProgressionApp {
             .child(self.render_footer(cx))
             .children(self.render_toast(cx))
             .children(self.render_modal(cx))
+            .children(self.render_save_picker_menu(window, cx))
             .children(self.render_context_menu(window, cx))
     }
 }

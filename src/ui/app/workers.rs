@@ -7,6 +7,10 @@ use crate::diff::ModPreviewData;
 use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
+use crate::safety::{
+    SafetyBatchResult, SaveSelection, StayingAssemblyCache, analyze_removals,
+    collect_removal_candidates,
+};
 use crate::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
 use crate::steam_web::SteamWebClient;
 use crate::sync::{
@@ -150,6 +154,11 @@ pub(crate) enum WorkerEvent {
         job: SyncJobKind,
         result: Result<SyncOutcome, String>,
     },
+    SafetyComplete {
+        generation: u64,
+        batch: SafetyBatchResult,
+        asm_cache: StayingAssemblyCache,
+    },
 }
 
 pub(crate) struct RefreshPayload {
@@ -285,6 +294,7 @@ impl ProgressionApp {
                 self.local_index = payload.local_index;
                 self.metadata_cache = payload.metadata_cache;
                 self.rebuild_snapshot();
+                self.trigger_safety_scan(cx);
 
                 // Pre-fetch pending thumbnails so hover previews are instant.
                 let wanted: Vec<(u64, String)> = self
@@ -349,6 +359,22 @@ impl ProgressionApp {
             WorkerEvent::SyncFinished { job, result } => {
                 self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
                 self.finish_sync(job, result, cx);
+            }
+            WorkerEvent::SafetyComplete {
+                generation,
+                batch,
+                asm_cache,
+            } => {
+                if generation != self.safety_generation {
+                    return;
+                }
+                self.safety_scanning = false;
+                self.safety_reports = batch.reports;
+                self.safety_saves = batch.available_saves;
+                self.safety_scanned_save = batch.scanned_save;
+                self.safety_asm_cache = Some(asm_cache);
+                self.rebuild_grids_only();
+                self.refresh_previews_in_place();
             }
         }
     }
@@ -597,6 +623,44 @@ impl ProgressionApp {
                 self.show_toast(format!("Sync stopped: {err}"), Tone::Error, false);
             }
         }
+    }
+
+    pub(crate) fn trigger_safety_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(mods_cfg) = self.mods_config.clone() else {
+            return;
+        };
+        let candidates = collect_removal_candidates(
+            &self.snapshot,
+            &mods_cfg,
+            &self.local_index,
+            &self.metadata_cache.items,
+        );
+        self.safety_generation = self.safety_generation.wrapping_add(1);
+        let generation = self.safety_generation;
+        self.safety_scanning = true;
+
+        let local_index = self.local_index.clone();
+        let saves_dir = self.paths.saves_dir.clone();
+        let save_sel = SaveSelection::from_config_value(self.config.safety_save.as_deref());
+        let asm_cache = self.safety_asm_cache.clone();
+        let tx = self.event_tx.clone();
+
+        thread::spawn(move || {
+            let (batch, next_cache) = analyze_removals(
+                &candidates,
+                &mods_cfg,
+                &local_index,
+                &saves_dir,
+                &save_sel,
+                asm_cache.as_ref(),
+            );
+            let _ = tx.send_blocking(WorkerEvent::SafetyComplete {
+                generation,
+                batch,
+                asm_cache: next_cache,
+            });
+        });
+        cx.notify();
     }
 
     pub(crate) fn trigger_refresh(&mut self, cx: &mut Context<Self>) {

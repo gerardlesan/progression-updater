@@ -34,6 +34,13 @@ pub struct Palette {
     pub warning: Hsla,
     pub warning_wash: Hsla,
     pub danger: Hsla,
+
+    /// Removal safety 4-tier ramp: green -> yellowish green -> light orange -> metallic red.
+    pub safety_safe: Hsla,
+    pub safety_likely: Hsla,
+    pub safety_risky: Hsla,
+    pub safety_unsafe: Hsla,
+    pub safety_dot_off: Hsla,
 }
 
 pub fn palette() -> Palette {
@@ -66,7 +73,22 @@ pub fn palette() -> Palette {
         warning: rgb(0xe2b866).into(),
         warning_wash: hsla(40.0 / 360.0, 0.68, 0.64, 0.10),
         danger: rgb(0xe5737c).into(),
+
+        safety_safe: rgb(0x4ade80).into(),
+        safety_likely: rgb(0xa3e635).into(),
+        safety_risky: rgb(0xfb923c).into(),
+        safety_unsafe: rgb(0xe3525f).into(),
+        safety_dot_off: hsla(0.0, 0.0, 1.0, 0.14),
     }
+}
+
+/// Brushed metallic-red gradient fill for Unsafe tier dots.
+pub fn metallic_red_fill() -> Background {
+    linear_gradient(
+        180.,
+        linear_color_stop(rgb(0xff8a95), 0.0),
+        linear_color_stop(rgb(0xb02232), 1.0),
+    )
 }
 
 /// Brushed-silver fill for the primary action and checked controls.

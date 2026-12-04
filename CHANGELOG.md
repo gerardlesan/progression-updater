@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Added
+- Removal safety confidence scoring in the **Delta** and **Hidden** grids (for active removals) and Preview pane: a 4-tier indicator (`Safe`, `Likely Safe`, `Risky`, `Unsafe`) with progressive dots backed by reverse `About.xml` and `.NET` `AssemblyRef` dependency checks, active-version `LoadFolders.xml` / XML Def & Patch / ECMA-335 DLL & CIL `Scribe_*` analysis, automatic `.rws` save-file cross-referencing with a toolbar save picker (including static-only mode), and author-intent detection.
+
 ## 1.3 - 2026-12-04
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.3-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.3-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

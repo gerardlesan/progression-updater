@@ -985,6 +985,7 @@ mod tests {
 
         let paths = ResolvedPaths {
             mods_config_path: tmp.path().join("ModsConfig.xml"),
+            saves_dir: tmp.path().join("Saves"),
             workshop_content_dir: tmp.path().join("workshop"),
             local_mods_dir: mods_dir,
             rimworld_data_dir: tmp.path().join("Data"),

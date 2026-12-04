@@ -28,15 +28,20 @@ Progression Updater is a native desktop app written in Rust for Linux and Window
 
 ## Installation
 
+### Linux (quick install)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh
+```
+
+Downloads the latest release and installs the binary, icons, and `.desktop` launcher into `~/.local/`. Re-run the same command anytime to update.
+
+### Manual downloads
+
 Download the latest release from the [Releases](../../releases) page:
 
 - **Linux (Universal AppImage)** — Download `ProgressionUpdater-x86_64.AppImage`, make it executable (`chmod +x`), and run it. It bundles the desktop entry and icon so tools like **AppImageLauncher** integrate it cleanly into your launcher. Works across Arch, Debian, Ubuntu, Fedora, Gentoo, NixOS (`appimage-run`), and other modern x86_64 distributions.
-- **Linux (`.tar.gz` + `install.sh`)** — Download `progressionupdt-<version>-linux-x86_64.tar.gz`, then extract and install into `~/.local/` (binary, icons, and `.desktop` launcher):
-
-  ```bash
-  tar -xzf progressionupdt-*-linux-x86_64.tar.gz && ./progressionupdt-*-linux-x86_64/install.sh
-  ```
-
+- **Linux (`.tar.gz`)** — Download `progressionupdt-<version>-linux-x86_64.tar.gz`, extract it, and run `./progressionupdt-*-linux-x86_64/install.sh`.
 - **Windows** — Download and run `progressionupdt-<version>-windows-x86_64-setup.exe`. Installs per-user (no admin rights required) with a Start menu entry; re-run to update.
 
 > **Requirement:** Steam must be running to apply or roll back changes, and RimWorld / RimSort must be closed so `ModsConfig.xml` can be updated safely.

@@ -2,13 +2,17 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.3 - 2026-12-04
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.3-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.3-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Added
 - One-line Linux installer command (`curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh`) that fetches the latest release and installs into `~/.local/`.
 
 ### Changed
 - Compress the Workshop metadata cache with gzip (`metadata.json.gz`), shrinking it by ~67% on disk while transparently migrating existing uncompressed `metadata.json` caches.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.2...v1.3
 
 ## 1.2 - 2026-12-04
 

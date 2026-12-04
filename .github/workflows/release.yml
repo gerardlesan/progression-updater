@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach assets to (e.g. v1.2)"
+        description: "Existing release tag to build and publish (e.g. v1.3)"
         required: true
         type: string
 
@@ -23,6 +23,17 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      - name: Verify version matches tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          $tagVersion = $env:TAG.TrimStart('v')
+          $appVersion = (Select-String -Path src/app_meta.rs -Pattern 'APP_VERSION: &str = "([^"]+)"').Matches.Groups[1].Value
+          if ($appVersion -ne $tagVersion) {
+            throw "Version mismatch: tag is $env:TAG ($tagVersion) but src/app_meta.rs has $appVersion"
+          }
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
@@ -35,18 +46,12 @@ jobs:
         shell: pwsh
         run: .\package.ps1
 
-      - name: Upload Windows installer to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem dist\progressionupdt-*-windows-x86_64-setup.exe | Select-Object -First 1
-          if (-not $exe) { throw "Windows installer not found in dist/" }
-          if (-not (gh release view "$env:TAG" 2>$null)) {
-            gh release create "$env:TAG" --title "Progression Updater $($env:TAG.TrimStart('v'))" --generate-notes
-          }
-          gh release upload "$env:TAG" "$($exe.FullName)" --clobber
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/progressionupdt-*-windows-x86_64-setup.exe
+          if-no-files-found: error
 
   linux:
     name: Linux (x86_64 AppImage + tar.gz)
@@ -55,6 +60,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify version matches tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          TAG_VERSION="${TAG#v}"
+          APP_VERSION="$(grep -oP 'APP_VERSION: &str = "\K[^"]+' src/app_meta.rs)"
+          if [[ "${APP_VERSION}" != "${TAG_VERSION}" ]]; then
+            echo "Version mismatch: tag is ${TAG} (${TAG_VERSION}) but src/app_meta.rs has ${APP_VERSION}" >&2
+            exit 1
+          fi
 
       - name: Install build dependencies
         run: |
@@ -131,15 +147,56 @@ jobs:
           install -m 644 assets/icons/progressionupdticon-*.png "${TAR_STAGE}/assets/icons/"
           tar -czf "dist/progressionupdt-${VERSION}-linux-x86_64.tar.gz" -C /tmp "progressionupdt-${VERSION}-linux-x86_64"
 
-      - name: Upload Linux assets to release
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/ProgressionUpdater-x86_64.AppImage
+            dist/progressionupdt-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Extract changelog notes and publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "Progression Updater ${TAG#v}" --generate-notes
+          VERSION="${TAG#v}"
+          NOTES_FILE="/tmp/release-notes.md"
+          awk -v ver="${VERSION}" '
+            $0 ~ "^## " ver "([[:space:]]|$)" { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > "${NOTES_FILE}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            if [[ -s "${NOTES_FILE}" ]]; then
+              gh release edit "${TAG}" --title "Progression Updater ${VERSION}" --notes-file "${NOTES_FILE}"
+            fi
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            if [[ -s "${NOTES_FILE}" ]]; then
+              gh release create "${TAG}" release-assets/* \
+                --title "Progression Updater ${VERSION}" \
+                --notes-file "${NOTES_FILE}"
+            else
+              gh release create "${TAG}" release-assets/* \
+                --title "Progression Updater ${VERSION}" \
+                --generate-notes
+            fi
           fi
-          gh release upload "${TAG}" \
-            dist/ProgressionUpdater-x86_64.AppImage \
-            dist/progressionupdt-*-linux-x86_64.tar.gz \
-            --clobber

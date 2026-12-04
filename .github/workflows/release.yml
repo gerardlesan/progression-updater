@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach assets to (e.g. v1.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows (x86_64 installer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: .\package.ps1
+
+      - name: Upload Windows installer to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist\progressionupdt-*-windows-x86_64-setup.exe | Select-Object -First 1
+          if (-not $exe) { throw "Windows installer not found in dist/" }
+          if (-not (gh release view "$env:TAG" 2>$null)) {
+            gh release create "$env:TAG" --title "Progression Updater $($env:TAG.TrimStart('v'))" --generate-notes
+          }
+          gh release upload "$env:TAG" "$($exe.FullName)" --clobber
+
+  linux:
+    name: Linux (x86_64 AppImage + tar.gz)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package AppImage and tar.gz
+        run: |
+          VERSION="$(grep -oP 'APP_VERSION: &str = "\K[^"]+' src/app_meta.rs)"
+          mkdir -p dist
+          BIN="target/release/progressionupdt"
+          strip "${BIN}" 2>/dev/null || true
+
+          # Assemble AppDir
+          APPDIR="$(mktemp -d)/ProgressionUpdater.AppDir"
+          mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/lib" "${APPDIR}/usr/share/applications"
+          install -m 755 "${BIN}" "${APPDIR}/usr/bin/progressionupdt"
+          for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            src_lib="$(ldconfig -p | awk -v name="${lib}" '$1 == name && $2 ~ /x86-64/ { print $4; exit }')"
+            if [[ -n "${src_lib}" && -f "${src_lib}" ]]; then
+              cp -L "${src_lib}" "${APPDIR}/usr/lib/${lib}"
+            fi
+          done
+          install -m 644 assets/progressionupdt.desktop "${APPDIR}/progressionupdt.desktop"
+          install -m 644 assets/progressionupdt.desktop "${APPDIR}/usr/share/applications/progressionupdt.desktop"
+          install -m 644 assets/icons/progressionupdticon-256.png "${APPDIR}/progressionupdt.png"
+          ln -sf progressionupdt.png "${APPDIR}/.DirIcon"
+          for png in assets/icons/progressionupdticon-*.png; do
+            size="${png##*-}"
+            size="${size%.png}"
+            install -D -m 644 "${png}" "${APPDIR}/usr/share/icons/hicolor/${size}x${size}/apps/progressionupdt.png"
+          done
+          cat > "${APPDIR}/AppRun" <<'APPRUN'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          exec "${HERE}/usr/bin/progressionupdt" "$@"
+          APPRUN
+          chmod 755 "${APPDIR}/AppRun"
+
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool --no-appstream "${APPDIR}" "dist/ProgressionUpdater-x86_64.AppImage"
+          chmod 755 "dist/ProgressionUpdater-x86_64.AppImage"
+
+          # Assemble portable tar.gz
+          TAR_STAGE="/tmp/progressionupdt-${VERSION}-linux-x86_64"
+          rm -rf "${TAR_STAGE}"
+          mkdir -p "${TAR_STAGE}/assets/icons"
+          install -m 755 "${BIN}" "${TAR_STAGE}/progressionupdt"
+          install -m 755 install.sh "${TAR_STAGE}/install.sh"
+          install -m 644 assets/progressionupdt.desktop "${TAR_STAGE}/assets/"
+          install -m 644 assets/icons/progressionupdticon-*.png "${TAR_STAGE}/assets/icons/"
+          tar -czf "dist/progressionupdt-${VERSION}-linux-x86_64.tar.gz" -C /tmp "progressionupdt-${VERSION}-linux-x86_64"
+
+      - name: Upload Linux assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "Progression Updater ${TAG#v}" --generate-notes
+          fi
+          gh release upload "${TAG}" \
+            dist/ProgressionUpdater-x86_64.AppImage \
+            dist/progressionupdt-*-linux-x86_64.tar.gz \
+            --clobber

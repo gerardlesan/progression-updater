@@ -31,6 +31,12 @@ Progression Updater is a native desktop app written in Rust for Linux and Window
 Download the latest release from the [Releases](../../releases) page:
 
 - **Linux (Universal AppImage)** — Download `ProgressionUpdater-x86_64.AppImage`, make it executable (`chmod +x`), and run it. It bundles the desktop entry and icon so tools like **AppImageLauncher** integrate it cleanly into your launcher. Works across Arch, Debian, Ubuntu, Fedora, Gentoo, NixOS (`appimage-run`), and other modern x86_64 distributions.
+- **Linux (`.tar.gz` + `install.sh`)** — Download `progressionupdt-<version>-linux-x86_64.tar.gz`, then extract and install into `~/.local/` (binary, icons, and `.desktop` launcher):
+
+  ```bash
+  tar -xzf progressionupdt-*-linux-x86_64.tar.gz && ./progressionupdt-*-linux-x86_64/install.sh
+  ```
+
 - **Windows** — Download and run `progressionupdt-<version>-windows-x86_64-setup.exe`. Installs per-user (no admin rights required) with a Start menu entry; re-run to update.
 
 > **Requirement:** Steam must be running to apply or roll back changes, and RimWorld / RimSort must be closed so `ModsConfig.xml` can be updated safely.
@@ -41,7 +47,7 @@ Download the latest release from the [Releases](../../releases) page:
 cargo build --release
 ```
 
-On Linux, `./install.sh` installs the binary, icons, and `.desktop` entry into `~/.local/`, and `./package-appimage.sh` builds the universal AppImage. On Windows, `.\package.ps1` builds the Inno Setup installer.
+On Linux, `./install.sh` installs the binary, icons, and `.desktop` entry into `~/.local/`, and `./package-appimage.sh` builds both the universal AppImage and `.tar.gz`. On Windows, `.\package.ps1` builds the Inno Setup installer. Pushing a `v*` tag triggers the release workflow to build and attach all three deliverables automatically.
 
 ## Usage
 

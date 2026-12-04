@@ -4,10 +4,12 @@ All notable user-facing changes to Progression Updater are documented here.
 
 ## 1.2 - 2026-12-04
 
-Install: on Linux, download `ProgressionUpdater-x86_64.AppImage`, make it executable (`chmod +x`), and open it (or integrate it with AppImageLauncher). Built on Ubuntu 22.04 (glibc 2.35) for x86_64 Linux with Vulkan (Arch, Debian 12+, Ubuntu 22.04+, Fedora, Gentoo, NixOS via `appimage-run`, and more). Needs Steam and RimWorld.
+Install: on Linux, download `ProgressionUpdater-x86_64.AppImage` (`chmod +x` and run, or integrate with AppImageLauncher) or extract `progressionupdt-1.2-linux-x86_64.tar.gz` and run `./install.sh` (Ubuntu 22.04 / glibc 2.35 build for Arch, Debian 12+, Ubuntu 22.04+, Fedora, Gentoo, NixOS, and more). On Windows, download and open `progressionupdt-1.2-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Added
 - Universal Linux AppImage (`ProgressionUpdater-x86_64.AppImage`) built against glibc 2.35 with bundled XKB/XCB helper libraries, embedded icons, and a versionless `.desktop` entry for clean AppImageLauncher integration.
+- Portable Linux archive (`progressionupdt-1.2-linux-x86_64.tar.gz`) bundled with `install.sh`, `.desktop` entry, and icons.
+- Automated GitHub Actions release workflow (`.github/workflows/release.yml`) building all three deliverables on every `v*` tag: Linux AppImage, Linux `.tar.gz`, and Windows `.exe` installer.
 - MIT license (`LICENSE`).
 
 ## 1.1 - 2026-12-04

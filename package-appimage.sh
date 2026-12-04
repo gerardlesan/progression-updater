@@ -5,8 +5,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERSION="$(grep -oP 'APP_VERSION: &str = "\K[^"]+' "${ROOT}/src/app_meta.rs")"
 OUT_DIR="${ROOT}/dist"
 OUT_NAME="ProgressionUpdater-x86_64.AppImage"
+TAR_NAME="progressionupdt-${VERSION}-linux-x86_64.tar.gz"
 IMAGE_TAG="progressionupdt-appimage-builder:ubuntu2204"
 
 mkdir -p "${OUT_DIR}"
@@ -112,6 +114,17 @@ APPRUN
         export APPIMAGE_EXTRACT_AND_RUN=1
         appimagetool --no-appstream "${APPDIR}" "/out/ProgressionUpdater-x86_64.AppImage"
         chmod 755 "/out/ProgressionUpdater-x86_64.AppImage"
+
+        # Also build a portable tar.gz containing the glibc 2.35 binary, install.sh, and assets.
+        TAR_STAGE="/tmp/progressionupdt-'"${VERSION}"'-linux-x86_64"
+        rm -rf "${TAR_STAGE}"
+        mkdir -p "${TAR_STAGE}/assets/icons"
+        install -m 755 "${BIN}" "${TAR_STAGE}/progressionupdt"
+        install -m 755 /src/install.sh "${TAR_STAGE}/install.sh"
+        install -m 644 /work/src/assets/progressionupdt.desktop "${TAR_STAGE}/assets/"
+        install -m 644 /work/src/assets/icons/progressionupdticon-*.png "${TAR_STAGE}/assets/icons/"
+        tar -czf "/out/progressionupdt-'"${VERSION}"'-linux-x86_64.tar.gz" -C /tmp "progressionupdt-'"${VERSION}"'-linux-x86_64"
     '
 
 echo "Built ${OUT_DIR}/${OUT_NAME} ($(du -h "${OUT_DIR}/${OUT_NAME}" | cut -f1))"
+echo "Built ${OUT_DIR}/${TAR_NAME} ($(du -h "${OUT_DIR}/${TAR_NAME}" | cut -f1))"

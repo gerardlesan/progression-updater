@@ -5,6 +5,7 @@ use super::{Modal, ProgressionApp};
 use crate::app_meta::is_protected_package_id;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::launch_rimworld;
+use crate::safety::SaveSelection;
 use crate::state_store::HiddenEntry;
 use crate::sync::{
     DeleteTarget, SyncActionItem, disable_mods_in_config, reenable_mods_in_config,
@@ -52,6 +53,7 @@ impl ProgressionApp {
             Ok(()) => {
                 self.show_toast_and_wake(op.summary(), Tone::Success, true, cx);
                 self.undo.record(op);
+                self.trigger_safety_scan(cx);
             }
             Err(err) => self.show_toast_and_wake(err, Tone::Error, false, cx),
         }
@@ -67,6 +69,7 @@ impl ProgressionApp {
             Ok(()) => {
                 self.show_toast_and_wake(format!("Undone: {}", op.summary()), Tone::Info, false, cx);
                 self.undo.undone(op);
+                self.trigger_safety_scan(cx);
             }
             Err(err) => {
                 self.undo.undo_failed(op);
@@ -84,6 +87,7 @@ impl ProgressionApp {
             Ok(()) => {
                 self.show_toast_and_wake(format!("Redone: {}", op.summary()), Tone::Info, false, cx);
                 self.undo.redone(op);
+                self.trigger_safety_scan(cx);
             }
             Err(err) => {
                 self.undo.redo_failed(op);
@@ -218,10 +222,23 @@ impl ProgressionApp {
             Ok(()) => {
                 self.show_toast_and_wake(op.summary(), Tone::Success, true, cx);
                 self.undo.record(op);
+                self.trigger_safety_scan(cx);
             }
             Err(err) => self.show_toast_and_wake(err, Tone::Error, false, cx),
         }
         cx.notify();
+    }
+
+    pub(crate) fn set_safety_save(&mut self, selection: SaveSelection, cx: &mut Context<Self>) {
+        self.save_picker_pos = None;
+        let next_val = selection.to_config_value();
+        if self.config.safety_save == next_val {
+            cx.notify();
+            return;
+        }
+        self.config.safety_save = next_val;
+        let _ = self.config.save(&self.dirs);
+        self.trigger_safety_scan(cx);
     }
 
     pub(crate) fn disableable_packages_in_selection(&self, kind: GridKind) -> Vec<String> {
@@ -352,7 +369,7 @@ impl ProgressionApp {
     }
 
     pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.settings.read(cx) {
+        match self.settings.read(self.config.safety_save.clone(), cx) {
             Ok(config) => {
                 self.config = config;
                 self.paths = self.config.resolve_paths();

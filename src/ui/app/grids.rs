@@ -38,9 +38,13 @@ impl ProgressionApp {
         self.rebuild_grids();
     }
 
+    pub(crate) fn refresh_previews_in_place(&mut self) {
+        self.refresh_previews();
+    }
+
     fn rebuild_grids(&mut self) {
         for kind in GridKind::ALL {
-            let rows = build_rows(kind, &self.snapshot);
+            let rows = build_rows(kind, &self.snapshot, &self.safety_reports);
             let keys: HashSet<&str> = rows.iter().map(|r| r.key.as_ref()).collect();
             self.selections
                 .get_mut(kind)
@@ -97,7 +101,7 @@ impl ProgressionApp {
     pub(crate) fn preview_for(&self, kind: GridKind, src_idx: usize) -> Option<ModPreviewData> {
         let meta = &self.metadata_cache.items;
         let thumbs = &self.dirs.thumbnails_dir;
-        match kind {
+        let mut preview = match kind {
             GridKind::Delta => self
                 .snapshot
                 .pending
@@ -118,16 +122,62 @@ impl ProgressionApp {
                 .active
                 .get(src_idx)
                 .map(|i| self.snapshot.build_preview_for_active(i, &self.local_index, meta, thumbs)),
+        }?;
+        self.attach_safety_to_preview(kind, src_idx, &mut preview);
+        Some(preview)
+    }
+
+    fn attach_safety_to_preview(
+        &self,
+        kind: GridKind,
+        src_idx: usize,
+        preview: &mut ModPreviewData,
+    ) {
+        use crate::state_store::ChangeKind;
+        let eligible_wid = match kind {
+            GridKind::Delta => self
+                .snapshot
+                .pending
+                .get(src_idx)
+                .filter(|p| p.kind == ChangeKind::Remove)
+                .map(|p| p.workshop_id),
+            GridKind::Hidden => self
+                .snapshot
+                .hidden
+                .get(src_idx)
+                .filter(|h| h.kind == ChangeKind::Remove && h.is_active)
+                .map(|h| h.workshop_id),
+            _ => None,
+        };
+        if let Some(wid) = eligible_wid {
+            preview.safety = self.safety_reports.get(&wid).cloned();
         }
     }
 
     fn find_preview(&self, key: &str) -> Option<ModPreviewData> {
-        self.snapshot.build_preview_by_key(
+        use crate::state_store::ChangeKind;
+        let mut preview = self.snapshot.build_preview_by_key(
             key,
             &self.local_index,
             &self.metadata_cache.items,
             &self.dirs.thumbnails_dir,
-        )
+        )?;
+        if let Some(wid) = preview.workshop_id {
+            let eligible = self
+                .snapshot
+                .pending
+                .iter()
+                .any(|p| p.workshop_id == wid && p.kind == ChangeKind::Remove)
+                || self
+                    .snapshot
+                    .hidden
+                    .iter()
+                    .any(|h| h.workshop_id == wid && h.kind == ChangeKind::Remove && h.is_active);
+            if eligible {
+                preview.safety = self.safety_reports.get(&wid).cloned();
+            }
+        }
+        Some(preview)
     }
 
     pub(crate) fn preview_state(&self, slot: PreviewSlot) -> &PreviewState {
@@ -615,6 +665,7 @@ mod tests {
             tags: vec![],
             dependencies: vec![],
             warnings: vec![],
+            safety: None,
             preview_image_path: None,
             preview_url: None,
             workshop_url: None,

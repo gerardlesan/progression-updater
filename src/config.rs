@@ -95,6 +95,10 @@ pub struct Config {
     pub steam_api_so_path: Option<PathBuf>,
     #[serde(default)]
     pub steam_bin: Option<String>,
+    /// Save-file selection for removal safety checks (`None` = newest `.rws`,
+    /// `Some("")` = static-only mode, `Some(file_name)` = specific save).
+    #[serde(default)]
+    pub safety_save: Option<String>,
 }
 
 fn default_collection_ids() -> Vec<u64> {
@@ -111,6 +115,7 @@ impl Default for Config {
             rimworld_dir: None,
             steam_api_so_path: None,
             steam_bin: None,
+            safety_save: None,
         }
     }
 }
@@ -171,6 +176,13 @@ impl Config {
 
         let data_dir = rimworld_dir.join("Data");
 
+        // RimWorld stores `Saves/*.rws` right beside `Config/ModsConfig.xml` on Linux and Windows.
+        let saves_dir = mods_config_path
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("Saves"))
+            .unwrap_or_else(|| home.join("Saves"));
+
         let steam_api_so_path = self.steam_api_so_path.clone().unwrap_or_else(|| {
             STEAM_API_REL
                 .iter()
@@ -189,6 +201,7 @@ impl Config {
         let native = |p: PathBuf| p.components().collect::<PathBuf>();
         ResolvedPaths {
             mods_config_path: native(mods_config_path),
+            saves_dir: native(saves_dir),
             workshop_content_dir: native(workshop_content_dir),
             local_mods_dir: native(local_mods_dir),
             rimworld_data_dir: native(data_dir),
@@ -285,6 +298,7 @@ fn library_paths(vdf: &str) -> impl Iterator<Item = PathBuf> + '_ {
 #[derive(Debug, Clone)]
 pub struct ResolvedPaths {
     pub mods_config_path: PathBuf,
+    pub saves_dir: PathBuf,
     pub workshop_content_dir: PathBuf,
     pub local_mods_dir: PathBuf,
     pub rimworld_data_dir: PathBuf,

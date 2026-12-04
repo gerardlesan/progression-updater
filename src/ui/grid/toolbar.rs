@@ -1,13 +1,15 @@
 //! The strip above each tab's grid: what is in view or selected on the left,
 //! the selection command plus undo and redo on the right.
 
+use crate::safety::SaveSelection;
 use crate::state_store::ChangeKind;
 use crate::ui::app::{ProgressionApp, Redo, Undo};
 use crate::ui::preview::format_bytes;
 use crate::ui::state::GridKind;
-use crate::ui::theme::{icon, palette};
+use crate::ui::theme::{icon, metal, palette};
 use crate::ui::widgets::icon_button;
 use gpui_kit::component::h_flex;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
 /// The selection command a grid offers: icon, tooltip, and whether it edits ModsConfig.xml.
@@ -65,10 +67,91 @@ impl ProgressionApp {
                 h_flex()
                     .items_center()
                     .gap_0p5()
+                    .children(self.render_save_picker_button(kind, cx))
                     .child(self.render_selection_command(kind, cx))
                     .child(div().w(px(1.)).h(px(18.)).mx_1p5().bg(p.border))
                     .child(self.render_undo_redo(cx)),
             )
+    }
+
+    fn render_save_picker_button(
+        &self,
+        kind: GridKind,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !matches!(kind, GridKind::Delta | GridKind::Hidden) {
+            return None;
+        }
+        let p = palette();
+        let sel = SaveSelection::from_config_value(self.config.safety_save.as_deref());
+        let label = if self.safety_scanning {
+            "Scanning save…".to_string()
+        } else {
+            match sel {
+                SaveSelection::StaticOnly => "Static only".to_string(),
+                _ => match &self.safety_scanned_save {
+                    Some(name) => name.strip_suffix(".rws").unwrap_or(name).to_string(),
+                    None => "No save".to_string(),
+                },
+            }
+        };
+        let tip = match sel {
+            SaveSelection::StaticOnly => {
+                "Removal safety: static analysis only (click to pick a save)".to_string()
+            }
+            _ => match &self.safety_scanned_save {
+                Some(name) => {
+                    format!("Removal safety checked against {name} (click to switch save)")
+                }
+                None => "No .rws saves found (static analysis only)".to_string(),
+            },
+        };
+        Some(
+            h_flex()
+                .items_center()
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(format!("save-picker-btn-{}", kind.slug()).into()))
+                        .h(px(26.))
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if self.save_picker_pos.is_some() {
+                            p.border_strong
+                        } else {
+                            p.border_subtle
+                        })
+                        .bg(p.surface)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.surface_hover).border_color(p.border))
+                        .child(metal(icon::SAVE, px(12.)).opacity(0.8))
+                        .child(
+                            div()
+                                .max_w(px(130.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(label),
+                        )
+                        .child(metal(icon::SORT_DOWN, px(11.)).opacity(0.7))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this.save_picker_pos.is_some() {
+                                    this.save_picker_pos = None;
+                                } else {
+                                    this.save_picker_pos = Some(ev.position);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(div().w(px(1.)).h(px(18.)).mx_1p5().bg(p.border)),
+        )
     }
 
     pub(crate) fn render_selection_command(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {

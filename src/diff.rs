@@ -3,6 +3,7 @@ use crate::local_mods::{
     LocalModIndex, LocalModInfo, ModDependency, ModSource, read_about_description,
 };
 use crate::mods_config::ModsConfig;
+use crate::safety::SafetyReport;
 use crate::state_store::{ChangeKind, HiddenStore, WorkshopItemMeta};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ pub struct ModPreviewData {
     pub tags: Vec<String>,
     pub dependencies: Vec<ModDependency>,
     pub warnings: Vec<String>,
+    pub safety: Option<Arc<SafetyReport>>,
     pub preview_image_path: Option<PathBuf>,
     pub preview_url: Option<String>,
     pub workshop_url: Option<String>,
@@ -54,6 +56,8 @@ pub struct HiddenDisplayItem {
     pub author: String,
     pub kind: ChangeKind,
     pub still_in_delta: bool,
+    /// True if this mod is still active in `ModsConfig.xml` (used to show removal safety only on active hidden removals).
+    pub is_active: bool,
     pub time_updated: Option<i64>,
 }
 
@@ -524,6 +528,9 @@ pub fn compute_snapshot(
                 .unwrap_or_else(|| entry.title.clone());
             let still_in_delta = hidden_in_delta.contains(&entry.workshop_id);
             let pkg = local_info.map(|l| l.package_id.clone());
+            let is_active = pkg
+                .as_deref()
+                .is_some_and(|p| active_pkg_set.contains(p));
             let preview_key = make_preview_key(Some(entry.workshop_id), pkg.as_deref(), &title);
             HiddenDisplayItem {
                 workshop_id: entry.workshop_id,
@@ -533,6 +540,7 @@ pub fn compute_snapshot(
                 author: resolve_author(local_info, meta),
                 kind: entry.kind,
                 still_in_delta,
+                is_active,
                 time_updated: resolve_time_updated(local_info, meta),
             }
         })
@@ -712,6 +720,7 @@ fn build_preview(
         tags: meta.map(|m| m.tags.clone()).unwrap_or_default(),
         dependencies: local.map(|l| l.dependencies.clone()).unwrap_or_default(),
         warnings,
+        safety: None,
         preview_image_path,
         preview_url: meta.and_then(|m| m.preview_url.clone()),
         workshop_url: workshop_id.map(workshop_url),

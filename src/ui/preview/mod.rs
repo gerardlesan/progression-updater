@@ -7,7 +7,9 @@ pub use bbcode::{BbBlock, parse_bbcode};
 
 use crate::diff::ModPreviewData;
 use crate::process_guard::open_external_url;
+use crate::safety::{EvidenceTone, SafetyReport};
 use crate::ui::app::{PreviewSlot, ProgressionApp};
+use crate::ui::grid::render_safety_indicator;
 use crate::ui::theme::{change_icon, flat, icon, metal, palette};
 use crate::ui::widgets::icon_button;
 use chrono::{DateTime, Utc};
@@ -130,6 +132,7 @@ impl ProgressionApp {
             .gap_4()
             .child(render_banner(data, loading, self.preview_image_cache.clone()))
             .child(self.render_title_row(slot, data, cx))
+            .children(render_safety_card(data.safety.as_deref()))
             .children(render_warnings(data))
             .child(render_properties(data))
             .children(self.render_dependencies(slot, data, cx))
@@ -390,6 +393,72 @@ fn render_banner(
             }
         }
     }
+}
+
+fn render_safety_card(report: Option<&SafetyReport>) -> Option<impl IntoElement> {
+    let report = report?;
+    let p = palette();
+    let scope_text = match &report.checked_save {
+        Some(name) => format!("Checked against {name}"),
+        None => "Static analysis only".to_string(),
+    };
+    Some(
+        v_flex()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface_raised)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(section_title(icon::SHIELD, "Removal safety"))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.text_subtle)
+                                    .child(scope_text),
+                            ),
+                    )
+                    .child(render_safety_indicator(report.tier)),
+            )
+            .child(
+                v_flex().gap_1().children(report.evidence.iter().map(move |item| {
+                    let (dot_color, text_color) = match item.tone {
+                        EvidenceTone::Good => (p.safety_safe, p.text_muted),
+                        EvidenceTone::Note => (p.text_subtle, p.text_muted),
+                        EvidenceTone::Warn => (p.safety_risky, p.text),
+                        EvidenceTone::Danger => (p.safety_unsafe, p.text),
+                    };
+                    h_flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .mt(px(5.))
+                                .size(px(4.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(relative(1.4))
+                                .text_color(text_color)
+                                .child(item.text.clone()),
+                        )
+                })),
+            ),
+    )
 }
 
 fn render_warnings(data: &ModPreviewData) -> Option<impl IntoElement> {

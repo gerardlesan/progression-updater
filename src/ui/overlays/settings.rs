@@ -99,7 +99,7 @@ impl SettingsForm {
     }
 
     /// Reads the form into a config, or says what is wrong with it.
-    pub fn read(&self, cx: &App) -> Result<Config, String> {
+    pub fn read(&self, current_safety_save: Option<String>, cx: &App) -> Result<Config, String> {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let path = |input: &Entity<InputState>| {
             let s = text(input);
@@ -121,6 +121,7 @@ impl SettingsForm {
             rimworld_dir: path(&self.rimworld),
             steam_api_so_path: path(&self.steam_so),
             steam_bin: (!steam_bin.is_empty()).then_some(steam_bin),
+            safety_save: current_safety_save,
         })
     }
 

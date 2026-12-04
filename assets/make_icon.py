@@ -171,7 +171,11 @@ def main() -> None:
         canvas.resize((size, size), Image.LANCZOS).save(
             OUT / "icons" / f"progressionupdticon-{size}.png"
         )
-    print(f"emblem {img.size}, wrote progressionupdticon.png and {len(SIZES)} sizes")
+    # Windows exe and installer icon (embedded by build.rs and the Inno script).
+    canvas.resize((256, 256), Image.LANCZOS).save(
+        OUT / "progressionupdticon.ico", sizes=[(s, s) for s in SIZES if s <= 256]
+    )
+    print(f"emblem {img.size}, wrote progressionupdticon.png/.ico and {len(SIZES)} sizes")
 
 
 if __name__ == "__main__":

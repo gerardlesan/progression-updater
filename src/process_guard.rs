@@ -1,6 +1,5 @@
 use crate::app_meta::RIMWORLD_APP_ID;
 use anyhow::{Context, Result};
-use std::fs;
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,64 +11,30 @@ pub struct RuntimeGuardStatus {
 
 impl RuntimeGuardStatus {
     pub fn probe() -> Self {
-        let mut steam_running = false;
-        let mut rimworld_running = false;
-        let mut rimsort_running = false;
-
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Self {
-                steam_running: false,
-                rimworld_running: false,
-                rimsort_running: false,
-            };
+        let mut status = Self {
+            steam_running: false,
+            rimworld_running: false,
+            rimsort_running: false,
         };
-
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if !name.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let proc_dir = entry.path();
-            let comm = fs::read_to_string(proc_dir.join("comm"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let cmdline = fs::read(proc_dir.join("cmdline"))
-                .map(|bytes| {
-                    bytes
-                        .split(|&b| b == 0)
-                        .filter_map(|s| std::str::from_utf8(s).ok())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_ascii_lowercase()
-                })
-                .unwrap_or_default();
-
+        for (comm, cmdline) in running_processes() {
             if comm == "steam"
                 || comm == "steamwebhelper"
                 || cmdline.contains("/ubuntu12_32/steam")
                 || cmdline.contains("/steamwebhelper")
             {
-                steam_running = true;
+                status.steam_running = true;
             }
             if comm.contains("rimworld")
                 || cmdline.contains("rimworldlinux")
                 || cmdline.contains("rimworldwin64")
             {
-                rimworld_running = true;
+                status.rimworld_running = true;
             }
             if comm.contains("rimsort") || cmdline.contains("rimsort") {
-                rimsort_running = true;
+                status.rimsort_running = true;
             }
         }
-
-        Self {
-            steam_running,
-            rimworld_running,
-            rimsort_running,
-        }
+        status
     }
 
     pub fn can_sync_steam(&self) -> bool {
@@ -103,9 +68,88 @@ impl RuntimeGuardStatus {
     }
 }
 
+/// Lowercased (process name, command line) of every running process.
+#[cfg(not(windows))]
+fn running_processes() -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
+        .map(|entry| {
+            let proc_dir = entry.path();
+            let comm = std::fs::read_to_string(proc_dir.join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let cmdline = std::fs::read(proc_dir.join("cmdline"))
+                .map(|bytes| {
+                    bytes
+                        .split(|&b| b == 0)
+                        .filter_map(|s| std::str::from_utf8(s).ok())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            (comm, cmdline)
+        })
+        .collect()
+}
+
+/// Lowercased (image name without `.exe`, image name) of every running process.
+#[cfg(windows)]
+fn running_processes() -> Vec<(String, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    // SAFETY: plain Win32 snapshot walk; `entry.dwSize` is set as the API requires.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut entry) != 0;
+        while ok {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+            let comm = exe.strip_suffix(".exe").unwrap_or(&exe).to_string();
+            out.push((comm, exe));
+            ok = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// A `Command` that never flashes a console window on Windows.
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(not(windows))]
+const OPENER: &str = "xdg-open";
+// Explorer hands URLs to the default browser and opens folders in a window.
+#[cfg(windows)]
+const OPENER: &str = "explorer";
+
 pub fn launch_rimworld(steam_bin: &str) -> Result<()> {
     let uri = format!("steam://rungameid/{RIMWORLD_APP_ID}");
-    Command::new(steam_bin)
+    hidden_command(steam_bin)
         .arg(&uri)
         .env_remove("SteamAppId")
         .env_remove("SteamGameId")
@@ -118,7 +162,7 @@ pub fn launch_rimworld(steam_bin: &str) -> Result<()> {
 }
 
 pub fn open_external_url(url: &str) -> Result<()> {
-    Command::new("xdg-open")
+    hidden_command(OPENER)
         .arg(url)
         .env_remove("SteamAppId")
         .env_remove("SteamGameId")
@@ -126,12 +170,12 @@ pub fn open_external_url(url: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("failed opening URL `{url}` via xdg-open"))?;
+        .with_context(|| format!("failed opening URL `{url}` via {OPENER}"))?;
     Ok(())
 }
 
 pub fn open_local_folder(path: &std::path::Path) -> Result<()> {
-    Command::new("xdg-open")
+    hidden_command(OPENER)
         .arg(path)
         .env_remove("SteamAppId")
         .env_remove("SteamGameId")
@@ -139,6 +183,6 @@ pub fn open_local_folder(path: &std::path::Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("failed opening folder `{}` via xdg-open", path.display()))?;
+        .with_context(|| format!("failed opening folder `{}` via {OPENER}", path.display()))?;
     Ok(())
 }

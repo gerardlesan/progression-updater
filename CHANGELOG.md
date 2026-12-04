@@ -4,6 +4,9 @@ All notable user-facing changes to Progression Updater are documented here.
 
 ## Unreleased
 
+### Added
+- Windows support: a per-user installer with a Start menu entry, Steam and RimWorld found in any Steam library, and the same features as on Linux.
+
 ### Changed
 - Reworked the Apply **"Done!"** completion animation: replaced the reversing `bounce()` curve (which shrank the checkmark back to `0×0` and left `"Done!"` off-center) with a pop-and-settle checkmark, centered non-wrapping layout, smooth fade-in, and one-shot metallic gleam sweep.
 - Pipelined multi-mod installs, removals, and permanent Workshop deletes: subscriptions and unsubscriptions still pace safely so Steam never drops requests, while downloads and uninstall settling now overlap concurrently across the entire batch with live aggregate progress and immediate per-mod checkpoints.

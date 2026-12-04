@@ -15,9 +15,9 @@ pub struct AppDirs {
 
 impl AppDirs {
     pub fn discover() -> Result<Self> {
-        let config_base = dirs::config_dir().context("could not resolve XDG config directory")?;
-        let data_base = dirs::data_local_dir().context("could not resolve XDG data directory")?;
-        let cache_base = dirs::cache_dir().context("could not resolve XDG cache directory")?;
+        let config_base = dirs::config_dir().context("could not resolve the config directory")?;
+        let data_base = dirs::data_local_dir().context("could not resolve the data directory")?;
+        let cache_base = dirs::cache_dir().context("could not resolve the cache directory")?;
 
         let config_dir = config_base.join(APP_SLUG);
         let data_dir = data_base.join(APP_SLUG);
@@ -143,14 +143,21 @@ impl Config {
         let rimworld_dir = self
             .rimworld_dir
             .clone()
-            .unwrap_or_else(|| steam_root.join("steamapps/common/RimWorld"));
+            .unwrap_or_else(|| find_rimworld_dir(&steam_root));
 
-        let mods_config_path = self.mods_config_path.clone().unwrap_or_else(|| {
-            home.join(".config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml")
-        });
+        let mods_config_path = self
+            .mods_config_path
+            .clone()
+            .unwrap_or_else(|| home.join(MODS_CONFIG_REL));
 
+        // Steam keeps Workshop content in the library that holds the game.
         let workshop_content_dir = self.workshop_content_dir.clone().unwrap_or_else(|| {
-            steam_root.join(format!("steamapps/workshop/content/{RIMWORLD_APP_ID}"))
+            let library = rimworld_dir
+                .ancestors()
+                .nth(3)
+                .filter(|lib| lib.join("steamapps").is_dir())
+                .unwrap_or(&steam_root);
+            library.join(format!("steamapps/workshop/content/{RIMWORLD_APP_ID}"))
         });
 
         let local_mods_dir = self
@@ -160,41 +167,115 @@ impl Config {
 
         let data_dir = rimworld_dir.join("Data");
 
-        let steam_api_so_path = self
-            .steam_api_so_path
-            .clone()
-            .unwrap_or_else(|| rimworld_dir.join("libsteam_api.so"));
+        let steam_api_so_path = self.steam_api_so_path.clone().unwrap_or_else(|| {
+            STEAM_API_REL
+                .iter()
+                .map(|rel| rimworld_dir.join(rel))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| rimworld_dir.join(STEAM_API_REL[0]))
+        });
 
         let steam_bin = self
             .steam_bin
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "steam".to_string());
+            .unwrap_or_else(|| default_steam_bin(&steam_root));
 
+        // Rebuilt from components so Windows shows `\` throughout (no-op on Linux).
+        let native = |p: PathBuf| p.components().collect::<PathBuf>();
         ResolvedPaths {
-            mods_config_path,
-            workshop_content_dir,
-            local_mods_dir,
-            rimworld_data_dir: data_dir,
-            rimworld_dir,
-            steam_api_so_path,
+            mods_config_path: native(mods_config_path),
+            workshop_content_dir: native(workshop_content_dir),
+            local_mods_dir: native(local_mods_dir),
+            rimworld_data_dir: native(data_dir),
+            rimworld_dir: native(rimworld_dir),
+            steam_api_so_path: native(steam_api_so_path),
             steam_bin,
         }
     }
 }
 
-fn detect_steam_root(home: &Path) -> PathBuf {
-    let candidates = [
+#[cfg(not(windows))]
+const MODS_CONFIG_REL: &str =
+    ".config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml";
+#[cfg(windows)]
+const MODS_CONFIG_REL: &str =
+    "AppData/LocalLow/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml";
+
+/// Where RimWorld ships the Steamworks library, newest layout first.
+#[cfg(not(windows))]
+pub const STEAM_API_REL: &[&str] = &["libsteam_api.so"];
+#[cfg(windows)]
+pub const STEAM_API_REL: &[&str] = &[
+    "RimWorldWin64_Data/Plugins/x86_64/steam_api64.dll",
+    "RimWorldWin64_Data/Plugins/steam_api64.dll",
+];
+
+#[cfg(not(windows))]
+fn default_steam_bin(_steam_root: &Path) -> String {
+    "steam".to_string()
+}
+#[cfg(windows)]
+fn default_steam_bin(steam_root: &Path) -> String {
+    steam_root.join("steam.exe").to_string_lossy().into_owned()
+}
+
+#[cfg(not(windows))]
+fn steam_root_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
         home.join(".steam/root"),
-    ];
+    ]
+}
+#[cfg(windows)]
+fn steam_root_candidates(_home: &Path) -> Vec<PathBuf> {
+    // Steam writes its own install path to the registry; `reg` ships with Windows.
+    let registry = crate::process_guard::hidden_command("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .output()
+        .ok()
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.lines()
+                .find_map(|l| l.split_once("REG_SZ").map(|(_, v)| PathBuf::from(v.trim())))
+        });
+    registry
+        .into_iter()
+        .chain([PathBuf::from(r"C:\Program Files (x86)\Steam")])
+        .collect()
+}
+
+fn detect_steam_root(home: &Path) -> PathBuf {
+    let candidates = steam_root_candidates(home);
     for candidate in &candidates {
         if candidate.join("steamapps").exists() {
             return candidate.clone();
         }
     }
     candidates[0].clone()
+}
+
+/// RimWorld in any Steam library listed in `libraryfolders.vdf`, else the main one.
+fn find_rimworld_dir(steam_root: &Path) -> PathBuf {
+    let default = steam_root.join("steamapps/common/RimWorld");
+    if default.is_dir() {
+        return default;
+    }
+    let vdf = fs::read_to_string(steam_root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+    library_paths(&vdf)
+        .map(|lib| lib.join("steamapps/common/RimWorld"))
+        .find(|dir| dir.is_dir())
+        .unwrap_or(default)
+}
+
+/// The `"path"` values of a `libraryfolders.vdf` (backslashes are escaped there).
+fn library_paths(vdf: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    vdf.lines().filter_map(|line| {
+        let rest = line.trim().strip_prefix("\"path\"")?.trim();
+        let value = rest.strip_prefix('"')?.strip_suffix('"')?;
+        Some(PathBuf::from(value.replace("\\\\", "\\")))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +314,30 @@ mod tests {
         assert_eq!(
             resolved.mods_config_path,
             PathBuf::from("/tmp/custom/ModsConfig.xml")
+        );
+    }
+
+    #[test]
+    fn reads_library_paths_from_vdf() {
+        let vdf = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+	}
+	"1"
+	{
+		"path"		"D:\\SteamLibrary"
+	}
+}"#;
+        let paths: Vec<_> = library_paths(vdf).collect();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"D:\SteamLibrary")
+            ]
         );
     }
 }

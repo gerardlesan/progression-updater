@@ -136,7 +136,7 @@ fn load_library_resident(so_path: &Path) -> Result<&'static Library> {
     }
     let lib = unsafe {
         Library::new(so_path)
-            .with_context(|| format!("failed dlopen({})", so_path.display()))?
+            .with_context(|| format!("failed loading {}", so_path.display()))?
     };
     let leaked: &'static Library = Box::leak(Box::new(lib));
     cache.insert(key, leaked);
@@ -178,7 +178,7 @@ pub struct SteamUgcSession {
 impl SteamUgcSession {
     pub fn open(so_path: &Path) -> Result<Self> {
         if !so_path.is_file() {
-            bail!("libsteam_api.so not found at {}", so_path.display());
+            bail!("Steamworks library not found at {}", so_path.display());
         }
 
         let session_guard = STEAM_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,7 +230,7 @@ impl SteamUgcSession {
         if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(primary.as_bytes_with_nul()) } {
             ugc_accessor = Some(*acc);
         } else {
-            for ver in (14..=25).rev() {
+            for ver in (10..=40).rev() {
                 let cand = CString::new(format!("SteamAPI_SteamUGC_v{ver:03}"))?;
                 if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(cand.as_bytes_with_nul()) }
                 {

@@ -7,7 +7,15 @@ use crate::ui::theme::{icon, metal_fill, metal_fill_hover, palette};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// `libsteam_api.so` or `steam_api64.dll`, whichever this platform loads.
+fn steam_api_label() -> &'static str {
+    Path::new(crate::config::STEAM_API_REL[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Steamworks library")
+}
 
 /// The settings inputs, kept alive between openings so edits are not lost on Escape.
 pub struct SettingsForm {
@@ -82,7 +90,7 @@ impl SettingsForm {
                 cx,
             ),
             steam_bin: input(
-                "steam".into(),
+                paths.steam_bin.clone().into(),
                 config.steam_bin.clone().unwrap_or_default(),
                 window,
                 cx,
@@ -190,8 +198,8 @@ impl ProgressionApp {
                 field("RimWorld folder", "Optional", &f.rimworld),
             ))
             .child(row(
-                field("libsteam_api.so", "Optional", &f.steam_so),
-                field("Steam command", "Default: steam", &f.steam_bin),
+                field(steam_api_label(), "Optional", &f.steam_so),
+                field("Steam command", "Blank detects it", &f.steam_bin),
             ))
             .into_any_element();
 

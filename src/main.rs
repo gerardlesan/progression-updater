@@ -1,3 +1,6 @@
+// A GUI app on Windows: no console window behind it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app_meta;
 mod atomic_fs;
 mod config;
@@ -119,6 +122,15 @@ fn main() {
         .init();
 
     if std::env::args().any(|a| a == "--check") {
+        // The GUI subsystem has no console; borrow the one `--check` was run from,
+        // unless the output is already redirected to a file or pipe.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::*;
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
         if let Err(e) = run_readonly_check() {
             eprintln!("Check failed: {e:#}");
             std::process::exit(1);

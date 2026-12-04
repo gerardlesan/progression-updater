@@ -4,12 +4,13 @@
 
 use super::{CHECK_COLUMN_WIDTH, DraggedRows, ROW_HEIGHT, cell};
 use crate::local_mods::ModSource;
-use crate::safety::SafetyTier;
+use crate::safety::{EvidenceTone, SafetyReport, SafetyTier};
 use crate::ui::app::ProgressionApp;
 use crate::ui::preview::{format_bytes, format_date};
 use crate::ui::state::{Column, GridKind, GridRow};
 use crate::ui::theme::{change_glow, change_icon, flat, icon, metal, metallic_red_fill, palette};
 use crate::ui::widgets::{CheckState, check_box};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -111,7 +112,7 @@ impl ProgressionApp {
             .children(
                 kind.columns()
                     .iter()
-                    .map(|&column| self.render_cell(column, row, failed)),
+                    .map(|&column| self.render_cell(kind, column, row, failed)),
             )
             .child(self.render_check_cell(kind, pos, row, selected, cx));
 
@@ -139,7 +140,7 @@ impl ProgressionApp {
         }
     }
 
-    fn render_cell(&self, column: Column, row: &GridRow, failed: bool) -> Div {
+    fn render_cell(&self, kind: GridKind, column: Column, row: &GridRow, failed: bool) -> Div {
         let p = palette();
         let muted_text = |text: String| {
             div()
@@ -197,12 +198,39 @@ impl ProgressionApp {
                 .into_any_element(),
             Column::Safety => {
                 if let Some(tier) = row.safety {
-                    render_safety_indicator(tier).into_any_element()
+                    let report = row
+                        .workshop_id
+                        .and_then(|wid| self.safety_reports.get(&wid))
+                        .cloned();
+                    let cell_id = ElementId::Name(
+                        format!("safety-cell-{}-{}", kind.slug(), row.key).into(),
+                    );
+                    div()
+                        .id(cell_id)
+                        .w_full()
+                        .h(px(ROW_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_safety_indicator(tier))
+                        .when_some(report, |el, rep| {
+                            el.tooltip(move |window, cx| {
+                                render_safety_tooltip(&rep, window, cx)
+                            })
+                        })
+                        .into_any_element()
                 } else if row.eligible_for_safety && self.safety_scanning {
                     div()
+                        .id(ElementId::Name(
+                            format!("safety-scan-{}-{}", kind.slug(), row.key).into(),
+                        ))
                         .text_xs()
                         .text_color(p.text_subtle)
                         .child("…")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Analyzing mod files and save references…")
+                                .build(window, cx)
+                        })
                         .into_any_element()
                 } else {
                     div().into_any_element()
@@ -302,4 +330,78 @@ pub(crate) fn render_safety_indicator(tier: SafetyTier) -> impl IntoElement {
                     }
                 })),
         )
+}
+
+/// Rich hover tooltip explaining exactly why a mod received its removal safety tier.
+fn render_safety_tooltip(
+    report: &std::sync::Arc<SafetyReport>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let report = std::sync::Arc::clone(report);
+    Tooltip::element(move |_, _| {
+        let p = palette();
+        let scope = match &report.checked_save {
+            Some(name) => format!("Checked against {name}"),
+            None => "Static analysis only".to_string(),
+        };
+        v_flex()
+            .w(px(330.))
+            .gap_2()
+            .py_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(render_safety_indicator(report.tier))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(p.text_subtle)
+                            .child(scope),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_height(relative(1.35))
+                    .text_color(p.text)
+                    .child(report.why.clone()),
+            )
+            .when(!report.evidence.is_empty(), |el| {
+                el.child(div().h(px(1.)).bg(p.border_subtle)).child(
+                    v_flex().gap_1().children(report.evidence.iter().map(move |item| {
+                        let (dot_color, text_color) = match item.tone {
+                            EvidenceTone::Good => (p.safety_safe, p.text_muted),
+                            EvidenceTone::Note => (p.text_subtle, p.text_muted),
+                            EvidenceTone::Warn => (p.safety_risky, p.text),
+                            EvidenceTone::Danger => (p.safety_unsafe, p.text),
+                        };
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .mt(px(5.))
+                                    .size(px(4.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(relative(1.35))
+                                    .text_color(text_color)
+                                    .child(item.text.clone()),
+                            )
+                    })),
+                )
+            })
+    })
+    .build(window, cx)
 }

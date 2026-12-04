@@ -429,6 +429,13 @@ fn render_safety_card(report: Option<&SafetyReport>) -> Option<impl IntoElement>
                     .child(render_safety_indicator(report.tier)),
             )
             .child(
+                div()
+                    .text_xs()
+                    .line_height(relative(1.4))
+                    .text_color(p.text)
+                    .child(report.why.clone()),
+            )
+            .child(
                 v_flex().gap_1().children(report.evidence.iter().map(move |item| {
                     let (dot_color, text_color) = match item.tone {
                         EvidenceTone::Good => (p.safety_safe, p.text_muted),

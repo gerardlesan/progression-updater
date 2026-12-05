@@ -143,6 +143,14 @@ fn main() {
     // Must run before `tracing` or GPUI spawns threads (POSIX `setenv` data-race safety).
     steam_ugc::init_steam_app_id_env();
 
+    // The Steamworks helper (see `steam_ugc::run_host`) talks over stdout, so it
+    // starts before `tracing`, which logs there.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(steam_ugc::HOST_FLAG) {
+        let so_path = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+        std::process::exit(steam_ugc::run_host(&so_path));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

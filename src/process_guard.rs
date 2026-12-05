@@ -141,6 +141,17 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+/// This program's own executable, to re-run it as a helper process.
+/// `/proc/self/exe` still works after `install.sh` replaced the file on disk.
+#[cfg(not(windows))]
+pub fn own_exe() -> Result<std::path::PathBuf> {
+    Ok("/proc/self/exe".into())
+}
+#[cfg(windows)]
+pub fn own_exe() -> Result<std::path::PathBuf> {
+    std::env::current_exe().context("could not locate the running executable")
+}
+
 #[cfg(not(windows))]
 const OPENER: &str = "xdg-open";
 // Explorer hands URLs to the default browser and opens folders in a window.

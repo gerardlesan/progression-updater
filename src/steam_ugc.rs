@@ -1,11 +1,15 @@
 use crate::app_meta::RIMWORLD_APP_ID;
 use crate::local_mods::find_about_xml;
+use crate::process_guard::{hidden_command, own_exe};
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::{Library, Symbol};
 use std::collections::HashMap;
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -163,8 +167,11 @@ impl Drop for InitShutdownGuard {
     }
 }
 
-pub struct SteamUgcSession {
-    _session_guard: MutexGuard<'static, ()>,
+/// The in-process Steamworks connection. It lives only inside the helper child
+/// process (`run_host`): Steam counts whichever process calls `SteamAPI_InitFlat`
+/// as RimWorld until that process exits, `SteamAPI_Shutdown` notwithstanding, so
+/// hosting it in the app itself would block launching RimWorld after any Apply.
+struct SteamworksHost {
     ugc_ptr: *mut c_void,
     subscribe_fn: SubscribeFn,
     unsubscribe_fn: UnsubscribeFn,
@@ -175,13 +182,12 @@ pub struct SteamUgcSession {
     shutdown_fn: ShutdownFn,
 }
 
-impl SteamUgcSession {
-    pub fn open(so_path: &Path) -> Result<Self> {
+impl SteamworksHost {
+    fn open(so_path: &Path) -> Result<Self> {
         if !so_path.is_file() {
             bail!("Steamworks library not found at {}", so_path.display());
         }
 
-        let session_guard = STEAM_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ugc_symbol = discover_steam_ugc_symbol(so_path).unwrap_or_else(|_| {
             "SteamAPI_SteamUGC_v021".to_string()
         });
@@ -266,7 +272,6 @@ impl SteamUgcSession {
 
         shutdown_guard.disarm();
         Ok(Self {
-            _session_guard: session_guard,
             ugc_ptr,
             subscribe_fn,
             unsubscribe_fn,
@@ -278,7 +283,7 @@ impl SteamUgcSession {
         })
     }
 
-    pub fn pump_callbacks(&self, total: Duration) {
+    fn pump_callbacks(&self, total: Duration) {
         let end = Instant::now() + total;
         while Instant::now() < end {
             unsafe { (self.run_callbacks_fn)() };
@@ -286,33 +291,33 @@ impl SteamUgcSession {
         }
     }
 
-    pub fn tick_callbacks(&self) {
+    fn tick_callbacks(&self) {
         unsafe { (self.run_callbacks_fn)() };
     }
 
-    pub fn subscribe_sequential(&self, workshop_id: u64) {
+    fn subscribe_sequential(&self, workshop_id: u64) {
         unsafe {
             (self.subscribe_fn)(self.ugc_ptr, workshop_id);
         }
         self.pump_callbacks(Duration::from_millis(1000));
     }
 
-    pub fn unsubscribe_sequential(&self, workshop_id: u64) {
+    fn unsubscribe_sequential(&self, workshop_id: u64) {
         unsafe {
             (self.unsubscribe_fn)(self.ugc_ptr, workshop_id);
         }
         self.pump_callbacks(Duration::from_millis(600));
     }
 
-    pub fn trigger_download(&self, workshop_id: u64) -> bool {
+    fn trigger_download(&self, workshop_id: u64) -> bool {
         unsafe { (self.download_fn)(self.ugc_ptr, workshop_id, 1) != 0 }
     }
 
-    pub fn item_state(&self, workshop_id: u64) -> u32 {
+    fn item_state(&self, workshop_id: u64) -> u32 {
         unsafe { (self.get_state_fn)(self.ugc_ptr, workshop_id) }
     }
 
-    pub fn download_info(&self, workshop_id: u64) -> Option<(u64, u64)> {
+    fn download_info(&self, workshop_id: u64) -> Option<(u64, u64)> {
         let mut downloaded = 0u64;
         let mut total = 0u64;
         let ok = unsafe {
@@ -328,6 +333,263 @@ impl SteamUgcSession {
         } else {
             None
         }
+    }
+
+}
+
+/// Argument that turns the app binary into the Steamworks helper (`run_host`).
+pub const HOST_FLAG: &str = "--steamworks-host";
+
+/// Marks protocol lines on the helper's stdout. `libsteam_api` prints its own
+/// chatter there too, possibly mid-line, so replies are found by this marker.
+const REPLY_MARKER: &str = "@pu ";
+
+/// The calls the app makes on a Steamworks session, as served by the helper.
+trait UgcBackend {
+    fn tick(&self);
+    fn subscribe(&self, workshop_id: u64);
+    fn unsubscribe(&self, workshop_id: u64);
+    fn download(&self, workshop_id: u64) -> bool;
+    fn state(&self, workshop_id: u64) -> u32;
+    fn info(&self, workshop_id: u64) -> Option<(u64, u64)>;
+}
+
+impl UgcBackend for SteamworksHost {
+    fn tick(&self) {
+        self.tick_callbacks();
+    }
+    fn subscribe(&self, workshop_id: u64) {
+        self.subscribe_sequential(workshop_id);
+    }
+    fn unsubscribe(&self, workshop_id: u64) {
+        self.unsubscribe_sequential(workshop_id);
+    }
+    fn download(&self, workshop_id: u64) -> bool {
+        self.trigger_download(workshop_id)
+    }
+    fn state(&self, workshop_id: u64) -> u32 {
+        self.item_state(workshop_id)
+    }
+    fn info(&self, workshop_id: u64) -> Option<(u64, u64)> {
+        self.download_info(workshop_id)
+    }
+}
+
+/// Answers one request line; `Err` carries the message for an `err` reply.
+fn handle_request(backend: &impl UgcBackend, line: &str) -> std::result::Result<String, String> {
+    let mut parts = line.split_whitespace();
+    let cmd = parts.next().unwrap_or_default();
+    let arg = parts.next().map(str::parse::<u64>);
+    let num = || match arg.clone() {
+        Some(Ok(n)) => Ok(n),
+        _ => Err(format!("`{cmd}` needs a number")),
+    };
+    match cmd {
+        "tick" => {
+            backend.tick();
+            Ok(String::new())
+        }
+        "sub" => {
+            backend.subscribe(num()?);
+            Ok(String::new())
+        }
+        "unsub" => {
+            backend.unsubscribe(num()?);
+            Ok(String::new())
+        }
+        "dl" => Ok(if backend.download(num()?) { "1" } else { "0" }.into()),
+        "state" => Ok(backend.state(num()?).to_string()),
+        "info" => Ok(match backend.info(num()?) {
+            Some((done, total)) => format!("{done} {total}"),
+            None => "none".into(),
+        }),
+        other => Err(format!("unknown request `{other}`")),
+    }
+}
+
+fn write_reply(out: &mut impl Write, reply: std::result::Result<String, String>) -> io::Result<()> {
+    // One write per reply keeps it atomic on the pipe next to libsteam_api's output.
+    let line = match reply {
+        Ok(payload) => format!("{REPLY_MARKER}ok {payload}\n"),
+        Err(msg) => format!("{REPLY_MARKER}err {}\n", msg.replace('\n', " ")),
+    };
+    out.write_all(line.as_bytes())?;
+    out.flush()
+}
+
+/// Serves requests until stdin closes (the app dropped its session).
+fn serve(backend: &impl UgcBackend, input: impl BufRead, mut out: impl Write) -> io::Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        write_reply(&mut out, handle_request(backend, &line))?;
+    }
+    Ok(())
+}
+
+/// Entry point of the helper child process: opens Steamworks, serves the app's
+/// requests over stdin/stdout, then shuts down and exits so Steam stops counting
+/// RimWorld as running. Returns the process exit code.
+pub fn run_host(so_path: &Path) -> i32 {
+    let mut out = io::stdout();
+    let host = match SteamworksHost::open(so_path) {
+        Ok(host) => host,
+        Err(e) => {
+            let _ = write_reply(&mut out, Err(format!("{e:#}")));
+            return 1;
+        }
+    };
+    if write_reply(&mut out, Ok("ready".into())).is_err() {
+        return 1;
+    }
+    let served = serve(&host, io::stdin().lock(), &mut out);
+    drop(host);
+    i32::from(served.is_err())
+}
+
+/// Parses one stdout line of the helper; `None` for lines that are not replies.
+fn parse_reply(line: &str) -> Option<std::result::Result<String, String>> {
+    let reply = &line[line.find(REPLY_MARKER)? + REPLY_MARKER.len()..];
+    let reply = reply.trim_end();
+    if let Some(payload) = reply.strip_prefix("ok") {
+        Some(Ok(payload.trim_start().to_string()))
+    } else {
+        Some(Err(reply.strip_prefix("err").unwrap_or(reply).trim().to_string()))
+    }
+}
+
+struct HostLink {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    broken: bool,
+}
+
+impl HostLink {
+    fn read_reply(&mut self) -> Result<String> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.stdout.read_line(&mut line)? == 0 {
+                bail!("the Steamworks helper exited");
+            }
+            match parse_reply(&line) {
+                Some(Ok(payload)) => return Ok(payload),
+                Some(Err(msg)) => bail!("{msg}"),
+                None => tracing::debug!("steamworks helper: {}", line.trim_end()),
+            }
+        }
+    }
+
+    fn request(&mut self, cmd: &str) -> Result<String> {
+        let stdin = self.stdin.as_mut().context("Steamworks helper is closed")?;
+        stdin.write_all(format!("{cmd}\n").as_bytes())?;
+        stdin.flush()?;
+        self.read_reply()
+    }
+
+    /// Closes stdin so the helper shuts Steamworks down, then reaps it.
+    fn finish(&mut self) {
+        self.stdin = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                _ => break,
+            }
+        }
+        tracing::warn!("Steamworks helper did not exit; killing it");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A Steamworks UGC session hosted by a helper child process (this same binary
+/// run with `HOST_FLAG`). Dropping it ends the helper, which is what tells Steam
+/// that "RimWorld" stopped, so the game can be launched again right after.
+pub struct SteamUgcSession {
+    _session_guard: MutexGuard<'static, ()>,
+    link: RefCell<HostLink>,
+}
+
+impl SteamUgcSession {
+    pub fn open(so_path: &Path) -> Result<Self> {
+        if !so_path.is_file() {
+            bail!("Steamworks library not found at {}", so_path.display());
+        }
+        let session_guard = STEAM_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = hidden_command(own_exe()?)
+            .arg(HOST_FLAG)
+            .arg(so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("failed starting the Steamworks helper process")?;
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().context("helper has no stdout")?);
+        let mut link = HostLink {
+            child,
+            stdin,
+            stdout,
+            broken: false,
+        };
+        if let Err(e) = link.read_reply() {
+            link.finish();
+            return Err(e);
+        }
+        Ok(Self {
+            _session_guard: session_guard,
+            link: RefCell::new(link),
+        })
+    }
+
+    /// Sends one request; a dead helper makes every later call a no-op, so the
+    /// batches below time out per item and report those items as failed.
+    fn call(&self, cmd: &str) -> Option<String> {
+        let mut link = self.link.borrow_mut();
+        if link.broken {
+            return None;
+        }
+        match link.request(cmd) {
+            Ok(payload) => Some(payload),
+            Err(e) => {
+                tracing::warn!("Steamworks helper request `{cmd}` failed: {e:#}");
+                link.broken = true;
+                None
+            }
+        }
+    }
+
+    pub fn tick_callbacks(&self) {
+        self.call("tick");
+    }
+
+    pub fn subscribe_sequential(&self, workshop_id: u64) {
+        self.call(&format!("sub {workshop_id}"));
+    }
+
+    pub fn unsubscribe_sequential(&self, workshop_id: u64) {
+        self.call(&format!("unsub {workshop_id}"));
+    }
+
+    pub fn trigger_download(&self, workshop_id: u64) -> bool {
+        self.call(&format!("dl {workshop_id}")).as_deref() == Some("1")
+    }
+
+    pub fn item_state(&self, workshop_id: u64) -> u32 {
+        self.call(&format!("state {workshop_id}"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn download_info(&self, workshop_id: u64) -> Option<(u64, u64)> {
+        let payload = self.call(&format!("info {workshop_id}"))?;
+        let (done, total) = payload.split_once(' ')?;
+        Some((done.parse().ok()?, total.parse().ok()?))
     }
 
     /// Pipelined multi-mod install: subscribes sequentially (~1s callback pump per mod so
@@ -637,6 +899,12 @@ impl SteamUgcSession {
 
 impl Drop for SteamUgcSession {
     fn drop(&mut self) {
+        self.link.get_mut().finish();
+    }
+}
+
+impl Drop for SteamworksHost {
+    fn drop(&mut self) {
         self.pump_callbacks(Duration::from_secs(1));
         unsafe {
             (self.shutdown_fn)();
@@ -659,6 +927,58 @@ mod tests {
                 "unexpected symbol {sym}"
             );
         }
+    }
+
+    struct FakeBackend {
+        log: RefCell<Vec<String>>,
+    }
+
+    impl UgcBackend for FakeBackend {
+        fn tick(&self) {
+            self.log.borrow_mut().push("tick".into());
+        }
+        fn subscribe(&self, id: u64) {
+            self.log.borrow_mut().push(format!("sub {id}"));
+        }
+        fn unsubscribe(&self, id: u64) {
+            self.log.borrow_mut().push(format!("unsub {id}"));
+        }
+        fn download(&self, id: u64) -> bool {
+            id == 7
+        }
+        fn state(&self, id: u64) -> u32 {
+            if id == 7 { ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED } else { 0 }
+        }
+        fn info(&self, id: u64) -> Option<(u64, u64)> {
+            (id == 7).then_some((40, 100))
+        }
+    }
+
+    #[test]
+    fn helper_protocol_round_trips_every_request() {
+        let backend = FakeBackend { log: RefCell::new(Vec::new()) };
+        let input = "tick\nsub 7\nunsub 9\ndl 7\ndl 8\nstate 7\ninfo 7\ninfo 8\nbogus\nsub x\n";
+        let mut out = Vec::new();
+        serve(&backend, input.as_bytes(), &mut out).unwrap();
+        // libsteam_api chatter may share the pipe, even glued to the front of a reply.
+        let out = format!("Setting breakpad minidump AppID = 294100\nSteamInternal_{}", String::from_utf8(out).unwrap());
+        let replies: Vec<_> = out.lines().filter_map(parse_reply).collect();
+        assert_eq!(
+            replies,
+            vec![
+                Ok(String::new()),
+                Ok(String::new()),
+                Ok(String::new()),
+                Ok("1".into()),
+                Ok("0".into()),
+                Ok("5".into()),
+                Ok("40 100".into()),
+                Ok("none".into()),
+                Err("unknown request `bogus`".into()),
+                Err("`sub` needs a number".into()),
+            ]
+        );
+        assert_eq!(*backend.log.borrow(), ["tick", "sub 7", "unsub 9"]);
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Fixed
+- **Launch RimWorld** and **Launch into save** work again after an Apply, Rollback or Workshop delete. Before, Steam kept counting RimWorld as running until Progression Updater was closed, so launches failed silently.
+
 ## 1.6 - 2026-12-05
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.6-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.6-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

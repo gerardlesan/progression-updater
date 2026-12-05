@@ -7,10 +7,11 @@
 //! grid never lines up. New mods enter on each row's leading edge, drawn from a
 //! shuffled deck so nothing on screen repeats.
 //!
-//! Pointing at a row eases just that row to a stop; selecting a card, dragging
-//! or a covering modal stops them all. Dragging scrubs every row and a throw
-//! coasts to the nearest card. Focus, dimming and image fade-ins are springs or
-//! timed, and settle completely, so a fully stopped carousel draws no frames.
+//! Pointing at a row eases just that row to a stop; selecting a card or a
+//! covering modal stops them all. Dragging scrubs only the row under the
+//! pointer and a throw coasts that row to the nearest card. Focus, selection,
+//! dimming and image fade-ins are springs or timed, and settle completely, so
+//! a fully stopped carousel draws no frames.
 //!
 //! GPUI snaps every painted edge to whole device pixels, so card sizes, gaps,
 //! row offsets and scroll positions are whole pixels and each row moves as one
@@ -29,6 +30,10 @@ pub const MAX_ROWS: usize = 4;
 /// Room kept above the cards for the "Everything is up to date" message.
 pub const HEADER_H: f32 = 64.0;
 
+/// Horizontal and vertical separation between cards (px); tweak to adjust spacing.
+pub const CARD_GAP_X: f32 = 22.0;
+pub const CARD_GAP_Y: f32 = 24.0;
+
 /// Pointer travel before a press becomes a drag rather than a click.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
 
@@ -44,8 +49,10 @@ const STEP_GAP_MAX_S: f64 = 1.92;
 /// Chance that a step moves two cards instead of one.
 const DOUBLE_STEP_CHANCE: f64 = 0.22;
 
-/// Time a moving row takes to coast to a stop once paused.
-const STOP_S: f64 = 0.2;
+/// Friction deceleration (px/s²) and maximum brake time when a moving row
+/// drags to a stop on hover or selection, giving rows real physical mass.
+const STOP_DECEL_PX_S2: f32 = 480.0;
+const STOP_MAX_S: f64 = 0.45;
 
 /// Wait before a row that was paused moves again.
 const RESUME_S: f64 = 0.35;
@@ -57,14 +64,19 @@ const REDUCED_MOTION_GAP_S: f64 = 3.0;
 const SPOTLIGHT_S: f64 = 4.5;
 
 /// Hover dwell before the preview pane follows the hovered card.
-const PREVIEW_DWELL_S: f64 = 0.09;
+const PREVIEW_DWELL_S: f64 = 0.04;
 
 /// Fade-in time of a card's artwork once its texture is ready.
-pub const IMAGE_FADE_S: f64 = 0.22;
+pub const IMAGE_FADE_S: f64 = 0.15;
 
-/// Spring stiffness (rad/s) of the focus lift and of the dimming.
-const FOCUS_OMEGA: f32 = 22.0;
-const DIM_OMEGA: f32 = 16.0;
+/// Finite ease-out durations (seconds). Continuous GPU effects (glow, shadow,
+/// border, dim) glide a bit slower while pixel-snapped card size finishes
+/// cleanly in lockstep with whole-pixel steps so there is no late jump.
+const FOCUS_S: f32 = 0.19;
+const FOCUS_GEO_S: f32 = 0.125;
+const SELECT_S: f32 = 0.17;
+const SELECT_GEO_S: f32 = 0.105;
+const DIM_S: f32 = 0.20;
 
 /// Throws: fastest release speed honoured, and the deceleration of the coast.
 const FLING_MAX_PX_S: f32 = 3200.0;
@@ -130,37 +142,47 @@ impl DiscoveryCandidate {
     }
 }
 
-/// Critically damped spring, integrated implicitly so any `dt` is stable.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Spring {
+/// Finite-duration quadratic ease-out tween. Starts fast and lands cleanly at
+/// its exact goal without an exponential tail that triggers late pixel jumps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tween {
     pub value: f32,
-    velocity: f32,
+    from: f32,
+    goal: f32,
+    progress: f32,
 }
 
-impl Spring {
-    fn step(&mut self, goal: f32, omega: f32, dt: f32) {
-        if self.is_settled(goal) {
-            self.value = goal;
-            self.velocity = 0.0;
+impl Default for Tween {
+    fn default() -> Self {
+        Self {
+            value: 0.0,
+            from: 0.0,
+            goal: 0.0,
+            progress: 1.0,
+        }
+    }
+}
+
+impl Tween {
+    fn step(&mut self, goal: f32, duration: f32, dt: f32) {
+        if (goal - self.goal).abs() > 1e-4 {
+            self.from = self.value;
+            self.goal = goal;
+            self.progress = 0.0;
+        }
+        if self.progress >= 1.0 || duration <= 0.0 {
+            self.value = self.goal;
+            self.progress = 1.0;
             return;
         }
-        let f = 1.0 + 2.0 * dt * omega;
-        let oo = omega * omega;
-        let hoo = dt * oo;
-        let hhoo = dt * hoo;
-        let det = 1.0 / (f + hhoo);
-        let value = (f * self.value + dt * self.velocity + hhoo * goal) * det;
-        let velocity = (self.velocity + hoo * (goal - self.value)) * det;
-        self.value = value;
-        self.velocity = velocity;
-        if self.is_settled(goal) {
-            self.value = goal;
-            self.velocity = 0.0;
-        }
+        self.progress = (self.progress + dt / duration).min(1.0);
+        let p = self.progress;
+        let eased = 1.0 - (1.0 - p) * (1.0 - p);
+        self.value = self.from + (self.goal - self.from) * eased;
     }
 
     fn is_settled(&self, goal: f32) -> bool {
-        (self.value - goal).abs() < 0.002 && self.velocity.abs() < 0.02
+        (self.goal - goal).abs() <= 1e-4 && self.progress >= 1.0
     }
 }
 
@@ -171,7 +193,10 @@ pub struct DiscoveryTile {
     pub cand: usize,
     /// Column slot within the row; x = row origin + slot·stride + scroll.
     pub slot: i32,
-    pub focus: Spring,
+    pub focus: Tween,
+    pub focus_geo: Tween,
+    pub select: Tween,
+    pub select_geo: Tween,
     /// Model time at which the artwork texture became available.
     pub image_ready_at: Option<f64>,
 }
@@ -333,13 +358,13 @@ impl CarouselMetrics {
         .min(MAX_ROWS);
 
         let pad_y = 20.0;
-        let gap_y = 18.0;
+        let gap_y = CARD_GAP_Y;
         let card_h_max = ((avail - pad_y * 2.0 - gap_y * (rows as f32 - 1.0)) / rows as f32)
             .floor()
             .clamp(64.0, 168.0);
         let card_w_max = (card_h_max * 16.0 / 9.0).floor();
 
-        let gap_x = 16.0;
+        let gap_x = CARD_GAP_X;
         let side_min = 36.0;
         let usable = (w - side_min * 2.0).max(120.0);
         let fit = |cols: usize| ((usable - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
@@ -405,6 +430,7 @@ pub struct TileRect {
     pub w: f32,
     pub h: f32,
     pub focus: f32,
+    pub select: f32,
     pub selected: bool,
 }
 
@@ -438,6 +464,7 @@ struct DragTracker {
     moved: bool,
     velocity: f32,
     pressed_tile: Option<u64>,
+    row: Option<usize>,
 }
 
 /// Pure discovery carousel state. Time is passed in as seconds (`t`) on any
@@ -464,7 +491,7 @@ pub struct DiscoveryState {
     pub pointer_row: Option<usize>,
     /// Ambient spotlight when nothing is selected or hovered.
     pub spotlight: Option<u64>,
-    pub dim: Spring,
+    pub dim: Tween,
 
     /// Modal open or window inactive: stop every row.
     pub suspended: bool,
@@ -503,7 +530,7 @@ impl DiscoveryState {
             hovered: None,
             pointer_row: None,
             spotlight: None,
-            dim: Spring::default(),
+            dim: Tween::default(),
             suspended: false,
             motion_scale: 1.0,
             clock: 0.0,
@@ -527,13 +554,13 @@ impl DiscoveryState {
         self.drag.is_some()
     }
 
-    /// Whether row `r` is held still: by a selection, a press or drag, a
-    /// suspension, or the pointer resting on that row.
+    /// Whether row `r` is held still: by a selection, a press or drag on a card
+    /// in that row, a suspension, or the pointer hovering a card in that row.
+    /// Empty space between cards does not pause the row.
     fn row_paused(&self, r: usize, hovered_row: Option<usize>) -> bool {
         self.selected.is_some()
-            || self.drag.is_some()
+            || self.drag.as_ref().is_some_and(|d| d.row == Some(r))
             || self.suspended
-            || self.pointer_row == Some(r)
             || hovered_row == Some(r)
     }
 
@@ -690,7 +717,7 @@ impl DiscoveryState {
         self.spotlight = None;
         self.preview_due = None;
         self.drag = None;
-        self.dim = Spring::default();
+        self.dim = Tween::default();
     }
 
     // ─── Clock ───
@@ -706,25 +733,28 @@ impl DiscoveryState {
             return;
         };
 
-        // Rows.
-        if !self.is_dragging() {
-            let hovered_row = self.hovered_row();
-            for r in 0..self.rows.len() {
-                let paused = self.row_paused(r, hovered_row);
-                self.run_row(r, t, paused);
-                let row = &self.rows[r];
-                if !paused && row.seg.is_none() && row.next_at.is_some_and(|n| t >= n) {
-                    self.start_step(r, m, t);
-                    self.run_row(r, t, paused);
-                }
-                self.rows[r].rebase(m.stride);
+        // Rows (skip only the single row currently being scrubbed by a drag).
+        let dragged_row = self.drag.as_ref().filter(|d| d.moved).and_then(|d| d.row);
+        let hovered_row = self.hovered_row();
+        for r in 0..self.rows.len() {
+            if dragged_row == Some(r) {
+                continue;
             }
-            self.fill_rows(m);
+            let paused = self.row_paused(r, hovered_row);
+            self.run_row(r, t, paused);
+            let row = &self.rows[r];
+            if !paused && row.seg.is_none() && row.next_at.is_some_and(|n| t >= n) {
+                self.start_step(r, m, t);
+                self.run_row(r, t, paused);
+            }
+            self.rows[r].rebase(m.stride);
         }
+        self.fill_rows(m);
 
         // Ambient spotlight: moves on after a while, or before its card leaves.
         if self.can_rotate_spotlight()
-            && (t >= self.spotlight_until || !self.spotlight_comfortable(m))
+            && (t >= self.spotlight_until
+                || (self.spotlight.is_some() && !self.spotlight_comfortable(m)))
         {
             self.pick_spotlight(m, t);
         }
@@ -744,27 +774,36 @@ impl DiscoveryState {
             }
         }
 
-        // Springs.
+        // Focus, selection and dim tweens.
         let active = self.active_focus_tile_id();
         let selected = self.selected;
+        let focus_s = FOCUS_S * self.motion_scale;
+        let focus_geo_s = FOCUS_GEO_S * self.motion_scale;
+        let select_s = SELECT_S * self.motion_scale;
+        let select_geo_s = SELECT_GEO_S * self.motion_scale;
+        let dim_s = DIM_S * self.motion_scale;
         for row in &mut self.rows {
             for tile in &mut row.tiles {
-                let goal = if Some(tile.id) == selected || Some(tile.id) == active {
+                let is_sel = Some(tile.id) == selected;
+                let focus_goal = if is_sel || Some(tile.id) == active {
                     1.0
                 } else {
                     0.0
                 };
-                tile.focus.step(goal, FOCUS_OMEGA, dt);
+                let select_goal = if is_sel { 1.0 } else { 0.0 };
+                tile.focus.step(focus_goal, focus_s, dt);
+                tile.focus_geo.step(focus_goal, focus_geo_s, dt);
+                tile.select.step(select_goal, select_s, dt);
+                tile.select_geo.step(select_goal, select_geo_s, dt);
             }
         }
         let dim_goal = if self.selected.is_some() { 1.0 } else { 0.0 };
-        self.dim.step(dim_goal, DIM_OMEGA, dt);
+        self.dim.step(dim_goal, dim_s, dt);
     }
 
     /// Plays row `r`'s current move at `t`: a pause turns a step into a short
     /// stop, and a finished move schedules the next step.
     fn run_row(&mut self, r: usize, t: f64, paused: bool) {
-        let stop_s = STOP_S * f64::from(self.motion_scale);
         let row = &mut self.rows[r];
         let Some(mut seg) = row.seg else {
             if paused {
@@ -777,6 +816,13 @@ impl DiscoveryState {
         if paused && seg.interruptible && t < seg.end() {
             let v = seg.velocity_at(t);
             let at = seg.value_at(t);
+            let stop_s = if self.motion_scale <= 0.0 || v.abs() < 4.0 {
+                0.0
+            } else {
+                (f64::from(v.abs() / STOP_DECEL_PX_S2))
+                    .min(STOP_MAX_S)
+                    * f64::from(self.motion_scale)
+            };
             seg = Segment {
                 from: at,
                 to: at + v * stop_s as f32 * 0.5,
@@ -846,8 +892,14 @@ impl DiscoveryState {
         let active = self.active_focus_tile_id();
         let selected = self.selected;
         self.rows.iter().flat_map(|r| &r.tiles).any(|tile| {
-            let lifted = Some(tile.id) == active || Some(tile.id) == selected;
-            !tile.focus.is_settled(if lifted { 1.0 } else { 0.0 })
+            let is_sel = Some(tile.id) == selected;
+            let lifted = Some(tile.id) == active || is_sel;
+            let fg = if lifted { 1.0 } else { 0.0 };
+            let sg = if is_sel { 1.0 } else { 0.0 };
+            !tile.focus.is_settled(fg)
+                || !tile.focus_geo.is_settled(fg)
+                || !tile.select.is_settled(sg)
+                || !tile.select_geo.is_settled(sg)
                 || tile.image_ready_at.is_some_and(|at| t - at < IMAGE_FADE_S)
         })
     }
@@ -951,7 +1003,7 @@ impl DiscoveryState {
 
     // ─── Pointer ───
 
-    /// Pointer entered `tile` (or left every tile with `None`).
+    /// Pointer entered `tile` (or left every tile into empty space with `None`).
     pub fn hover(&mut self, tile_id: Option<u64>, t: f64) {
         let tile_id = if self.is_dragging() { None } else { tile_id };
         if self.hovered == tile_id {
@@ -961,13 +1013,18 @@ impl DiscoveryState {
         self.hovered = tile_id;
         match tile_id {
             Some(id) => {
-                // Leaving keeps the last hovered card spotlit for a while.
-                self.spotlight = Some(id);
+                self.spotlight = None;
                 if self.selected.is_none() {
                     self.preview_due = Some((t + PREVIEW_DWELL_S, id));
                 }
             }
-            None => self.spotlight_until = t + SPOTLIGHT_S * 0.6,
+            None => {
+                // Leaving a card into empty space unfocuses it cleanly instead
+                // of keeping it spotlit until another card is entered.
+                self.spotlight = None;
+                self.preview_due = None;
+                self.spotlight_until = t + SPOTLIGHT_S * 0.6;
+            }
         }
     }
 
@@ -981,6 +1038,9 @@ impl DiscoveryState {
     }
 
     pub fn pointer_down(&mut self, x: f32, tile_id: Option<u64>, t: f64) {
+        // Only pressing an actual card can start a row drag; empty space
+        // between cards cannot be dragged or clicked to select a card.
+        let row = tile_id.and_then(|id| self.find_tile(id).map(|(r, _)| r));
         self.drag = Some(DragTracker {
             start_x: x,
             last_x: x,
@@ -988,16 +1048,20 @@ impl DiscoveryState {
             moved: false,
             velocity: 0.0,
             pressed_tile: tile_id,
+            row,
         });
     }
 
-    /// Moves an active drag, scrubbing every row. Returns `true` when the rows
-    /// moved.
+    /// Moves an active drag, scrubbing only the pressed row. Returns `true`
+    /// when that row moved.
     pub fn pointer_move(&mut self, x: f32, t: f64) -> bool {
         let Some(m) = self.metrics else {
             return false;
         };
         let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        let Some(row_idx) = drag.row.filter(|&r| r < self.rows.len()) else {
             return false;
         };
         if !drag.moved {
@@ -1008,14 +1072,13 @@ impl DiscoveryState {
             drag.start_x = x;
             drag.last_x = x;
             drag.last_t = t;
-            // Grab the rows where they are, even mid-step.
-            for row in &mut self.rows {
-                if let Some(seg) = row.seg.take() {
-                    row.scroll = seg.value_at(t);
-                }
-                row.next_at = None;
-                row.drag_base = row.scroll;
+            // Grab only this row where it is, even mid-step.
+            let row = &mut self.rows[row_idx];
+            if let Some(seg) = row.seg.take() {
+                row.scroll = seg.value_at(t);
             }
+            row.next_at = None;
+            row.drag_base = row.scroll;
             self.selected = None;
             self.hovered = None;
             self.preview_due = None;
@@ -1026,10 +1089,9 @@ impl DiscoveryState {
         drag.last_x = x;
         drag.last_t = t;
         let dx = x - drag.start_x;
-        for row in &mut self.rows {
-            row.scroll = row.drag_base + dx;
-            row.rebase(m.stride);
-        }
+        let row = &mut self.rows[row_idx];
+        row.scroll = row.drag_base + dx;
+        row.rebase(m.stride);
         self.fill_rows(m);
         true
     }
@@ -1041,7 +1103,9 @@ impl DiscoveryState {
             return ClickOutcome::Noop;
         };
         if drag.moved {
-            self.release_drag(drag.velocity, t);
+            if let Some(row_idx) = drag.row {
+                self.release_drag(row_idx, drag.velocity, t);
+            }
             return ClickOutcome::Noop;
         }
         self.handle_click(drag.pressed_tile)
@@ -1051,53 +1115,55 @@ impl DiscoveryState {
     pub fn cancel_drag(&mut self, t: f64) {
         if let Some(drag) = self.drag.take()
             && drag.moved
+            && let Some(row_idx) = drag.row
         {
-            self.release_drag(0.0, t);
+            self.release_drag(row_idx, 0.0, t);
         }
     }
 
-    /// Lets every row coast on with the release speed to a card boundary, then
-    /// carry on in its own direction.
-    fn release_drag(&mut self, velocity: f32, t: f64) {
+    /// Lets the dragged row coast on with the release speed to a card boundary,
+    /// then carry on in its own direction.
+    fn release_drag(&mut self, row_idx: usize, velocity: f32, t: f64) {
         let Some(m) = self.metrics else {
+            return;
+        };
+        let Some(row) = self.rows.get_mut(row_idx) else {
             return;
         };
         let scale = f64::from(self.motion_scale);
         let v = velocity.clamp(-FLING_MAX_PX_S, FLING_MAX_PX_S);
-        for row in &mut self.rows {
-            let s = row.scroll;
-            let seg = if v.abs() < 80.0 {
-                let to = (s / m.stride).round() * m.stride;
-                let dist = (to - s).abs() / m.stride;
-                Segment {
-                    from: s,
-                    to,
-                    start: t,
-                    duration: 0.3 * f64::from(dist.sqrt()).max(0.3) * scale,
-                    curve: Curve::Step,
-                    interruptible: false,
-                    then_wait: RESUME_S,
-                }
-            } else {
-                let natural = v * (v.abs() / FLING_DECEL_PX_S2).clamp(0.25, 0.9) * 0.5;
-                let mut to = ((s + natural) / m.stride).round() * m.stride;
-                if (to - s) * v <= 0.0 {
-                    to += m.stride * v.signum();
-                }
-                let duration = (2.0 * (to - s).abs() / v.abs()).clamp(0.18, 1.1);
-                Segment {
-                    from: s,
-                    to,
-                    start: t,
-                    duration: f64::from(duration) * scale,
-                    curve: Curve::Coast,
-                    interruptible: false,
-                    then_wait: RESUME_S,
-                }
-            };
-            row.seg = Some(seg);
-            row.next_at = None;
-        }
+        let s = row.scroll;
+        let seg = if v.abs() < 80.0 {
+            let to = (s / m.stride).round() * m.stride;
+            let dist = (to - s).abs() / m.stride;
+            Segment {
+                from: s,
+                to,
+                start: t,
+                duration: 0.3 * f64::from(dist.sqrt()).max(0.3) * scale,
+                curve: Curve::Step,
+                interruptible: false,
+                then_wait: RESUME_S,
+            }
+        } else {
+            let natural = v * (v.abs() / FLING_DECEL_PX_S2).clamp(0.25, 0.9) * 0.5;
+            let mut to = ((s + natural) / m.stride).round() * m.stride;
+            if (to - s) * v <= 0.0 {
+                to += m.stride * v.signum();
+            }
+            let duration = (2.0 * (to - s).abs() / v.abs()).clamp(0.18, 1.1);
+            Segment {
+                from: s,
+                to,
+                start: t,
+                duration: f64::from(duration) * scale,
+                curve: Curve::Coast,
+                interruptible: false,
+                then_wait: RESUME_S,
+            }
+        };
+        row.seg = Some(seg);
+        row.next_at = None;
     }
 
     /// Selection semantics:
@@ -1108,9 +1174,8 @@ impl DiscoveryState {
     pub fn handle_click(&mut self, clicked_tile: Option<u64>) -> ClickOutcome {
         if self.selected.is_some() {
             self.selected = None;
-            // The card under the pointer takes over the spotlight and preview.
+            self.spotlight = None;
             if let Some(h) = self.hovered {
-                self.spotlight = Some(h);
                 self.preview_due = Some((self.clock + PREVIEW_DWELL_S, h));
             }
             self.spotlight_until = self.clock + SPOTLIGHT_S;
@@ -1148,6 +1213,12 @@ impl DiscoveryState {
         let Some(m) = self.metrics else {
             return;
         };
+        // Even pixel targets so cards land 100% centred, while stepping by
+        // 1 px increments during motion for twice the smoothness.
+        let hover_dw = (m.card_w * (AMBIENT_SCALE - 1.0) * 0.5).round() * 2.0;
+        let hover_dh = (m.card_h * (AMBIENT_SCALE - 1.0) * 0.5).round() * 2.0;
+        let sel_dw = (m.card_w * (SELECTED_SCALE - 1.0) * 0.5).round() * 2.0;
+        let sel_dh = (m.card_h * (SELECTED_SCALE - 1.0) * 0.5).round() * 2.0;
         for (r, row) in self.rows.iter().enumerate() {
             let y0 = m.row_top(r);
             for tile in &row.tiles {
@@ -1156,20 +1227,23 @@ impl DiscoveryState {
                     continue;
                 }
                 let selected = self.selected == Some(tile.id);
-                let focus = tile.focus.value.clamp(0.0, 1.2);
-                let max_scale = if selected { SELECTED_SCALE } else { AMBIENT_SCALE };
-                let grow = max_scale - 1.0;
-                // Grow by whole pixels on each side so the card stays centred.
-                let gx = (m.card_w * grow * focus * 0.5).round();
-                let gy = (m.card_h * grow * focus * 0.5).round();
+                let focus = tile.focus.value.clamp(0.0, 1.0);
+                let sel = tile.select.value.clamp(0.0, 1.0);
+                let fg = tile.focus_geo.value.clamp(0.0, 1.0);
+                let sg = tile.select_geo.value.clamp(0.0, 1.0);
+                let dw = (hover_dw * fg + (sel_dw - hover_dw) * sg).round();
+                let dh = (hover_dh * fg + (sel_dh - hover_dh) * sg).round();
+                let left = (dw * 0.5).floor();
+                let top = (dh * 0.5).floor();
                 out.push(TileRect {
                     id: tile.id,
                     cand: tile.cand,
-                    x: x0 - gx,
-                    y: y0 - gy,
-                    w: m.card_w + gx * 2.0,
-                    h: m.card_h + gy * 2.0,
-                    focus: focus.min(1.0),
+                    x: x0 - left,
+                    y: y0 - top,
+                    w: m.card_w + dw,
+                    h: m.card_h + dh,
+                    focus,
+                    select: sel,
                     selected,
                 });
             }
@@ -1301,7 +1375,10 @@ impl DiscoveryState {
             id,
             cand,
             slot,
-            focus: Spring::default(),
+            focus: Tween::default(),
+            focus_geo: Tween::default(),
+            select: Tween::default(),
+            select_geo: Tween::default(),
             image_ready_at: None,
         });
     }
@@ -1649,10 +1726,11 @@ mod tests {
         run(&mut st, 0.0, 2.0);
         let tile = middle_tile(&st, 1);
         st.hover(Some(tile), 2.0);
-        run(&mut st, 2.0, 2.0 + STOP_S + 0.05);
+        let settled_t = 2.0 + STOP_MAX_S + 0.05;
+        run(&mut st, 2.0, settled_t);
         let held = travel(&st, 1);
         let others: Vec<f64> = [0, 2, 3].iter().map(|&r| travel(&st, r)).collect();
-        run(&mut st, 2.3, 8.0);
+        run(&mut st, settled_t, 8.0);
         assert_eq!(travel(&st, 1), held, "the hovered row must hold still");
         for (i, &r) in [0, 2, 3].iter().enumerate() {
             assert!((travel(&st, r) - others[i]).abs() > 100.0, "row {r} stopped too");
@@ -1660,16 +1738,13 @@ mod tests {
         assert!(st.find_tile(tile).is_some(), "the hovered card stays");
         assert!(st.take_events().iter().any(|e| matches!(e, DiscoveryEvent::Preview(_))));
 
-        // The pointer resting in the gap between cards holds the row too.
+        // Leaving the card into empty space unfocuses it and resumes the row
+        // after the grace period (empty space behaves like no card).
         st.hover(None, 8.0);
-        st.pointer_row = Some(1);
-        run(&mut st, 8.0, 10.0);
-        assert_eq!(travel(&st, 1), held);
-
-        st.pointer_row = None;
-        run(&mut st, 10.0, 10.0 + RESUME_S - 0.05);
+        assert_eq!(st.active_focus_tile_id(), None);
+        run(&mut st, 8.0, 8.0 + RESUME_S - 0.05);
         assert_eq!(travel(&st, 1), held, "resumed before the grace period");
-        run(&mut st, 10.0 + RESUME_S - 0.05, 12.0);
+        run(&mut st, 8.0 + RESUME_S - 0.05, 10.5);
         assert!(travel(&st, 1) < held, "row 1 moves left again");
     }
 
@@ -1745,21 +1820,25 @@ mod tests {
             DiscoveryEvent::Preview(st.candidates[t.cand].preview_key.clone())
         };
 
-        // A quick pass over a card (shorter than the dwell) still previews it,
-        // because it stays spotlit after the pointer leaves.
+        // Passing from card A into the gap unfocuses A cleanly before entering B.
         st.hover(Some(a), 0.1);
-        st.hover(None, 0.13);
-        run(&mut st, 0.13, 0.4);
-        assert_eq!(st.spotlight, Some(a));
+        run(&mut st, 0.1, 0.35);
+        assert_eq!(st.active_focus_tile_id(), Some(a));
         assert_eq!(st.take_events(), vec![key(&st, a)]);
 
-        // Unselecting by clicking another card hands it the preview.
+        st.hover(None, 0.35);
+        assert_eq!(st.active_focus_tile_id(), None);
+        run(&mut st, 0.35, 0.6);
+        let (_, tile_a) = st.find_tile(a).unwrap();
+        assert_eq!(tile_a.focus.value, 0.0, "card A should unfocus in the gap");
+
+        // Unselecting by clicking another card hands it the focus and preview.
         st.handle_click(Some(a));
         let _ = st.take_events();
-        st.hover(Some(b), 0.5);
+        st.hover(Some(b), 0.7);
         assert_eq!(st.handle_click(Some(b)), ClickOutcome::Unselected);
-        run(&mut st, 0.5, 0.9);
-        assert_eq!(st.spotlight, Some(b));
+        run(&mut st, 0.7, 1.0);
+        assert_eq!(st.active_focus_tile_id(), Some(b));
         assert_eq!(st.take_events(), vec![key(&st, b)]);
     }
 
@@ -1787,41 +1866,56 @@ mod tests {
     }
 
     #[test]
-    fn drag_scrubs_all_rows_then_throw_coasts_to_a_card() {
+    fn drag_scrubs_single_row_then_throw_coasts_to_a_card() {
         let mut st = state(1400.0, 760.0, 300);
         run(&mut st, 0.0, 1.2);
         let stride = f64::from(st.metrics.unwrap().stride);
+        let dragged_row = 1;
+        let pressed = middle_tile(&st, dragged_row);
+
+        // Empty space between cards cannot be dragged or clicked to select.
         st.pointer_down(900.0, None, 1.2);
-        assert!(!st.pointer_move(903.0, 1.21), "below the drag threshold");
-        assert!(st.pointer_move(890.0, 1.22));
+        assert!(!st.pointer_move(820.0, 1.25));
+        assert_eq!(st.pointer_up(1.25), ClickOutcome::Noop);
+
+        // Pressing a card drags only its row.
+        st.pointer_down(900.0, Some(pressed), 1.25);
+        assert!(!st.pointer_move(903.0, 1.26), "below the drag threshold");
+        assert!(st.pointer_move(890.0, 1.27));
         let base: Vec<f64> = (0..st.rows.len()).map(|r| travel(&st, r)).collect();
         assert!(st.pointer_move(890.0 - 500.0, 1.4));
+        assert!(
+            (travel(&st, dragged_row) - base[dragged_row] + 500.0).abs() < 1e-2,
+            "dragged row not scrubbed"
+        );
         for (r, b) in base.iter().enumerate() {
-            assert!((travel(&st, r) - b + 500.0).abs() < 1e-2, "row {r} not scrubbed");
+            if r != dragged_row {
+                assert!(
+                    (travel(&st, r) - b).abs() < 1e-2,
+                    "undragged row {r} should not move during pointer_move"
+                );
+            }
         }
         st.pointer_move(890.0 - 560.0, 1.42);
         assert_eq!(st.pointer_up(1.42), ClickOutcome::Noop);
-        assert!(st.rows.iter().all(DiscoveryRow::is_moving));
-        let at_release: Vec<f64> = (0..st.rows.len()).map(|r| travel(&st, r)).collect();
+        assert!(st.rows[dragged_row].is_moving());
+        let at_release = travel(&st, dragged_row);
 
-        // Each row coasts on leftwards and lands on a card boundary.
+        // The dragged row coasts on leftwards and lands on a card boundary.
         let mut t = 1.42;
-        let mut landed_at = vec![None; st.rows.len()];
-        while landed_at.iter().any(Option::is_none) && t < 3.0 {
+        let mut landed_at = None;
+        while landed_at.is_none() && t < 3.0 {
             t += 1.0 / 120.0;
             st.advance(t);
-            for r in 0..st.rows.len() {
-                if landed_at[r].is_none() && !st.rows[r].is_moving() {
-                    landed_at[r] = Some(travel(&st, r));
-                }
+            if !st.rows[dragged_row].is_moving() {
+                landed_at = Some(travel(&st, dragged_row));
             }
         }
-        for (r, a) in at_release.iter().enumerate() {
-            let now = landed_at[r].expect("row never landed");
-            assert!(now < a - 50.0, "row {r} did not coast with the throw");
-            let off = now.rem_euclid(stride);
-            assert!(off < 0.5 || stride - off < 0.5, "row {r} landed between cards");
-        }
+        let now = landed_at.expect("dragged row never landed");
+        assert!(now < at_release - 50.0, "dragged row did not coast with the throw");
+        let off = now.rem_euclid(stride);
+        assert!(off < 0.5 || stride - off < 0.5, "dragged row landed between cards");
+
         // Then every row carries on in its own direction.
         let landed: Vec<f64> = (0..st.rows.len()).map(|r| travel(&st, r)).collect();
         run(&mut st, t, t + 4.0);
@@ -1850,6 +1944,38 @@ mod tests {
         for r in &rects {
             assert_eq!(r.x, r.x.round());
             assert_eq!(r.w, r.w.round());
+        }
+    }
+
+    #[test]
+    fn focus_and_select_expand_without_late_tail_jump() {
+        let mut st = state(1400.0, 760.0, 300);
+        run(&mut st, 0.0, 1.0);
+        let id = middle_tile(&st, 0);
+        st.hover(Some(id), 1.0);
+
+        let mut rects = Vec::new();
+        let mut widths = Vec::new();
+        let mut t = 1.0;
+        for _ in 0..24 {
+            t += 1.0 / 60.0;
+            st.advance(t);
+            st.visible_tiles(&mut rects);
+            let w = rects.iter().find(|r| r.id == id).unwrap().w;
+            widths.push(w);
+        }
+        // Once the card stops growing on 60fps ticks, it must never jump again.
+        let mut stopped = false;
+        for pair in widths.windows(2) {
+            assert!(pair[1] >= pair[0], "hover width should be monotonic");
+            if pair[1] == pair[0] {
+                stopped = true;
+            } else {
+                assert!(
+                    !stopped,
+                    "late rounding jump detected after plateau: {widths:?}"
+                );
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use crate::app_meta::is_protected_package_id;
 use crate::autoload_mod;
 use crate::local_mods::{ModSource, parse_mod_folder};
 use crate::mods_config::ModsConfig;
-use crate::process_guard::launch_rimworld;
+use crate::process_guard::{launch_rimworld, open_url};
 use crate::safety::{SaveSelection, discover_saves};
 use crate::state_store::HiddenEntry;
 use crate::sync::{
@@ -335,6 +335,12 @@ impl ProgressionApp {
         self.history_selected.clear();
         self.close_modal(window, cx);
         self.launch_sync_worker(items, true, cx);
+    }
+
+    pub(crate) fn open_workshop_or_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = open_url(&self.paths.steam_bin, url) {
+            self.show_toast_and_wake(format!("Could not open link: {e}"), Tone::Error, false, cx);
+        }
     }
 
     pub(crate) fn launch_game(&mut self, cx: &mut Context<Self>) {

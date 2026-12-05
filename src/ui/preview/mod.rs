@@ -8,7 +8,6 @@ pub use bbcode::{BbBlock, parse_bbcode};
 pub(crate) use pane::PreviewPane;
 
 use crate::diff::ModPreviewData;
-use crate::process_guard::open_external_url;
 use crate::safety::{EvidenceTone, SafetyReport};
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::grid::render_safety_indicator;
@@ -207,13 +206,13 @@ impl ProgressionApp {
             icon_button(
                 ElementId::Name(format!("preview-open-{slot:?}").into()),
                 icon::EXTERNAL,
-                "Open on the Steam Workshop",
+                "Open in Steam Workshop",
                 None,
                 true,
             )
-            .on_click(move |_, _, _| {
-                let _ = open_external_url(&url);
-            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_workshop_or_external_url(&url, cx);
+            }))
         });
 
         let open_entire = (slot == PreviewSlot::Main
@@ -320,7 +319,7 @@ impl ProgressionApp {
                 let tip = if in_app {
                     format!("Preview {label} (Mouse Back returns)")
                 } else if has_url {
-                    format!("Open {label} on Steam Workshop")
+                    format!("Open {label} in Steam Workshop")
                 } else {
                     dep.package_id.clone()
                 };

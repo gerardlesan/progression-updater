@@ -161,6 +161,37 @@ pub fn launch_rimworld(steam_bin: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn open_steam_uri(steam_bin: &str, uri: &str) -> Result<()> {
+    hidden_command(steam_bin)
+        .arg(uri)
+        .env_remove("SteamAppId")
+        .env_remove("SteamGameId")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .or_else(|_| {
+            hidden_command(OPENER)
+                .arg(uri)
+                .env_remove("SteamAppId")
+                .env_remove("SteamGameId")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        })
+        .with_context(|| format!("failed opening `{uri}` via `{steam_bin}` or `{OPENER}`"))?;
+    Ok(())
+}
+
+pub fn open_url(steam_bin: &str, url: &str) -> Result<()> {
+    if url.starts_with("steam://") {
+        open_steam_uri(steam_bin, url)
+    } else {
+        open_external_url(url)
+    }
+}
+
 pub fn open_external_url(url: &str) -> Result<()> {
     hidden_command(OPENER)
         .arg(url)

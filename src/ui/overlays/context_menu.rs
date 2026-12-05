@@ -3,7 +3,7 @@
 //! and Open on Steam Workshop.
 
 use crate::app_meta::workshop_url;
-use crate::process_guard::{open_external_url, open_local_folder};
+use crate::process_guard::open_local_folder;
 use crate::ui::app::ProgressionApp;
 use crate::ui::state::{GridKind, Tone};
 use crate::ui::theme::{flat, icon, metal, palette};
@@ -188,11 +188,11 @@ impl ProgressionApp {
             entries.push(MenuEntry::Item(MenuAction {
                 id: "ctx-open-workshop",
                 glyph: icon::EXTERNAL,
-                label: "Open on Steam Workshop".into(),
+                label: "Open in Steam Workshop".into(),
                 enabled: true,
                 danger: false,
-                run: Box::new(move |_, _, _| {
-                    let _ = open_external_url(&url);
+                run: Box::new(move |this, _, cx| {
+                    this.open_workshop_or_external_url(&url, cx);
                 }),
             }));
             entries.push(MenuEntry::Item(MenuAction {

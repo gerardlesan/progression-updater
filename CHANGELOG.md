@@ -2,6 +2,23 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## 1.6 - 2026-12-05
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.6-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.6-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
+
+### Changed
+- Steam Workshop links (preview button, right-click menu, and dependency links) now open directly in the Steam client instead of the web browser.
+- **When Delta is empty** now defaults to **None** (the mod discovery carousel is opt-in from **Settings**).
+- Dragging in the mod discovery carousel now scrubs and coasts only the individual row under the cursor, and moving rows brake to a stop with weighted friction when hovered or selected.
+- Increased card separation in the discovery carousel and made the gaps between cards behave as true empty space (clean unfocus when passing between cards, no dragging or selecting from gaps).
+- The **Launch into save** popover now lists saves oldest-to-newest with the latest (or pinned safety) save pinned at the bottom closest to the cursor, displays each save's local timestamp, and uses a tighter width so long names truncate cleanly.
+
+### Fixed
+- Eliminated the small late rounding jump at the end of discovery carousel thumbnail focus and selection animations while keeping expansion smooth.
+- Save discovery now skips backup `.rws` files (such as `*.orig.<timestamp>.rws` and `*.bak.rws`) in both the launch save menu and the removal safety save picker.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.5...v1.6
+
 ## 1.5 - 2026-12-05
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.5-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.5-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

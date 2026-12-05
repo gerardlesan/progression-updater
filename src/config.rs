@@ -97,9 +97,9 @@ impl AppDirs {
 #[serde(rename_all = "snake_case")]
 pub enum EmptyDeltaView {
     /// Netflix-style ambient carousel of active mods for mod discoverability.
-    #[default]
     Discovery,
     /// Minimal up-to-date status only (no carousel, no preview sidebar).
+    #[default]
     None,
 }
 
@@ -365,12 +365,12 @@ mod tests {
 
         let loaded_default = Config::load(&dirs).unwrap();
         assert_eq!(loaded_default.collection_ids, DEFAULT_COLLECTION_IDS);
-        assert_eq!(loaded_default.empty_delta_view, EmptyDeltaView::Discovery);
+        assert_eq!(loaded_default.empty_delta_view, EmptyDeltaView::None);
 
         let mut cfg = Config::default();
         cfg.collection_ids = vec![123, 456];
         cfg.mods_config_path = Some(PathBuf::from("/tmp/custom/ModsConfig.xml"));
-        cfg.empty_delta_view = EmptyDeltaView::None;
+        cfg.empty_delta_view = EmptyDeltaView::Discovery;
         cfg.save(&dirs).unwrap();
 
         let reloaded = Config::load(&dirs).unwrap();

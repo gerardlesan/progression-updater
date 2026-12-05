@@ -4,7 +4,6 @@
 use super::{ContextMenuState, Modal, PreviewSlot, PreviewState, ProgressionApp};
 use crate::diff::{ModPreviewData, compute_snapshot};
 use crate::local_mods::ModDependency;
-use crate::process_guard::open_external_url;
 use crate::ui::overlays::fuzzy_filter_active_mods;
 use crate::ui::state::{Column, GridKind, Tab, build_rows};
 use gpui_kit::*;
@@ -390,7 +389,7 @@ impl ProgressionApp {
         if let Some(raw_url) = dep.steam_workshop_url.as_deref()
             && let Some(url) = normalize_workshop_url(raw_url)
         {
-            let _ = open_external_url(&url);
+            self.open_workshop_or_external_url(&url, cx);
         }
     }
 
@@ -629,25 +628,50 @@ impl ProgressionApp {
     }
 }
 
-/// Converts Steam protocol URLs (`steam://url/CommunityFilePage/<id>`) into
-/// standard HTTPS Steam Workshop links so `xdg-open` opens them cleanly.
+/// Extracts a numeric Steam Workshop item ID from `steam://` or HTTPS
+/// `steamcommunity.com` Workshop URLs.
+fn extract_workshop_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("steam://url/CommunityFilePage/") {
+        let len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        return (len > 0).then_some(&rest[..len]);
+    }
+    let inner = trimmed.strip_prefix("steam://openurl/").unwrap_or(trimmed);
+    let no_scheme = inner
+        .strip_prefix("https://")
+        .or_else(|| inner.strip_prefix("http://"))?;
+    let host_and_path = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
+    let rest = host_and_path
+        .strip_prefix("steamcommunity.com/sharedfiles/filedetails/")
+        .or_else(|| host_and_path.strip_prefix("steamcommunity.com/workshop/filedetails/"))?;
+    let query = rest.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("id=") {
+            let len = val.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if len > 0 {
+                return Some(&val[..len]);
+            }
+        }
+    }
+    None
+}
+
+/// Converts Steam Workshop URLs (HTTPS or `steam://`) into native
+/// `steam://url/CommunityFilePage/<id>` URIs so they open inside the Steam
+/// client, while keeping other `steam://` or `http(s)://` links intact.
 pub(crate) fn normalize_workshop_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(id_str) = trimmed
-        .strip_prefix("steam://url/CommunityFilePage/")
-        .or_else(|| trimmed.strip_prefix("steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id="))
-    {
-        let digits: String = id_str.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            return Some(format!(
-                "https://steamcommunity.com/sharedfiles/filedetails/?id={digits}"
-            ));
-        }
+    if let Some(id) = extract_workshop_id(trimmed) {
+        return Some(format!("steam://url/CommunityFilePage/{id}"));
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    if trimmed.starts_with("steam://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+    {
         return Some(trimmed.to_string());
     }
     None
@@ -717,12 +741,30 @@ mod tests {
     fn normalizes_steam_protocol_urls() {
         assert_eq!(
             normalize_workshop_url("steam://url/CommunityFilePage/2009463077").as_deref(),
-            Some("https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077")
+            Some("steam://url/CommunityFilePage/2009463077")
+        );
+        assert_eq!(
+            normalize_workshop_url(
+                "steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077"
+            )
+            .as_deref(),
+            Some("steam://url/CommunityFilePage/2009463077")
         );
         assert_eq!(
             normalize_workshop_url("https://steamcommunity.com/sharedfiles/filedetails/?id=123")
                 .as_deref(),
-            Some("https://steamcommunity.com/sharedfiles/filedetails/?id=123")
+            Some("steam://url/CommunityFilePage/123")
+        );
+        assert_eq!(
+            normalize_workshop_url(
+                "http://www.steamcommunity.com/workshop/filedetails/?searchtext=foo&id=456#top"
+            )
+            .as_deref(),
+            Some("steam://url/CommunityFilePage/456")
+        );
+        assert_eq!(
+            normalize_workshop_url("https://github.com/example/mod").as_deref(),
+            Some("https://github.com/example/mod")
         );
         assert_eq!(normalize_workshop_url("not-a-url"), None);
     }

@@ -441,6 +441,7 @@ impl DiscoveryCarousel {
     ) {
         let p = palette();
         let f = r.focus;
+        let s = r.select;
         let bounds = Bounds::new(
             point(self.origin.x + px(r.x), self.origin.y + px(r.y)),
             size(px(r.w), px(r.h)),
@@ -452,9 +453,10 @@ impl DiscoveryCarousel {
         let radius = px(CARD_RADIUS);
         let inner_radius = px(CARD_RADIUS - 1.0);
 
-        // Lift: a soft drop shadow plus a cool silver halo, both scaled by focus.
+        // Lift: a soft drop shadow plus a cool silver halo, both scaled by focus
+        // and smoothly boosted on selection.
         if f > 0.01 {
-            let halo = if r.selected { 0.36 } else { 0.2 };
+            let halo = 0.2 + 0.16 * s;
             window.paint_drop_shadows(
                 bounds,
                 Corners::all(radius),
@@ -470,7 +472,7 @@ impl DiscoveryCarousel {
                         color: hsla(215. / 360., 0.25, 0.92, halo * f),
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(16.),
-                        spread_radius: px(if r.selected { 2. } else { 1. }),
+                        spread_radius: px(1. + s),
                         inset: false,
                     },
                 ],
@@ -567,11 +569,11 @@ impl DiscoveryCarousel {
         }
 
         // Border, warming from the plain hairline to silver.
-        let silver = if r.selected {
-            hsla(215. / 360., 0.22, 0.96, 0.95)
-        } else {
-            hsla(215. / 360., 0.16, 0.88, 0.8)
-        };
+        let silver = mix(
+            hsla(215. / 360., 0.16, 0.88, 0.8),
+            hsla(215. / 360., 0.22, 0.96, 0.95),
+            s,
+        );
         window.paint_quad(quad(
             bounds,
             radius,
@@ -582,8 +584,11 @@ impl DiscoveryCarousel {
         ));
 
         // Everything but the selected card darkens while one is selected.
-        if !r.selected && dim > 0.003 {
-            window.paint_quad(fill(bounds, hsla(0., 0., 0.02, 0.52 * dim)).corner_radii(radius));
+        let dim_amount = dim * (1.0 - s);
+        if dim_amount > 0.003 {
+            window.paint_quad(
+                fill(bounds, hsla(0., 0., 0.02, 0.52 * dim_amount)).corner_radii(radius),
+            );
         }
     }
 

@@ -33,7 +33,22 @@ pub struct SaveScanOutput {
     pub class_hits: HashMap<String, usize>,
 }
 
-/// Lists all `.rws` save files in `saves_dir`, newest-modified first.
+/// Returns `true` for backup `.rws` files left behind by save-cleaning or
+/// recovery tools (e.g. `Colony.orig.20260825_222945.rws`, `Colony.bak.rws`).
+fn is_backup_save_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower.contains(".orig.")
+        || lower.ends_with(".orig")
+        || lower.contains(".bak.")
+        || lower.ends_with(".bak")
+        || lower.contains(".backup.")
+        || lower.ends_with(".backup")
+        || lower.contains(".old.")
+        || lower.ends_with(".old")
+}
+
+/// Lists all `.rws` save files in `saves_dir`, newest-modified first, skipping
+/// backup files such as `*.orig.*.rws` or `*.bak.rws`.
 pub fn discover_saves(saves_dir: &Path) -> Vec<SaveFileInfo> {
     let Ok(rd) = fs::read_dir(saves_dir) else {
         return Vec::new();
@@ -55,6 +70,9 @@ pub fn discover_saves(saves_dir: &Path) -> Vec<SaveFileInfo> {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&file_name)
                 .to_string();
+            if is_backup_save_stem(&display_name) {
+                return None;
+            }
             let meta = entry.metadata().ok()?;
             let modified_unix = meta
                 .modified()
@@ -290,5 +308,17 @@ mod tests {
         assert_eq!(out.def_hits.get("HaulingUrgent"), Some(&1));
         assert_eq!(out.def_hits.get("UnusedDef"), None);
         assert_eq!(out.class_hits.get("AllowTool.Settings.WorldSettings"), Some(&1));
+    }
+
+    #[test]
+    fn skips_backup_save_stems() {
+        assert!(is_backup_save_stem("Starforgers.orig.20260825_222945"));
+        assert!(is_backup_save_stem("Colony.ORIG"));
+        assert!(is_backup_save_stem("Colony.bak.1"));
+        assert!(is_backup_save_stem("Colony.backup"));
+        assert!(is_backup_save_stem("Colony.old"));
+        assert!(!is_backup_save_stem("Starforgers"));
+        assert!(!is_backup_save_stem("Autosave-5"));
+        assert!(!is_backup_save_stem("original colony"));
     }
 }

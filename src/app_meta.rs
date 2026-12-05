@@ -1,6 +1,6 @@
 pub const APP_NAME: &str = "Progression Updater";
 pub const APP_SLUG: &str = "progressionupdt";
-pub const APP_VERSION: &str = "1.6";
+pub const APP_VERSION: &str = "1.7";
 pub const RIMWORLD_APP_ID: u32 = 294100;
 
 pub const DEFAULT_COLLECTION_IDS: &[u64] = &[3521297585, 3521319712, 3637541646];

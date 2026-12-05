@@ -4,210 +4,151 @@
 
 # Progression: Updater
 
-**Keep RimWorld's Progression modpack in sync in place — without redownloading your mod list, breaking your save, or losing personal mods.**
+Updates RimWorld's Progression modpack in place, so you don't have to resubscribe to the whole collection or lose the mods you added yourself.
 
 [![Release](https://img.shields.io/github/v/release/gerardlesan/progression-updater?style=flat-square&label=Release&color=6e7681)](https://github.com/gerardlesan/progression-updater/releases)
 [![Linux](https://img.shields.io/badge/Linux-AppImage%20%7C%20tar.gz-FCC624?style=flat-square&logo=linux&logoColor=black)](https://github.com/gerardlesan/progression-updater/releases)
 [![Windows](https://img.shields.io/badge/Windows-Installer-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/gerardlesan/progression-updater/releases)
-[![Rust + GPUI](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](LICENSE)
 
-[Install](#installation) · [Highlights](#highlights) · [Views](#views) · [Removal Safety](#removal-safety) · [Shortcuts](#shortcuts--controls) · [Paths](#paths--cli)
-
-<br>
-
-<img src="assets/screenshots/delta.png" width="860" alt="Progression Updater Delta tab simulating a 14-mod update with pending additions, 4-tier removal safety ratings checked against Starlance.rws, selected download size, and the Removal safety preview card">
-
-<sub><em>Simulated pack update in <strong>Delta</strong> — additions and removals side by side, 4-tier removal safety checked against <code>Starlance.rws</code>, download totals, and concrete save-entity evidence in the preview pane.</em></sub>
+<img src="assets/screenshots/delta.png" width="860" alt="Delta tab with pending additions and removals, each removal rated for save safety, and the preview pane explaining one rating">
 
 </div>
 
----
+## What it does
 
-## Highlights
+When the Progression collections on the Steam Workshop change, the app shows how they differ from your mod list: the mods the pack added and the mods it dropped. You choose which changes to apply. It then subscribes and unsubscribes through Steam, updates `ModsConfig.xml`, and puts new mods in the right spot in your load order.
 
-<table>
-<tr>
-<td width="50%" valign="top">
+- It follows the Progression collections, sub-collections included. You can change which collections it follows in **Settings**.
+- Your own mods are left alone. A mod only shows up as a removal if the pack dropped it. Mods that are unlisted on the Workshop but still in the collection are kept.
+- New and re-enabled mods are placed using the same `About.xml` rules RimWorld uses: dependencies, `loadAfter` and `loadBefore`.
+- `ModsConfig.xml` is backed up before every change. The two newest backups are kept.
+- If some downloads fail, only the mods that worked are written. The rest stay checked so you can try again.
+- Every update is recorded. You can roll back a whole update or single mods later, which re-downloads Workshop mods that were removed.
+- Optionally, a small helper mod lets **Launch RimWorld** start straight into a save you pick, without Dev Mode.
 
-**Live Workshop Diff**
-Compares the Progression Steam Workshop collections (including nested sub-collections, configurable in **Settings**) against your active mods. Unlisted pack items stay protected from false removals, and missing-on-disk entries are flagged cleanly.
+## Is it safe to remove mid-save?
 
-</td>
-<td width="50%" valign="top">
+Each pending removal is checked against the save you're playing. Pick a `.rws` file in the toolbar, or choose **Static only** if you're starting a new colony. The check looks at which active mods depend on it, its XML and code, what your save actually contains, and any notes from the mod author.
 
-**4-Layer Removal Safety**
-Rates every pending or hidden removal (`Safe` → `Unsafe`) using reverse `About.xml` and `.NET` dependency checks, active-version XML/CIL scanning, live `.rws` save cross-referencing, and author notes.
+Every removal gets one of four ratings:
 
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+- **Safe**: only Harmony patches or mod settings. Nothing in your save depends on it.
+- **Likely safe**: you may see a one-time cleanup or a few warnings on the first load.
+- **Risky**: your save references some of its defs, or it adds world or map components. Expect side effects.
+- **Unsafe**: another active mod needs it, or your save contains its items, buildings, hediffs or classes. Removing it will probably break the save.
 
-**Safe In-Place Steam Sync**
-Pipelined subscribe/unsubscribe via RimWorld's local Steamworks library (`libsteam_api.so` / `steam_api64.dll`) with live progress, atomic per-mod commits, rotating `ModsConfig.xml` backups, and native RimWorld load-order insertion.
+The preview pane shows what each rating is based on.
 
-</td>
-<td width="50%" valign="top">
+## Tabs and windows
 
-**Full Control & Rollback**
-Hide changes you want skipped, disable mods without re-triggering additions, fuzzy-search 1,500+ active mods, undo/redo edits, and roll back entire update blocks or individual mods — even re-downloading deleted Workshop mods.
+### Delta
 
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+The screenshot at the top. Pending additions and removals: check the ones you want and press **Apply**.
 
-**Launch Directly Into a Save**
-Opt into the tiny local helper mod (`ProgressionUpdaterAutoload`) from **Settings** to add a save-picker popover to **Launch RimWorld** — boot straight into any `.rws` colony without enabling Dev Mode.
+### Hidden
 
-</td>
-<td width="50%" valign="top">
+<img src="assets/screenshots/hidden.png" width="860" alt="Hidden tab with set-aside additions and kept removals">
 
-**Native Speed, Zero Idle CPU**
-Written in Rust with GPUI: parallel local scans, gzip-compressed metadata caching, on-demand previews, and a dark metallic interface built for 1,500+ mod lists on both Linux and Windows.
+Changes you've set aside, like a big soundtrack you don't want, or a removal you'd rather not make. They stay out of **Apply**. Removals here still get safety ratings, and you can move them back to Delta at any time.
 
-</td>
-</tr>
-</table>
+### Disabled
 
----
+<img src="assets/screenshots/disabled.png" width="860" alt="Disabled tab listing installed mods that are not active">
 
-## Views
+Installed mods that aren't active. Disabling a pack mod keeps it on disk, so it won't come back as an addition. You can re-enable it, and it goes back into the load order on its own, or delete it.
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<img src="assets/screenshots/hidden.png" alt="Hidden tab showing set-aside additions and kept removals with live removal safety analysis">
-<br>
-<strong>Hidden</strong> — Set aside additions (like large soundtracks) or personal removals so they stay out of <em>Apply</em>. Still-active removals keep live save-safety checks and can be restored to Delta anytime.
-</td>
-<td width="50%" valign="top">
-<img src="assets/screenshots/disabled.png" alt="Disabled tab listing installed inactive mods with Pack badges, metadata, and clickable dependencies">
-<br>
-<strong>Disabled</strong> — Installed mods inactive in <code>ModsConfig.xml</code>. Disabling a pack mod keeps it on disk so it is never re-offered as an addition; re-enable with automatic load-order placement or delete permanently.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<img src="assets/screenshots/entire-list.png" alt="Entire List modal with instant fuzzy search across active mods in load order">
-<br>
-<strong>Entire List (<code>Ctrl+F</code>)</strong> — Instant fuzzy search across your full active load order with Core/DLC protection, Pack badges, missing-on-disk indicators, clickable dependency pills, and Back/Forward history.
-</td>
-<td width="50%" valign="top">
-<img src="assets/screenshots/recent.png" alt="Recent Additions and Removals modal showing timestamped update blocks with rollback selection">
-<br>
-<strong>Recent &amp; Rollback (<code>Ctrl+E</code>)</strong> — Every Apply and rollback is grouped into a timestamped block. Select a whole block or cherry-pick individual mods to invert the Steam and <code>ModsConfig.xml</code> change.
-</td>
-</tr>
-</table>
+### Entire List (`Ctrl+F`)
 
-<div align="center">
+<img src="assets/screenshots/entire-list.png" width="860" alt="Entire List window with fuzzy search over the active load order">
 
-<img src="assets/screenshots/discovery.png" width="860" alt="Mod Discovery Carousel shown when Delta is empty, with a focused active mod card and preview pane">
+Fuzzy search over your whole active load order, with clickable dependencies and back and forward history.
 
-<sub><em><strong>Mod Discovery Carousel</strong> (opt-in via <strong>Settings → When Delta is empty</strong>) — browse your active modpack in smooth alternating rows with hover-to-pause, click-to-focus, per-row drag scrubbing, and one-click <strong>Open in Entire List</strong>.</em></sub>
+### Recent (`Ctrl+E`)
 
-</div>
+<img src="assets/screenshots/recent.png" width="860" alt="Recent window with past updates grouped by time">
 
----
+Every update and rollback, grouped by when it happened. Select a whole update or single mods to undo them.
 
-## Removal Safety
+### Discovery
 
-Every removal in **Delta** and **Hidden** is evaluated locally against your chosen save file (pick any `.rws` save from the toolbar, or switch to **Static only** when starting a fresh colony):
+<img src="assets/screenshots/discovery.png" width="860" alt="Discovery carousel showing active mods in scrolling rows">
 
-| Tier | Meaning | Typical Evidence |
-| --- | --- | --- |
-| **Safe** | Clean to remove mid-save | Runtime / Harmony patches or `ModSettings` only — no save-breaking classes or persistent Defs |
-| **Likely Safe** | Minor cleanup on first load | Soft `.NET` compatibility references or one-time auto-cleaned `GameComponent` / load warnings |
-| **Risky** | Noticeable mid-save side effects | Transient Def references in your `.rws` save, custom world/map components, or author cautions |
-| **Unsafe** | Likely breaks save or load order | Required by staying active mods, active placed entities/hediffs/items, or saved C# entity classes in `.rws` |
+When Delta is empty, it can show your active mods in a scrolling carousel instead (**Settings → When Delta is empty**). Hover a row to stop it, drag it to scrub through, and click a card to see that mod.
 
----
+## Install
 
-## Installation
-
-### Linux — Quick Install
+### Linux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh
 ```
 
-Fetches the latest release and installs the binary, icons, and `.desktop` launcher into `~/.local/`. Re-run anytime to update.
+This downloads the latest release and installs the app, its icon and a launcher entry under `~/.local/`. Run it again to update.
 
-### Downloads
+You can also download one of these from [Releases](https://github.com/gerardlesan/progression-updater/releases):
 
-Grab the latest release from the [**Releases**](https://github.com/gerardlesan/progression-updater/releases) page:
+- `ProgressionUpdater-x86_64.AppImage` runs on any distro with glibc 2.35 or newer. Make it executable and run it. On NixOS, use `appimage-run`.
+- `progressionupdt-<version>-linux-x86_64.tar.gz`: extract it and run `./install.sh`.
 
-| Platform | Package | Notes |
-| --- | --- | --- |
-| **Linux** | `ProgressionUpdater-x86_64.AppImage` | Universal glibc 2.35+ AppImage; `chmod +x` and run (integrates with AppImageLauncher, works on Arch, Debian, Ubuntu, Fedora, Gentoo, NixOS via `appimage-run`) |
-| **Linux** | `progressionupdt-<ver>-linux-x86_64.tar.gz` | Portable archive — extract and run `./install.sh` |
-| **Windows** | `progressionupdt-<ver>-windows-x86_64-setup.exe` | Per-user installer (no admin rights required) with Start menu entry; re-run to update |
+### Windows
 
-> [!NOTE]
-> **Requirements:** Steam must be running to **Apply** or **Roll back** Workshop changes, and RimWorld / RimSort must be closed before editing `ModsConfig.xml`. Live status indicators in the header warn automatically if anything is blocking.
+Download `progressionupdt-<version>-windows-x86_64-setup.exe` from [Releases](https://github.com/gerardlesan/progression-updater/releases) and run it. It installs for your user only, so no admin rights are needed, and adds a Start menu entry. Run a newer installer to update.
 
-<details>
-<summary><strong>Building from source</strong></summary>
+### Before you apply
+
+- Steam has to be running to apply or roll back.
+- RimWorld and RimSort have to be closed, because the app edits `ModsConfig.xml`.
+
+The header tells you when one of these is in the way.
+
+### Build from source
 
 ```bash
 cargo build --release
 ```
 
-- **Linux local install:** `./install.sh` (reuses `target/release/progressionupdt` and installs into `~/.local/`)
-- **Linux release artifacts:** `./package-appimage.sh` → AppImage + `.tar.gz`
-- **Windows installer:** `.\package.ps1` (Rust MSVC + Inno Setup 6) → `.exe` setup
+- Linux: `./install.sh` installs that build under `~/.local/`.
+- Linux packages: `./package-appimage.sh` makes the AppImage and the `.tar.gz`.
+- Windows: `.\package.ps1` makes the installer. It needs Rust with MSVC and Inno Setup 6.
 
-</details>
+## Keyboard and mouse
 
----
+- `Ctrl+1`, `Ctrl+2`, `Ctrl+3`: Delta, Hidden, Disabled
+- `Ctrl+F`: Entire List
+- `Ctrl+E`: Recent
+- `Ctrl+A`: select or deselect all visible rows
+- `Ctrl+Z` and `Ctrl+Y`: undo and redo hiding, unhiding, disabling and re-enabling
+- `F5` or `Ctrl+R`: refresh from Steam
+- `Up`, `Down` and `Space`: move through rows and check them
+- `Alt+Left` and `Alt+Right`, or the mouse's back and forward buttons: preview history
+- Drag across checkboxes or `Shift+Click` to select a range.
+- Drag rows onto a tab: Delta rows dropped on Hidden are hidden, Hidden rows dropped on Delta come back.
+- Right-click a row for the rest: apply, hide, disable, delete from disk, open in Steam, open its folder, copy IDs.
 
-## Shortcuts & Controls
+## Where things are kept
 
-| Input | Action |
-| --- | --- |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch between **Delta**, **Hidden**, and **Disabled** |
-| `Ctrl+F` / `Ctrl+E` | Open **Entire List** / **Recent & Rollback** |
-| `Ctrl+A` | Select or deselect all visible rows |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo hide, unhide, disable, and re-enable |
-| `F5` / `Ctrl+R` | Refresh collections and local state from Steam |
-| `Up` / `Down` / `Space` | Navigate rows in the grid and toggle selection |
-| `Alt+Left` / `Alt+Right` | Navigate preview Back / Forward history (mouse back/forward buttons also work) |
-| Drag checkboxes / `Shift+Click` / Double-click | Paint-select ranges or toggle rows quickly |
-| Drag rows onto tabs | Drop Delta rows on **Hidden** to hide, or Hidden rows on **Delta** to restore |
-| Right-click any row | Apply, Hide/Unhide, Disable/Re-enable, Delete from disk, Open in Steam, Open folder, or Copy IDs |
+On Linux:
 
----
+- Settings: `~/.config/progressionupdt/`
+- Hidden mods, history and backups: `~/.local/share/progressionupdt/`
+- Cache: `~/.cache/progressionupdt/`
+- RimWorld's `ModsConfig.xml` and saves: `~/.config/unity3d/Ludeon Studios/…`
 
-## Paths & CLI
+On Windows:
 
-<details>
-<summary><strong>Configuration, state, cache &amp; read-only CLI check</strong></summary>
+- Settings: `%APPDATA%\progressionupdt\`
+- Hidden mods, history, backups and cache: `%LOCALAPPDATA%\progressionupdt\`
+- RimWorld's `ModsConfig.xml` and saves: `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\…`
 
-### Data paths
-
-| Data | Linux | Windows |
-| --- | --- | --- |
-| Settings (`config.json`) | `~/.config/progressionupdt/` | `%APPDATA%\progressionupdt\` |
-| Hidden mods, history, `ModsConfig.xml` backups | `~/.local/share/progressionupdt/` | `%LOCALAPPDATA%\progressionupdt\` |
-| Gzipped metadata &amp; thumbnails cache | `~/.cache/progressionupdt/` | `%LOCALAPPDATA%\progressionupdt\` |
-| RimWorld `ModsConfig.xml` &amp; `Saves/` | `~/.config/unity3d/Ludeon Studios/…` | `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\…` |
-
-### Read-only CLI check
-
-Print the live collection diff, active/disabled/hidden counts, and removal safety ratings to the terminal without modifying anything:
+To print the differences and safety ratings in a terminal without changing anything:
 
 ```bash
 progressionupdt --check
 ```
 
-</details>
+## License
 
----
+MIT, see [LICENSE](LICENSE). Bug reports and pull requests are welcome.
 
-## Maintenance & License
-
-Progression Updater is actively maintained for ongoing RimWorld updates, Progression collection changes, Steam updates, and Linux/Windows releases. Bug reports and pull requests are welcome.
-
-<sub>Progression Updater is an unofficial community tool and is not affiliated with, endorsed by, or sponsored by Ferny, the Progression Modpack, Ludeon Studios, or Valve / Steam. Licensed under the <a href="LICENSE">MIT License</a>.</sub>
+This is an unofficial tool, not affiliated with Ferny, the Progression modpack, Ludeon Studios or Valve.

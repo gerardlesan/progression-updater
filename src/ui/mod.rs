@@ -9,11 +9,13 @@
 //! - `widgets`: small shared primitives (icon buttons, checkboxes)
 //! - `header`: brand, the Delta / Hidden / Disabled tab selector, status and tools
 //! - `grid`: the column grid with sorting, drag selection and drag and drop
+//! - `discovery`: ambient Netflix-style mod discovery carousel when Delta is empty
 //! - `preview`: the mod preview pane
 //! - `footer`: Entire List, Apply (progress and sparks), Recent, Launch RimWorld
 //! - `overlays`: modal shell, Entire List, Recent Additions/Removals, Settings, toasts
 
 mod app;
+mod discovery;
 mod footer;
 mod grid;
 mod header;

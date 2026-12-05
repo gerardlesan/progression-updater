@@ -2,8 +2,10 @@
 //! Workshop description of the hovered or pinned mod.
 
 mod bbcode;
+mod pane;
 
 pub use bbcode::{BbBlock, parse_bbcode};
+pub(crate) use pane::PreviewPane;
 
 use crate::diff::ModPreviewData;
 use crate::process_guard::open_external_url;
@@ -113,7 +115,11 @@ impl ProgressionApp {
             .border_l_1()
             .border_color(p.border_subtle);
         let Some(data) = state.shown.as_ref() else {
-            return pane.child(render_empty()).into_any_element();
+            let has_rows = match slot {
+                PreviewSlot::Main => !self.grids.get(self.tab.grid()).order.is_empty(),
+                PreviewSlot::Entire => !self.grids.get(crate::ui::state::GridKind::Entire).order.is_empty(),
+            };
+            return pane.child(render_empty(has_rows)).into_any_element();
         };
         let loading = data
             .workshop_id
@@ -130,7 +136,11 @@ impl ProgressionApp {
             .overflow_y_scroll()
             .p_4()
             .gap_4()
-            .child(render_banner(data, loading, self.preview_image_cache.clone()))
+            .child(render_banner(
+                self.banner_image(data),
+                loading,
+                self.preview_image_cache.clone(),
+            ))
             .child(self.render_title_row(slot, data, cx))
             .children(render_safety_card(data.safety.as_deref()))
             .children(render_warnings(data))
@@ -206,6 +216,45 @@ impl ProgressionApp {
             })
         });
 
+        let open_entire = (slot == PreviewSlot::Main
+            && self
+                .snapshot
+                .active
+                .iter()
+                .any(|a| a.preview_key == data.key))
+        .then(|| {
+            let key = data.key.clone();
+            h_flex()
+                .id(ElementId::Name(format!("preview-open-entire-{}", data.key).into()))
+                .mt_1()
+                .h(px(28.))
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .self_start()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface_raised)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_muted)
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(p.surface_hover)
+                        .border_color(p.border_strong)
+                        .text_color(p.text)
+                })
+                .child(metal(icon::LIST, px(12.)).opacity(0.85))
+                .child("Open in Entire List")
+                .tooltip(|window, cx| {
+                    Tooltip::new("Locate this mod in the Entire List").build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_mod_in_entire_list(&key, window, cx);
+                }))
+        });
+
         v_flex()
             .gap_1p5()
             .child(
@@ -236,6 +285,7 @@ impl ProgressionApp {
                     .child(div().text_color(p.text_subtle).child("·"))
                     .child(data.source_label.clone()),
             )
+            .children(open_entire)
     }
 
     fn render_dependencies(
@@ -316,8 +366,23 @@ impl ProgressionApp {
     }
 }
 
-fn render_empty() -> impl IntoElement {
+fn render_empty(has_rows: bool) -> impl IntoElement {
     let p = palette();
+    if !has_rows {
+        return v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_6()
+            .child(metal(icon::SPARKLES, px(24.)).opacity(0.45))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_subtle)
+                    .child("Nothing to preview"),
+            );
+    }
     v_flex()
         .flex_1()
         .items_center()
@@ -341,8 +406,51 @@ fn render_empty() -> impl IntoElement {
         )
 }
 
+/// Where the banner artwork comes from right now.
+pub(crate) enum BannerImage {
+    /// No artwork for this mod.
+    None,
+    /// A mid-size copy is being made; the frame stays empty for those few ms.
+    Pending,
+    Ready(std::path::PathBuf),
+}
+
+/// State of one banner copy, keyed by the source image path.
+pub(crate) enum BannerThumb {
+    Pending,
+    Ready(std::path::PathBuf),
+}
+
+impl ProgressionApp {
+    /// Resolves the banner to a copy no larger than 768×432, queuing one when
+    /// needed, so a full-size `Preview.png` never becomes a GPU texture here.
+    fn banner_image(&self, data: &ModPreviewData) -> BannerImage {
+        let Some(src) = data.preview_image_path.as_ref() else {
+            return BannerImage::None;
+        };
+        let mut map = self.banner_thumbs.borrow_mut();
+        match map.get(src) {
+            Some(BannerThumb::Ready(path)) => BannerImage::Ready(path.clone()),
+            Some(BannerThumb::Pending) => BannerImage::Pending,
+            None => {
+                let job = crate::ui::discovery::CarouselThumbJob {
+                    target: crate::ui::discovery::ThumbTarget::Banner(src.clone()),
+                    source_path: src.clone(),
+                    cache_dir: self.dirs.banner_thumbs_dir.clone(),
+                };
+                if self.carousel_thumb_tx.try_send(job).is_ok() {
+                    map.insert(src.clone(), BannerThumb::Pending);
+                    BannerImage::Pending
+                } else {
+                    BannerImage::Ready(src.clone())
+                }
+            }
+        }
+    }
+}
+
 fn render_banner(
-    data: &ModPreviewData,
+    image: BannerImage,
     loading: bool,
     banner_cache: Entity<PreviewImageCache>,
 ) -> AnyElement {
@@ -356,15 +464,21 @@ fn render_banner(
         .border_1()
         .border_color(p.border)
         .bg(p.surface_raised);
-    match &data.preview_image_path {
-        Some(path) => frame
+    match image {
+        BannerImage::Pending => frame.into_any_element(),
+        BannerImage::Ready(path) => frame
             .child(
                 image_cache(banner_cache)
                     .size_full()
-                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover)),
+                    .child(
+                        img(path)
+                            .size_full()
+                            .rounded(px(9.))
+                            .object_fit(ObjectFit::Cover),
+                    ),
             )
             .into_any_element(),
-        None => {
+        BannerImage::None => {
             let placeholder = frame
                 .flex()
                 .flex_col()

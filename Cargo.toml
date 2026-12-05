@@ -1,6 +1,6 @@
 [package]
 name = "progressionupdt"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "MIT"
 description = "RimWorld Progression Steam Workshop modpack updater"
@@ -12,8 +12,8 @@ async-channel = "2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 flate2 = "1"
-# Same version GPUI uses; decodes the window icon.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Same version GPUI uses; decodes the window icon and compresses discovery carousel thumbnails.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libloading = "0.8"
 nucleo-matcher = "0.3"
 quick-xml = "0.37"

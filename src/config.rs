@@ -11,6 +11,9 @@ pub struct AppDirs {
     pub backups_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub thumbnails_dir: PathBuf,
+    pub carousel_thumbs_dir: PathBuf,
+    /// Mid-size copies of large preview images for the preview pane banner.
+    pub banner_thumbs_dir: PathBuf,
 }
 
 impl AppDirs {
@@ -24,6 +27,8 @@ impl AppDirs {
         let backups_dir = data_dir.join("backups");
         let cache_dir = cache_base.join(APP_SLUG);
         let thumbnails_dir = cache_dir.join("thumbnails");
+        let carousel_thumbs_dir = cache_dir.join("carousel_thumbs");
+        let banner_thumbs_dir = cache_dir.join("preview_banners");
 
         Ok(Self {
             config_dir,
@@ -31,6 +36,8 @@ impl AppDirs {
             backups_dir,
             cache_dir,
             thumbnails_dir,
+            carousel_thumbs_dir,
+            banner_thumbs_dir,
         })
     }
 
@@ -40,12 +47,16 @@ impl AppDirs {
         let backups_dir = data_dir.join("backups");
         let cache_dir = root.join("cache");
         let thumbnails_dir = cache_dir.join("thumbnails");
+        let carousel_thumbs_dir = cache_dir.join("carousel_thumbs");
+        let banner_thumbs_dir = cache_dir.join("preview_banners");
         Self {
             config_dir,
             data_dir,
             backups_dir,
             cache_dir,
             thumbnails_dir,
+            carousel_thumbs_dir,
+            banner_thumbs_dir,
         }
     }
 
@@ -55,6 +66,8 @@ impl AppDirs {
         fs::create_dir_all(&self.backups_dir)?;
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.thumbnails_dir)?;
+        fs::create_dir_all(&self.carousel_thumbs_dir)?;
+        fs::create_dir_all(&self.banner_thumbs_dir)?;
         Ok(())
     }
 
@@ -79,6 +92,35 @@ impl AppDirs {
     }
 }
 
+/// What the main workspace shows in Delta when no additions or removals are pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyDeltaView {
+    /// Netflix-style ambient carousel of active mods for mod discoverability.
+    #[default]
+    Discovery,
+    /// Minimal up-to-date status only (no carousel, no preview sidebar).
+    None,
+}
+
+impl EmptyDeltaView {
+    pub const ALL: [Self; 2] = [Self::Discovery, Self::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Discovery => "Mod discovery carousel",
+            Self::None => "None",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Discovery => "Ambient drifting thumbnails of your active mods",
+            Self::None => "Minimal no-delta view only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
     #[serde(default = "default_collection_ids")]
@@ -99,6 +141,9 @@ pub struct Config {
     /// `Some("")` = static-only mode, `Some(file_name)` = specific save).
     #[serde(default)]
     pub safety_save: Option<String>,
+    /// What to display in the Delta view when there are no pending changes.
+    #[serde(default)]
+    pub empty_delta_view: EmptyDeltaView,
 }
 
 fn default_collection_ids() -> Vec<u64> {
@@ -116,6 +161,7 @@ impl Default for Config {
             steam_api_so_path: None,
             steam_bin: None,
             safety_save: None,
+            empty_delta_view: EmptyDeltaView::default(),
         }
     }
 }
@@ -319,10 +365,12 @@ mod tests {
 
         let loaded_default = Config::load(&dirs).unwrap();
         assert_eq!(loaded_default.collection_ids, DEFAULT_COLLECTION_IDS);
+        assert_eq!(loaded_default.empty_delta_view, EmptyDeltaView::Discovery);
 
         let mut cfg = Config::default();
         cfg.collection_ids = vec![123, 456];
         cfg.mods_config_path = Some(PathBuf::from("/tmp/custom/ModsConfig.xml"));
+        cfg.empty_delta_view = EmptyDeltaView::None;
         cfg.save(&dirs).unwrap();
 
         let reloaded = Config::load(&dirs).unwrap();

@@ -3,9 +3,11 @@
 
 use super::{Modal, ProgressionApp};
 use crate::app_meta::is_protected_package_id;
+use crate::autoload_mod;
+use crate::local_mods::{ModSource, parse_mod_folder};
 use crate::mods_config::ModsConfig;
 use crate::process_guard::launch_rimworld;
-use crate::safety::SaveSelection;
+use crate::safety::{SaveSelection, discover_saves};
 use crate::state_store::HiddenEntry;
 use crate::sync::{
     DeleteTarget, SyncActionItem, disable_mods_in_config, reenable_mods_in_config,
@@ -49,7 +51,7 @@ impl ProgressionApp {
             GridKind::Disabled => UndoOp::Enable(keys),
             GridKind::Entire => UndoOp::Disable(keys),
         };
-        match self.run_op(&op) {
+        match self.run_op(&op, cx) {
             Ok(()) => {
                 self.show_toast_and_wake(op.summary(), Tone::Success, true, cx);
                 self.undo.record(op);
@@ -65,7 +67,7 @@ impl ProgressionApp {
             return;
         };
         let inverse = op.inverse();
-        match self.run_op(&inverse) {
+        match self.run_op(&inverse, cx) {
             Ok(()) => {
                 self.show_toast_and_wake(format!("Undone: {}", op.summary()), Tone::Info, false, cx);
                 self.undo.undone(op);
@@ -83,7 +85,7 @@ impl ProgressionApp {
         let Some(op) = self.undo.take_redo() else {
             return;
         };
-        match self.run_op(&op) {
+        match self.run_op(&op, cx) {
             Ok(()) => {
                 self.show_toast_and_wake(format!("Redone: {}", op.summary()), Tone::Info, false, cx);
                 self.undo.redone(op);
@@ -114,7 +116,7 @@ impl ProgressionApp {
 
     /// Runs one operation against the stores, then rebuilds and flashes the
     /// affected rows wherever they now appear.
-    fn run_op(&mut self, op: &UndoOp) -> Result<(), String> {
+    fn run_op(&mut self, op: &UndoOp, cx: &mut Context<Self>) -> Result<(), String> {
         if self.is_syncing() {
             return Err("Wait for the running sync to finish".into());
         }
@@ -162,6 +164,7 @@ impl ProgressionApp {
             }
         };
         self.rebuild_snapshot();
+        self.sync_discovery_pool(cx);
         self.fx.flash(keys.iter().map(String::as_str));
         Ok(())
     }
@@ -218,7 +221,7 @@ impl ProgressionApp {
             return;
         }
         let op = UndoOp::Disable(packages);
-        match self.run_op(&op) {
+        match self.run_op(&op, cx) {
             Ok(()) => {
                 self.show_toast_and_wake(op.summary(), Tone::Success, true, cx);
                 self.undo.record(op);
@@ -335,9 +338,141 @@ impl ProgressionApp {
     }
 
     pub(crate) fn launch_game(&mut self, cx: &mut Context<Self>) {
+        self.launch_save_menu_open = false;
+        autoload_mod::clear_launch_save(&self.paths);
         match launch_rimworld(&self.paths.steam_bin) {
             Ok(()) => self.show_toast_and_wake("Launching RimWorld through Steam", Tone::Info, false, cx),
             Err(e) => self.show_toast_and_wake(format!("Could not launch RimWorld: {e}"), Tone::Error, false, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn launch_game_into_save(&mut self, save_display_name: String, cx: &mut Context<Self>) {
+        self.launch_save_menu_open = false;
+        if self.is_syncing() || self.guard_status.rimworld_running {
+            cx.notify();
+            return;
+        }
+        if let Err(e) = autoload_mod::set_launch_save(&self.paths, &save_display_name) {
+            self.show_toast_and_wake(
+                format!("Could not prepare save autoload: {e}"),
+                Tone::Error,
+                false,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        match launch_rimworld(&self.paths.steam_bin) {
+            Ok(()) => self.show_toast_and_wake(
+                format!("Launching RimWorld into {save_display_name}"),
+                Tone::Info,
+                false,
+                cx,
+            ),
+            Err(e) => {
+                autoload_mod::clear_launch_save(&self.paths);
+                self.show_toast_and_wake(
+                    format!("Could not launch RimWorld: {e}"),
+                    Tone::Error,
+                    false,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_launch_save_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.autoload_mod_installed() || self.is_syncing() || self.guard_status.rimworld_running {
+            return;
+        }
+        self.context_menu = None;
+        self.save_picker_pos = None;
+        if self.launch_save_menu_open {
+            self.launch_save_menu_open = false;
+        } else {
+            self.safety_saves = discover_saves(&self.paths.saves_dir);
+            self.launch_save_menu_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn install_autoload_mod(&mut self, cx: &mut Context<Self>) {
+        if self.is_syncing() {
+            self.show_toast_and_wake("Wait for the running sync to finish", Tone::Error, false, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.guard_status.block_reason_for_config() {
+            self.show_toast_and_wake(reason, Tone::Error, false, cx);
+            cx.notify();
+            return;
+        }
+        match autoload_mod::install(&self.paths, &self.dirs, &self.local_index) {
+            Ok(()) => {
+                if let Some(info) =
+                    parse_mod_folder(&autoload_mod::mod_dir(&self.paths), ModSource::Local, None)
+                {
+                    self.local_index
+                        .by_package_id
+                        .insert(info.package_id.clone(), std::sync::Arc::new(info));
+                }
+                self.reload_mods_config();
+                self.rebuild_snapshot();
+                self.show_toast_and_wake(
+                    "Installed Save Autoload helper mod",
+                    Tone::Success,
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.show_toast_and_wake(
+                    format!("Could not install helper mod: {e:#}"),
+                    Tone::Error,
+                    false,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn uninstall_autoload_mod(&mut self, cx: &mut Context<Self>) {
+        if self.is_syncing() {
+            self.show_toast_and_wake("Wait for the running sync to finish", Tone::Error, false, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.guard_status.block_reason_for_config() {
+            self.show_toast_and_wake(reason, Tone::Error, false, cx);
+            cx.notify();
+            return;
+        }
+        match autoload_mod::uninstall(&self.paths, &self.dirs) {
+            Ok(()) => {
+                self.launch_save_menu_open = false;
+                self.local_index
+                    .by_package_id
+                    .remove(autoload_mod::AUTOLOAD_MOD_PACKAGE_ID);
+                self.reload_mods_config();
+                self.rebuild_snapshot();
+                self.show_toast_and_wake(
+                    "Uninstalled Save Autoload helper mod",
+                    Tone::Info,
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.show_toast_and_wake(
+                    format!("Could not uninstall helper mod: {e:#}"),
+                    Tone::Error,
+                    false,
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
@@ -346,15 +481,51 @@ impl ProgressionApp {
 
     pub(crate) fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.save_picker_pos = None;
+        self.launch_save_menu_open = false;
         if self.modal == modal {
             return;
         }
+        self.discovery
+            .update(cx, |carousel, cx| carousel.cancel_drag(cx));
         self.modal = modal;
         self.modal_generation += 1;
         if modal == Modal::EntireList {
             self.refilter_entire();
             self.entire_search_input
                 .update(cx, |state, cx| state.focus(window, cx));
+        } else if modal == Modal::Settings {
+            self.settings.sync_from_config(&self.config);
+        }
+        cx.notify();
+    }
+
+    /// Opens Entire List jumped directly to a mod (used from the Mod Discovery preview pane).
+    pub(crate) fn open_mod_in_entire_list(
+        &mut self,
+        preview_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.entire_query.is_empty() {
+            self.entire_query.clear();
+            self.entire_search_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.open_modal(Modal::EntireList, window, cx);
+        if let Some(preview) = self.find_preview(preview_key) {
+            self.request_lazy_metadata(&preview);
+            self.entire_preview.clear_nav();
+            self.entire_preview.pinned = Some(preview.key.clone());
+            self.entire_preview.set_shown(Some(preview.clone()));
+            self.scroll_grid_to_preview_key(super::PreviewSlot::Entire, &preview.key);
+            if let Some(pos) = self.visible_pos_for_preview_key(GridKind::Entire, &preview.key)
+                && let Some(row) = self.grids.get(GridKind::Entire).visible_row(pos)
+            {
+                let row_key = row.key.to_string();
+                self.fx.flash([row_key.as_str()]);
+                self.schedule_transient_wakeup(cx);
+            }
         }
         cx.notify();
     }
@@ -362,15 +533,24 @@ impl ProgressionApp {
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.modal = Modal::None;
+        self.settings.empty_delta_menu_open = false;
         self.pending_delete.clear();
         self.end_drag_paint();
         self.focus_handle.focus(window, cx);
+        self.resume_discovery(cx);
         cx.notify();
     }
 
     pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings.read(self.config.safety_save.clone(), cx) {
             Ok(config) => {
+                let needs_refresh = config.collection_ids != self.config.collection_ids
+                    || config.mods_config_path != self.config.mods_config_path
+                    || config.workshop_content_dir != self.config.workshop_content_dir
+                    || config.local_mods_dir != self.config.local_mods_dir
+                    || config.rimworld_dir != self.config.rimworld_dir
+                    || config.steam_api_so_path != self.config.steam_api_so_path
+                    || config.steam_bin != self.config.steam_bin;
                 self.config = config;
                 self.paths = self.config.resolve_paths();
                 if let Err(e) = self.config.save(&self.dirs) {
@@ -378,7 +558,13 @@ impl ProgressionApp {
                 } else {
                     self.close_modal(window, cx);
                     self.show_toast_and_wake("Settings saved", Tone::Success, false, cx);
-                    self.trigger_refresh(cx);
+                    if needs_refresh {
+                        self.trigger_refresh(cx);
+                    } else {
+                        self.sync_discovery_pool(cx);
+                        self.refresh_previews();
+                        self.resume_discovery(cx);
+                    }
                 }
             }
             Err(message) => self.show_toast_and_wake(message, Tone::Error, false, cx),

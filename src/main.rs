@@ -3,6 +3,7 @@
 
 mod app_meta;
 mod atomic_fs;
+mod autoload_mod;
 mod config;
 mod diff;
 mod local_mods;

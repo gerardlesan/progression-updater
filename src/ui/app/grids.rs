@@ -77,14 +77,20 @@ impl ProgressionApp {
 
     /// Re-reads the shown previews from the new snapshot so fresh metadata and
     /// thumbnails appear in place.
-    fn refresh_previews(&mut self) {
+    pub(crate) fn refresh_previews(&mut self) {
         for slot in [PreviewSlot::Main, PreviewSlot::Entire] {
             let current = self.preview_state(slot).shown.as_ref().map(|p| p.key.clone());
             let refreshed = current.and_then(|key| self.find_preview(&key));
             let fallback = if slot == PreviewSlot::Main {
-                let grid = self.grids.get(self.tab.grid());
-                grid.visible_row(0)
-                    .and_then(|r| self.preview_for(self.tab.grid(), r.src_idx))
+                if self.is_discovery_active() {
+                    self.discovery_focus_key
+                        .clone()
+                        .and_then(|key| self.find_preview(&key))
+                } else {
+                    let grid = self.grids.get(self.tab.grid());
+                    grid.visible_row(0)
+                        .and_then(|r| self.preview_for(self.tab.grid(), r.src_idx))
+                }
             } else {
                 None
             };
@@ -154,7 +160,7 @@ impl ProgressionApp {
         }
     }
 
-    fn find_preview(&self, key: &str) -> Option<ModPreviewData> {
+    pub(crate) fn find_preview(&self, key: &str) -> Option<ModPreviewData> {
         use crate::state_store::ChangeKind;
         let mut preview = self.snapshot.build_preview_by_key(
             key,
@@ -222,14 +228,20 @@ impl ProgressionApp {
         }
         self.tab = tab;
         self.main_preview.clear_nav();
-        if self.main_preview.pinned.is_none() {
-            let kind = tab.grid();
-            let first = self
-                .grids
-                .get(kind)
-                .visible_row(0)
-                .and_then(|r| self.preview_for(kind, r.src_idx));
-            self.main_preview.set_shown(first);
+        if self.is_discovery_active() {
+            self.resume_discovery(cx);
+        } else {
+            self.discovery
+                .update(cx, |carousel, cx| carousel.cancel_drag(cx));
+            if self.main_preview.pinned.is_none() {
+                let kind = tab.grid();
+                let first = self
+                    .grids
+                    .get(kind)
+                    .visible_row(0)
+                    .and_then(|r| self.preview_for(kind, r.src_idx));
+                self.main_preview.set_shown(first);
+            }
         }
         cx.notify();
     }
@@ -424,14 +436,14 @@ impl ProgressionApp {
         true
     }
 
-    fn visible_pos_for_preview_key(&self, kind: GridKind, preview_key: &str) -> Option<usize> {
+    pub(crate) fn visible_pos_for_preview_key(&self, kind: GridKind, preview_key: &str) -> Option<usize> {
         let grid = self.grids.get(kind);
         grid.order
             .iter()
             .position(|&row_idx| grid.rows[row_idx].preview_key.as_ref() == preview_key)
     }
 
-    fn scroll_grid_to_preview_key(&self, slot: PreviewSlot, preview_key: &str) {
+    pub(crate) fn scroll_grid_to_preview_key(&self, slot: PreviewSlot, preview_key: &str) {
         let kind = match slot {
             PreviewSlot::Main => self.tab.grid(),
             PreviewSlot::Entire => GridKind::Entire,

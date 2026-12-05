@@ -1,11 +1,13 @@
 //! Settings: collection IDs and path overrides.
 
 use super::ModalFrame;
-use crate::config::{Config, ResolvedPaths};
+use crate::autoload_mod;
+use crate::config::{Config, EmptyDeltaView, ResolvedPaths};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{icon, metal_fill, metal_fill_hover, palette};
+use crate::ui::theme::{icon, metal, metal_fill, metal_fill_hover, palette};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +28,8 @@ pub struct SettingsForm {
     rimworld: Entity<InputState>,
     steam_so: Entity<InputState>,
     steam_bin: Entity<InputState>,
+    pub(crate) empty_delta_view: EmptyDeltaView,
+    pub(crate) empty_delta_menu_open: bool,
 }
 
 fn input(
@@ -95,7 +99,14 @@ impl SettingsForm {
                 window,
                 cx,
             ),
+            empty_delta_view: config.empty_delta_view,
+            empty_delta_menu_open: false,
         }
+    }
+
+    pub fn sync_from_config(&mut self, config: &Config) {
+        self.empty_delta_view = config.empty_delta_view;
+        self.empty_delta_menu_open = false;
     }
 
     /// Reads the form into a config, or says what is wrong with it.
@@ -122,10 +133,11 @@ impl SettingsForm {
             steam_api_so_path: path(&self.steam_so),
             steam_bin: (!steam_bin.is_empty()).then_some(steam_bin),
             safety_save: current_safety_save,
+            empty_delta_view: self.empty_delta_view,
         })
     }
 
-    pub fn reset(&self, window: &mut Window, cx: &mut App) {
+    pub fn reset(&mut self, window: &mut Window, cx: &mut App) {
         let defaults = Config::default();
         self.collections.update(cx, |s, cx| {
             s.set_value(format_collection_ids(&defaults.collection_ids), window, cx)
@@ -140,6 +152,8 @@ impl SettingsForm {
         ] {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
+        self.empty_delta_view = defaults.empty_delta_view;
+        self.empty_delta_menu_open = false;
     }
 }
 
@@ -176,32 +190,183 @@ impl ProgressionApp {
                 .child(right.flex_1())
         };
 
+        let selected_view = f.empty_delta_view;
+        let menu_open = f.empty_delta_menu_open;
+        let dropdown_field = v_flex()
+            .relative()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("When Delta is empty"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child("Shown when everything is synced"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("settings-empty-delta-trigger")
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if menu_open { p.border_strong } else { p.border })
+                    .bg(p.surface)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.surface_hover).border_color(p.border_strong))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.empty_delta_menu_open =
+                                !this.settings.empty_delta_menu_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.text)
+                            .truncate()
+                            .child(selected_view.label()),
+                    )
+                    .child(
+                        metal(
+                            if menu_open {
+                                icon::SORT_UP
+                            } else {
+                                icon::SORT_DOWN
+                            },
+                            px(13.),
+                        )
+                        .opacity(0.8),
+                    ),
+            );
+
+        let dropdown_menu = menu_open.then(|| {
+            v_flex()
+                .id("settings-empty-delta-menu")
+                .absolute()
+                .top(px(144.))
+                .left(px(16.))
+                .right(px(16.))
+                .p_1()
+                .rounded(px(8.))
+                .bg(p.surface_raised)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow_xl()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(EmptyDeltaView::ALL.into_iter().map(|opt| {
+                    let active = opt == selected_view;
+                    h_flex()
+                        .id(ElementId::Name(format!("settings-empty-opt-{opt:?}").into()))
+                        .px_2p5()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.wash_selected))
+                        .when(active, |el| el.bg(p.wash_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.empty_delta_view = opt;
+                            this.settings.empty_delta_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(active, |el| el.child(metal(icon::CHECK, px(12.)))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { p.text } else { p.text_muted })
+                                        .child(opt.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(p.text_subtle)
+                                        .child(opt.hint()),
+                                ),
+                        )
+                }))
+        });
+
         // Two-column layout fits all settings without needing a scrollbar while
         // keeping `overflow_y_scroll()` ready if more settings are added later.
-        let body = v_flex()
-            .id("settings-scroll")
+        let body = div()
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .p_4()
-            .gap_3()
-            .child(field(
-                "Workshop collections",
-                "Sub-collections are included",
-                &f.collections,
-            ))
-            .child(row(
-                field("ModsConfig.xml", "Blank detects it", &f.mods_config),
-                field("Workshop content folder", "Blank detects it", &f.workshop),
-            ))
-            .child(row(
-                field("Local Mods folder", "Optional", &f.local_mods),
-                field("RimWorld folder", "Optional", &f.rimworld),
-            ))
-            .child(row(
-                field(steam_api_label(), "Optional", &f.steam_so),
-                field("Steam command", "Blank detects it", &f.steam_bin),
-            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.settings.empty_delta_menu_open {
+                        this.settings.empty_delta_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("settings-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_3()
+                    .child(field(
+                        "Workshop collections",
+                        "Sub-collections are included",
+                        &f.collections,
+                    ))
+                    .child(dropdown_field)
+                    .child(row(
+                        field("ModsConfig.xml", "Blank detects it", &f.mods_config),
+                        field("Workshop content folder", "Blank detects it", &f.workshop),
+                    ))
+                    .child(row(
+                        field("Local Mods folder", "Optional", &f.local_mods),
+                        field("RimWorld folder", "Optional", &f.rimworld),
+                    ))
+                    .child(row(
+                        field(steam_api_label(), "Optional", &f.steam_so),
+                        field("Steam command", "Blank detects it", &f.steam_bin),
+                    ))
+                    .child(self.render_autoload_mod_setting(cx)),
+            )
+            .children(dropdown_menu)
             .into_any_element();
 
         let footer = h_flex()
@@ -256,7 +421,7 @@ impl ProgressionApp {
             ModalFrame {
                 id: "settings",
                 width: px(740.).into(),
-                height: px(416.).into(),
+                height: px(556.).into(),
                 glyph: icon::SETTINGS,
                 title: "Settings",
                 subtitle: self.dirs.config_file().display().to_string(),
@@ -265,5 +430,120 @@ impl ProgressionApp {
             Some(footer),
             cx,
         )
+    }
+
+    fn render_autoload_mod_setting(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette();
+        let installed = self.autoload_mod_installed();
+        let files_only = !installed && autoload_mod::has_mod_files(&self.paths);
+        let can_edit = self.can_edit_config();
+
+        let status_label = if installed {
+            "Installed"
+        } else if files_only {
+            "Disabled in ModsConfig"
+        } else {
+            "Not installed"
+        };
+        let status_color = if installed { p.add } else { p.text_subtle };
+
+        let description = if let Some(reason) = self.guard_status.block_reason_for_config() {
+            reason
+        } else if installed {
+            "Adds a save picker to the Launch button (up arrow and right-click).".into()
+        } else {
+            "Installs a tiny local RimWorld mod (ProgressionUpdaterAutoload) to launch directly into a save without Dev Mode.".into()
+        };
+
+        let action_btn = if installed {
+            div()
+                .id("settings-autoload-uninstall")
+                .h(px(30.))
+                .px_3()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface_raised)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if can_edit { p.text } else { p.text_subtle })
+                .child(metal(icon::DELETE, px(13.)).when(!can_edit, |el| el.opacity(0.3)))
+                .child("Uninstall")
+                .when(can_edit, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(p.danger.opacity(0.14)).border_color(p.danger).text_color(p.danger))
+                        .on_click(cx.listener(|this, _, _, cx| this.uninstall_autoload_mod(cx)))
+                })
+        } else {
+            div()
+                .id("settings-autoload-install")
+                .h(px(30.))
+                .px_3()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if can_edit { p.border_strong } else { p.border })
+                .bg(p.surface_raised)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if can_edit { p.text } else { p.text_subtle })
+                .child(metal(icon::SAVE, px(13.)).when(!can_edit, |el| el.opacity(0.3)))
+                .child(if files_only { "Enable & Repair" } else { "Install" })
+                .when(can_edit, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(p.surface_hover).border_color(p.border_strong))
+                        .on_click(cx.listener(|this, _, _, cx| this.install_autoload_mod(cx)))
+                })
+        };
+
+        h_flex()
+            .mt_1()
+            .p_3()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.surface)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("Launch into save (helper mod)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_color)
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child(description),
+                    ),
+            )
+            .child(action_btn)
     }
 }

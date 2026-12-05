@@ -19,20 +19,23 @@ use crate::safety::{SafetyReport, SaveFileInfo, StayingAssemblyCache};
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
 use crate::steam_web::SteamWebClient;
 use crate::sync::{DeleteTarget, SyncProgress};
+use crate::ui::discovery::{CarouselThumbJob, DiscoveryCarousel, spawn_carousel_thumb_pool};
 use crate::ui::overlays::SettingsForm;
-use crate::ui::preview::{BbBlock, PreviewImageCache, parse_bbcode};
+use crate::ui::preview::{BannerThumb, BbBlock, PreviewImageCache, PreviewPane, parse_bbcode};
 use crate::ui::state::{Feedback, GridData, GridKind, Selection, Tab, Toast, UndoStack};
 use crate::ui::theme::palette;
 use async_channel::{Receiver, Sender};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use workers::{FetchJob, WorkerEvent};
+pub(crate) use workers::WorkerEvent;
+use workers::FetchJob;
 
 /// One value per grid, indexed by [`GridKind`].
 pub(crate) struct PerGrid<T>([T; 4]);
@@ -212,6 +215,7 @@ pub struct ProgressionApp {
     pub(crate) safety_scanning: bool,
     pub(crate) safety_generation: u64,
     pub(crate) save_picker_pos: Option<Point<Pixels>>,
+    pub(crate) launch_save_menu_open: bool,
 
     // Grids
     pub(crate) tab: Tab,
@@ -226,6 +230,18 @@ pub struct ProgressionApp {
     pub(crate) preview_image_cache: Entity<PreviewImageCache>,
     pub(crate) loading_meta_wids: HashSet<u64>,
     pub(crate) requested_thumb_wids: HashSet<u64>,
+    /// The main preview pane as a cached view (see `preview::pane`).
+    pub(crate) main_preview_pane: Entity<PreviewPane>,
+    /// Mid-size banner copies by source image path (interior mutability so
+    /// rendering can queue missing ones).
+    pub(crate) banner_thumbs: RefCell<HashMap<PathBuf, BannerThumb>>,
+
+    // Empty-delta Mod Discovery carousel
+    pub(crate) discovery: Entity<DiscoveryCarousel>,
+    pub(crate) discovery_has_pool: bool,
+    /// The mod the carousel last asked the preview pane to show.
+    pub(crate) discovery_focus_key: Option<String>,
+    pub(crate) carousel_thumb_tx: Sender<CarouselThumbJob>,
 
     // Overlays
     pub(crate) modal: Modal,
@@ -273,7 +289,7 @@ impl ProgressionApp {
         });
         let settings = SettingsForm::new(&config, &paths, window, cx);
 
-        let subscriptions = vec![cx.subscribe_in(
+        let mut subscriptions = vec![cx.subscribe_in(
             &entire_search_input,
             window,
             |this, input, ev: &InputEvent, _window, cx| {
@@ -293,9 +309,29 @@ impl ProgressionApp {
             event_tx.clone(),
             shutdown.clone(),
         );
+        let carousel_thumb_tx = spawn_carousel_thumb_pool(event_tx.clone(), shutdown.clone());
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let preview_image_cache = PreviewImageCache::new(cx);
+        let discovery = {
+            let tx = carousel_thumb_tx.clone();
+            let dir = dirs.carousel_thumbs_dir.clone();
+            cx.new(|cx| DiscoveryCarousel::new(tx, dir, cx))
+        };
+        subscriptions.push(cx.subscribe(&discovery, |this, _, ev, cx| {
+            this.on_discovery_event(ev, cx);
+        }));
+        // Re-render on focus changes so the carousel holds its glides while the
+        // window is in the background and resumes when it comes back.
+        subscriptions.push(cx.observe_window_activation(window, |this, _, cx| {
+            if this.is_discovery_active() {
+                this.discovery.update(cx, |carousel, cx| carousel.on_shown(cx));
+            }
+            cx.notify();
+        }));
+        let app_entity = cx.entity();
+        let main_preview_pane =
+            cx.new(|cx| PreviewPane::new(&app_entity, PreviewSlot::Main, cx));
 
         // Guard normal window close during an active Steam sync; otherwise signal
         // background maintenance threads to stop cleanly and close immediately.
@@ -348,6 +384,7 @@ impl ProgressionApp {
             safety_scanning: false,
             safety_generation: 0,
             save_picker_pos: None,
+            launch_save_menu_open: false,
             tab: Tab::Delta,
             grids: PerGrid::new(|i| GridData::new(GridKind::ALL[i])),
             selections: PerGrid::new(|_| Selection::default()),
@@ -358,6 +395,12 @@ impl ProgressionApp {
             preview_image_cache,
             loading_meta_wids: HashSet::new(),
             requested_thumb_wids: HashSet::new(),
+            main_preview_pane,
+            banner_thumbs: RefCell::new(HashMap::new()),
+            discovery,
+            discovery_has_pool: false,
+            discovery_focus_key: None,
+            carousel_thumb_tx,
             modal: Modal::None,
             modal_generation: 0,
             context_menu: None,
@@ -398,6 +441,19 @@ impl ProgressionApp {
     pub(crate) fn can_edit_config(&self) -> bool {
         self.guard_status.can_edit_mods_config() && !self.is_syncing()
     }
+
+    pub(crate) fn autoload_mod_installed(&self) -> bool {
+        crate::autoload_mod::is_installed(&self.paths, self.mods_config.as_ref())
+    }
+
+    /// True when the Delta tab is active, refresh has finished, and 0 changes are pending.
+    pub(crate) fn is_confirmed_empty_delta(&self) -> bool {
+        self.tab == Tab::Delta
+            && self.mods_config.is_some()
+            && self.has_confirmed_delta
+            && !self.is_refreshing
+            && self.grids.get(GridKind::Delta).order.is_empty()
+    }
 }
 
 impl Render for ProgressionApp {
@@ -407,25 +463,47 @@ impl Render for ProgressionApp {
         let initial_error =
             self.mods_config.is_none() && !self.is_refreshing && self.refresh_error.is_some();
 
+        let preview_sidebar = || {
+            div()
+                .w(relative(0.28))
+                .min_w(px(280.))
+                .max_w(px(380.))
+                .h_full()
+                .flex_none()
+                .child(
+                    self.main_preview_pane
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+        };
+        let discovery_visible = self.is_discovery_active();
+        if discovery_visible {
+            let suspended = self.modal != Modal::None || !window.is_window_active();
+            self.discovery
+                .update(cx, |carousel, _| carousel.set_suspended(suspended));
+        }
+
         let workspace: AnyElement = if initial_loading {
             self.render_loading_bar(cx).into_any_element()
         } else if initial_error {
             self.render_grid_error(cx).into_any_element()
+        } else if discovery_visible {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.render_discovery_carousel())
+                .child(preview_sidebar())
+                .into_any_element()
+        } else if self.is_confirmed_empty_delta() {
+            self.render_empty_delta_none(cx).into_any_element()
         } else {
             h_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(self.render_grid_panel(self.tab.grid(), cx))
-                .child(
-                    div()
-                        .w(relative(0.28))
-                        .min_w(px(280.))
-                        .max_w(px(380.))
-                        .h_full()
-                        .flex_none()
-                        .child(self.render_preview(PreviewSlot::Main, cx)),
-                )
+                .child(preview_sidebar())
                 .into_any_element()
         };
 
@@ -440,7 +518,9 @@ impl Render for ProgressionApp {
             .map(|el| self.bind_actions(el, cx))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.end_drag_paint()),
+                cx.listener(|this, _, _, _| {
+                    this.end_drag_paint();
+                }),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -450,6 +530,10 @@ impl Render for ProgressionApp {
                     }
                     if this.save_picker_pos.is_some() {
                         this.save_picker_pos = None;
+                        cx.notify();
+                    }
+                    if this.launch_save_menu_open {
+                        this.launch_save_menu_open = false;
                         cx.notify();
                     }
                     if this.modal == Modal::None {
@@ -483,8 +567,16 @@ impl Render for ProgressionApp {
                     } else if this.save_picker_pos.is_some() {
                         this.save_picker_pos = None;
                         cx.notify();
+                    } else if this.launch_save_menu_open {
+                        this.launch_save_menu_open = false;
+                        cx.notify();
+                    } else if this.modal == Modal::Settings && this.settings.empty_delta_menu_open {
+                        this.settings.empty_delta_menu_open = false;
+                        cx.notify();
                     } else if this.modal != Modal::None {
                         this.close_modal(window, cx);
+                    } else if this.is_discovery_active() && this.discovery.read(cx).has_selection() {
+                        this.discovery.update(cx, |carousel, cx| carousel.unselect(cx));
                     }
                 } else if ev.keystroke.modifiers.alt && key == "left" {
                     let slot = this.active_preview_slot();
@@ -509,6 +601,7 @@ impl Render for ProgressionApp {
             .children(self.render_toast(cx))
             .children(self.render_modal(cx))
             .children(self.render_save_picker_menu(window, cx))
+            .children(self.render_launch_save_menu(window, cx))
             .children(self.render_context_menu(window, cx))
     }
 }

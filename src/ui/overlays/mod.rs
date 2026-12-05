@@ -5,6 +5,7 @@ mod confirm_delete;
 mod context_menu;
 mod entire_list;
 mod history;
+mod launch_save_menu;
 mod save_picker;
 mod settings;
 mod toast;

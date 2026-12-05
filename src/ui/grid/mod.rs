@@ -207,10 +207,8 @@ impl ProgressionApp {
                 icon::DELTA,
                 "No delta",
                 format!(
-                    "{} active mods match the Progression pack ({} upstream, {} dead entries skipped)",
+                    "{} active mods match the Progression pack",
                     self.snapshot.active.len(),
-                    self.snapshot.upstream_live_ids.len(),
-                    self.snapshot.dead_upstream_count
                 ),
             ),
             GridKind::Hidden => (

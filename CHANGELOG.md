@@ -2,6 +2,26 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## 1.5 - 2026-12-05
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.5-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.5-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
+
+### Added
+- **Mod discovery carousel** shown in **Delta** when no additions or removals are pending: adaptive rows of rounded active mod cards stepping smoothly in alternating left and right directions with side fadeaways, automatic silver spotlighting into the preview pane, hover-to-pause (on that row) and preview, click-to-focus (pausing all rows with a brighter metallic glow, smooth dimming of other cards, and two-click switching), horizontal drag scrubbing with coasting momentum, and compressed cached card and banner thumbnails.
+- **Open in Entire List** button in the preview pane to jump straight from a discovered mod to its row in **Entire List**.
+- **When Delta is empty** dropdown in **Settings** (`Mod discovery carousel` by default, or `None`).
+- Optional **Launch into save** local helper mod (`ProgressionUpdaterAutoload`, default off) that can be installed and uninstalled from **Settings** to boot RimWorld directly into a chosen `.rws` save without enabling Dev Mode.
+- When the helper mod is installed, the **Launch RimWorld** button gains an outlined up-arrow segment (and right-click support) that opens a save-launch menu with the latest / active removal-safety save first.
+
+### Changed
+- Centered **Everything is up to date** and the active mod count right above the carousel, and removed the empty preview prompt when no mod is available to select.
+
+### Fixed
+- Hovering mods (in the carousel or any list) no longer stutters while large preview images load; the preview banner now uses a smaller cached copy.
+- The discovery carousel stops drawing while the window is in the background, a dialog is open, or a mod is selected, instead of keeping a CPU core busy.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.4...v1.5
+
 ## 1.4 - 2026-12-04
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.4-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.4-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

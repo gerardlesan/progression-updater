@@ -149,6 +149,10 @@ pub(crate) enum WorkerEvent {
         workshop_id: u64,
         path: Option<PathBuf>,
     },
+    ThumbReady {
+        target: crate::ui::discovery::ThumbTarget,
+        path: Option<PathBuf>,
+    },
     SyncProgress(SyncProgress),
     SyncFinished {
         job: SyncJobKind,
@@ -294,6 +298,7 @@ impl ProgressionApp {
                 self.local_index = payload.local_index;
                 self.metadata_cache = payload.metadata_cache;
                 self.rebuild_snapshot();
+                self.sync_discovery_pool(cx);
                 self.trigger_safety_scan(cx);
 
                 // Pre-fetch pending thumbnails so hover previews are instant.
@@ -353,6 +358,19 @@ impl ProgressionApp {
                     self.patch_preview_thumbnail(workshop_id, &p);
                 }
             }
+            WorkerEvent::ThumbReady { target, path } => match target {
+                crate::ui::discovery::ThumbTarget::Carousel(key) => {
+                    self.discovery
+                        .update(cx, |carousel, cx| carousel.thumb_ready(&key, path, cx));
+                }
+                crate::ui::discovery::ThumbTarget::Banner(src) => {
+                    // A failed copy falls back to the original image.
+                    let shown = path.unwrap_or_else(|| src.clone());
+                    self.banner_thumbs
+                        .borrow_mut()
+                        .insert(src, crate::ui::preview::BannerThumb::Ready(shown));
+                }
+            },
             WorkerEvent::SyncProgress(progress) => {
                 self.apply_state = ApplyState::Running(progress);
             }
@@ -494,9 +512,17 @@ impl ProgressionApp {
             let _ = MetadataCache::update_on_disk(&dirs, |disk| {
                 let (pruned_meta, pruned_thumbs) =
                     disk.prune_unused(&dirs, &keep_ids, &keep_dead_ids);
-                if pruned_meta > 0 || pruned_thumbs > 0 {
+                // The carousel cycles through the whole pool, so keep about a
+                // pool's worth (~35 KB each) instead of regenerating every run.
+                let pruned_carousel =
+                    crate::ui::discovery::prune_carousel_thumb_cache(&dirs.carousel_thumbs_dir, 1600)
+                        + crate::ui::discovery::prune_carousel_thumb_cache(
+                            &dirs.banner_thumbs_dir,
+                            200,
+                        );
+                if pruned_meta > 0 || pruned_thumbs > 0 || pruned_carousel > 0 {
                     tracing::info!(
-                        "Background cache prune: removed {pruned_meta} metadata entries and {pruned_thumbs} thumbnails"
+                        "Background cache prune: removed {pruned_meta} metadata entries, {pruned_thumbs} thumbnails, {pruned_carousel} carousel thumbnails"
                     );
                 }
                 stale_ids = keep_ids

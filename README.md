@@ -16,7 +16,7 @@
 
 <br>
 
-<img src="assets/screenshot.png" width="860" alt="Progression Updater Delta tab simulating a 14-mod update with pending additions, 4-tier removal safety ratings checked against Starlance.rws, selected download size, and the Removal safety preview card">
+<img src="assets/screenshots/delta.png" width="860" alt="Progression Updater Delta tab simulating a 14-mod update with pending additions, 4-tier removal safety ratings checked against Starlance.rws, selected download size, and the Removal safety preview card">
 
 <sub><em>Simulated pack update in <strong>Delta</strong> — additions and removals side by side, 4-tier removal safety checked against <code>Starlance.rws</code>, download totals, and concrete save-entity evidence in the preview pane.</em></sub>
 

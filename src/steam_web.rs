@@ -126,7 +126,7 @@ impl SteamWebClient {
         let chunks: Vec<&[u64]> = workshop_ids.chunks(100).collect();
         let total_batches = chunks.len();
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let worker_count = total_batches.min(4);
+        let worker_count = total_batches.min(6);
         let (tx, rx) = std::sync::mpsc::channel::<Result<(HashMap<u64, WorkshopItemMeta>, HashSet<u64>)>>();
 
         let mut live: HashMap<u64, WorkshopItemMeta> = HashMap::new();
@@ -331,6 +331,9 @@ fn fetch_one_details_chunk(
                 tags,
                 creator_steam_id: item.creator,
                 creator_name: None,
+                content_manifest: item
+                    .hcontent_file
+                    .filter(|m| !m.is_empty() && m != "0"),
                 fetched_at: now,
             },
         );
@@ -382,6 +385,8 @@ struct PublishedFileDetail {
     preview_url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     file_size: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_manifest")]
+    hcontent_file: Option<String>,
     time_updated: Option<i64>,
     time_created: Option<i64>,
     subscriptions: Option<u64>,
@@ -408,6 +413,28 @@ where
     })
 }
 
+fn deserialize_opt_manifest<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        Str(String),
+        Num(u64),
+    }
+
+    let opt: Option<StringOrU64> = Option::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(StringOrU64::Str(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_string())
+        }
+        Some(StringOrU64::Num(n)) if n != 0 => Some(n.to_string()),
+        _ => None,
+    })
+}
+
 #[derive(Deserialize)]
 struct WorkshopTag {
     tag: String,
@@ -416,4 +443,39 @@ struct WorkshopTag {
 #[derive(Deserialize)]
 struct MiniProfileResponse {
     persona_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hcontent_file_manifest_as_string_or_number_and_ignores_zero() {
+        let json = r#"{
+            "response": {
+                "publishedfiledetails": [
+                    { "publishedfileid": "1", "result": 1, "hcontent_file": "9876543210" },
+                    { "publishedfileid": "2", "result": 1, "hcontent_file": 123456789 },
+                    { "publishedfileid": "3", "result": 1, "hcontent_file": "0" },
+                    { "publishedfileid": "4", "result": 1 }
+                ]
+            }
+        }"#;
+        let env: PublishedFileDetailsEnvelope = serde_json::from_str(json).unwrap();
+        let manifests: Vec<Option<String>> = env
+            .response
+            .publishedfiledetails
+            .into_iter()
+            .map(|d| d.hcontent_file)
+            .collect();
+        assert_eq!(
+            manifests,
+            vec![
+                Some("9876543210".into()),
+                Some("123456789".into()),
+                None,
+                None,
+            ]
+        );
+    }
 }

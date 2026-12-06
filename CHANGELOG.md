@@ -2,6 +2,13 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Changed
+- Installations, removals, and permanent Workshop deletions now subscribe and unsubscribe in concurrent windows with real Steamworks completion tracking instead of sleeping sequentially between mods, and removals run alongside installations in the same pass.
+- Automatic mod updates now compare Workshop content manifests (`hcontent_file`) to skip description-only edits that previously caused 8-second stalls, remember confirmed-current mods and recent clean checks before Launch RimWorld, and piggyback onto Apply in one Steamworks session when both are pending.
+- Folder deletions run on a background worker pool and `ModsConfig.xml` / history checkpoints flush once per poll tick instead of rewriting on every individual mod.
+
 ## 1.8 - 2026-12-06
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.8-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.8-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

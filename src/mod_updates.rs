@@ -39,16 +39,38 @@ pub struct InstalledItem {
     pub latest_manifest: String,
 }
 
+/// Latest Workshop version reported by the Steam Web API.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebVersion {
+    pub time_updated: i64,
+    /// `hcontent_file` depot manifest GID when returned by Steam.
+    pub manifest: Option<String>,
+}
+
 impl InstalledItem {
-    /// Steam's own records, or the Web API's newer `time_updated`, say a newer
-    /// version exists than the one on disk.
-    pub fn is_outdated(&self, web_time_updated: Option<i64>) -> bool {
-        let steam_knows = self.latest_time_updated > self.time_updated
+    /// Steam's own records, or the Web API's newer manifest / `time_updated`,
+    /// say a newer version exists than the one on disk.
+    ///
+    /// When both the installed manifest (`appworkshop_*.acf`) and the Web API's
+    /// `hcontent_file` manifest are known, comparing manifests directly ignores
+    /// description/tag-only Workshop edits that bump `time_updated` without
+    /// uploading new files.
+    pub fn is_outdated(&self, web: Option<&WebVersion>) -> bool {
+        let steam_knows = self.steam_knows_outdated();
+        let web_knows = web.is_some_and(|w| match (self.manifest.as_str(), w.manifest.as_deref()) {
+            (inst, Some(remote)) if !inst.is_empty() && !remote.is_empty() && remote != "0" => {
+                remote != inst
+            }
+            _ => w.time_updated > self.time_updated,
+        });
+        steam_knows || web_knows
+    }
+
+    pub fn steam_knows_outdated(&self) -> bool {
+        self.latest_time_updated > self.time_updated
             || (!self.latest_manifest.is_empty()
                 && !self.manifest.is_empty()
-                && self.latest_manifest != self.manifest);
-        let web_knows = web_time_updated.is_some_and(|web| web > self.time_updated);
-        steam_knows || web_knows
+                && self.latest_manifest != self.manifest)
     }
 }
 
@@ -89,13 +111,29 @@ pub fn parse_installed_items(text: &str) -> HashMap<u64, InstalledItem> {
 }
 
 /// Outdated items, oldest Workshop ID first so runs are reproducible.
+/// `skip_current` holds `(wid -> web_time_updated)` pairs that Steam already
+/// confirmed had nothing to download in this session (only skipped when Steam's
+/// own `.acf` records do not flag the item as outdated).
 pub fn find_outdated(
     installed: &HashMap<u64, InstalledItem>,
-    web_time_updated: &HashMap<u64, i64>,
+    web_versions: &HashMap<u64, WebVersion>,
+    skip_current: &HashMap<u64, i64>,
 ) -> Vec<u64> {
     let mut out: Vec<u64> = installed
         .iter()
-        .filter(|(wid, item)| item.is_outdated(web_time_updated.get(wid).copied()))
+        .filter(|(wid, item)| {
+            let web = web_versions.get(wid);
+            if !item.is_outdated(web) {
+                return false;
+            }
+            if !item.steam_knows_outdated()
+                && let (Some(seen_ts), Some(w)) = (skip_current.get(wid), web)
+                && w.time_updated <= *seen_ts
+            {
+                return false;
+            }
+            true
+        })
         .map(|(wid, _)| *wid)
         .collect();
     out.sort_unstable();
@@ -107,12 +145,25 @@ pub struct OutdatedCheck {
     /// Installed Workshop items looked at.
     pub checked: usize,
     pub outdated: Vec<(u64, String)>,
+    /// Web API `time_updated` for every checked item (used to remember items
+    /// Steam confirmed are already current).
+    pub web_times: HashMap<u64, i64>,
     /// Why the Web API could not be asked; Steam's own records were used alone.
     pub web_error: Option<String>,
 }
 
 /// Compares every installed Workshop item against Steam's records and the Web API.
 pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) -> Result<OutdatedCheck> {
+    check_outdated_filtered(paths, client, &HashMap::new())
+}
+
+/// Like [`check_outdated`], skipping items in `skip_current` that Steam already
+/// confirmed had nothing newer for that Web API timestamp.
+pub fn check_outdated_filtered(
+    paths: &ResolvedPaths,
+    client: Option<&SteamWebClient>,
+    skip_current: &HashMap<u64, i64>,
+) -> Result<OutdatedCheck> {
     let acf = appworkshop_path(paths);
     let text = fs::read_to_string(&acf)
         .with_context(|| format!("could not read {}", acf.display()))?;
@@ -121,6 +172,7 @@ pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) ->
     installed.retain(|wid, _| paths.workshop_content_dir.join(wid.to_string()).is_dir());
 
     let ids: Vec<u64> = installed.keys().copied().collect();
+    let mut web_versions: HashMap<u64, WebVersion> = HashMap::new();
     let mut web_times: HashMap<u64, i64> = HashMap::new();
     let mut titles: HashMap<u64, String> = HashMap::new();
     let mut web_error = None;
@@ -134,13 +186,20 @@ pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) ->
                 if meta.time_updated > 0 {
                     web_times.insert(wid, meta.time_updated);
                 }
+                web_versions.insert(
+                    wid,
+                    WebVersion {
+                        time_updated: meta.time_updated,
+                        manifest: meta.content_manifest,
+                    },
+                );
                 titles.insert(wid, meta.title);
             }
         }
         Err(e) => web_error = Some(format!("{e:#}")),
     }
 
-    let outdated = find_outdated(&installed, &web_times)
+    let outdated = find_outdated(&installed, &web_versions, skip_current)
         .into_iter()
         .map(|wid| {
             let title = titles
@@ -158,6 +217,7 @@ pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) ->
     Ok(OutdatedCheck {
         checked: installed.len(),
         outdated,
+        web_times,
         web_error,
     })
 }
@@ -166,8 +226,9 @@ pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) ->
 pub struct UpdateOutcome {
     /// Items Steam downloaded a newer version of.
     pub updated: Vec<(u64, String)>,
-    /// Items the Web API called newer but Steam had nothing to download for.
-    pub already_current: usize,
+    /// Items the Web API called newer but Steam had nothing to download for,
+    /// paired with the Web API `time_updated` seen when confirmed current.
+    pub already_current: Vec<(u64, i64)>,
     pub failed: Vec<(u64, String, String)>,
 }
 
@@ -191,10 +252,11 @@ impl UpdateOutcome {
 pub fn update_mods(
     paths: &ResolvedPaths,
     client: Option<&SteamWebClient>,
+    skip_current: &HashMap<u64, i64>,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<UpdateOutcome> {
     on_progress(0.03, "Checking Workshop mods for updates…".into());
-    let check = check_outdated(paths, client)?;
+    let check = check_outdated_filtered(paths, client, skip_current)?;
     if let Some(err) = &check.web_error {
         tracing::warn!("Workshop Web API unavailable, using Steam's records only: {err}");
     }
@@ -215,7 +277,10 @@ pub fn update_mods(
             let title = titles.get(&wid).cloned().unwrap_or_else(|| wid.to_string());
             match result {
                 Ok(true) => outcome.updated.push((wid, title)),
-                Ok(false) => outcome.already_current += 1,
+                Ok(false) => {
+                    let ts = check.web_times.get(&wid).copied().unwrap_or(0);
+                    outcome.already_current.push((wid, ts));
+                }
                 Err(e) => outcome.failed.push((wid, title, format!("{e:#}"))),
             }
         },
@@ -223,6 +288,12 @@ pub fn update_mods(
     // Ends the helper, so Steam stops counting RimWorld as running.
     drop(session);
     Ok(outcome)
+}
+
+/// Modification time of `appworkshop_294100.acf`, used to detect whether Steam
+/// touched installed Workshop items since the last clean update check.
+pub fn appworkshop_mtime(paths: &ResolvedPaths) -> Option<std::time::SystemTime> {
+    fs::metadata(appworkshop_path(paths)).ok()?.modified().ok()
 }
 
 // ─── The game build ───
@@ -368,13 +439,35 @@ mod tests {
     #[test]
     fn outdated_when_steam_or_web_knows_a_newer_version() {
         let items = parse_installed_items(WORKSHOP_ACF);
-        // 100: Steam's own records; 300: only the Web API knows.
-        let web = HashMap::from([(200, 2000), (300, 3500)]);
-        assert_eq!(find_outdated(&items, &web), vec![100, 300]);
+        let empty = HashMap::new();
+        // 100: Steam's own records; 300: only the Web API knows (no manifest -> time_updated fallback).
+        let web = HashMap::from([
+            (200, WebVersion { time_updated: 2000, manifest: Some("m200".into()) }),
+            (300, WebVersion { time_updated: 3500, manifest: None }),
+        ]);
+        assert_eq!(find_outdated(&items, &web, &empty), vec![100, 300]);
         // Without the Web API, Steam's records still catch 100.
-        assert_eq!(find_outdated(&items, &HashMap::new()), vec![100]);
+        assert_eq!(find_outdated(&items, &HashMap::new(), &empty), vec![100]);
         // An older web timestamp never downgrades.
-        assert!(!items[&200].is_outdated(Some(1500)));
+        assert!(!items[&200].is_outdated(Some(&WebVersion { time_updated: 1500, manifest: None })));
+        // Description/tag-only edit: newer time_updated but IDENTICAL manifest -> NOT outdated!
+        assert!(!items[&200].is_outdated(Some(&WebVersion {
+            time_updated: 9999,
+            manifest: Some("m200".into()),
+        })));
+        // Manifest changed -> outdated even if time_updated didn't move.
+        assert!(items[&200].is_outdated(Some(&WebVersion {
+            time_updated: 2000,
+            manifest: Some("m200-new".into()),
+        })));
+        // Session skip_current suppresses legacy false positives once confirmed current.
+        let skip = HashMap::from([(300, 3500)]);
+        assert_eq!(find_outdated(&items, &web, &skip), vec![100]);
+        // A newer upload (timestamp > skipped) re-triggers the check.
+        let web_newer = HashMap::from([
+            (300, WebVersion { time_updated: 3600, manifest: None }),
+        ]);
+        assert_eq!(find_outdated(&items, &web_newer, &skip), vec![100, 300]);
     }
 
     #[test]

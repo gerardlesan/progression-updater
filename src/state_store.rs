@@ -240,6 +240,10 @@ pub struct WorkshopItemMeta {
     pub creator_steam_id: Option<String>,
     #[serde(default)]
     pub creator_name: Option<String>,
+    /// Workshop depot manifest GID (`hcontent_file`), used to distinguish real
+    /// file updates from description/tag-only edits that bump `time_updated`.
+    #[serde(default)]
+    pub content_manifest: Option<String>,
     pub fetched_at: DateTime<Utc>,
 }
 
@@ -462,6 +466,7 @@ mod tests {
                     tags: vec![],
                     creator_steam_id: None,
                     creator_name: None,
+                    content_manifest: None,
                     fetched_at: now,
                 }),
             );
@@ -530,6 +535,7 @@ mod tests {
                 tags: vec![],
                 creator_steam_id: None,
                 creator_name: None,
+                content_manifest: None,
                 fetched_at: now,
             })
         };
@@ -570,6 +576,7 @@ mod tests {
                 tags: vec!["1.5".into(), "Mod".into()],
                 creator_steam_id: None,
                 creator_name: None,
+                content_manifest: None,
                 fetched_at: now,
             }),
         );

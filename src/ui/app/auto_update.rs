@@ -11,8 +11,9 @@ use crate::process_guard::{RuntimeGuardStatus, launch_rimworld};
 use crate::sync::SyncProgress;
 use crate::ui::state::Tone;
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Steam needs a moment after starting before Steamworks can sign in through it.
 const STEAM_SETTLE: Duration = Duration::from_secs(20);
@@ -20,6 +21,8 @@ const STEAM_SETTLE: Duration = Duration::from_secs(20);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Lets Steam notice the Steamworks helper has exited before a launch.
 const HELPER_EXIT_GRACE: Duration = Duration::from_millis(1500);
+/// Reuse a recent clean update check on Launch if Steam hasn't touched `appworkshop_*.acf`.
+const CLEAN_CHECK_TTL: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchTarget {
@@ -42,6 +45,11 @@ pub(crate) struct AutoUpdate {
     retried: bool,
     /// When Steam counts as ready for Steamworks; `None` while it is not running.
     steam_ready_at: Option<Instant>,
+    /// Legacy items Steam already confirmed had nothing to download for a given
+    /// Web API `time_updated`, so we never wait 8 s on them twice.
+    confirmed_current: HashMap<u64, i64>,
+    /// Timestamp + `appworkshop_*.acf` mtime of the last clean update check.
+    last_clean_check: Option<(Instant, Option<SystemTime>)>,
 }
 
 impl AutoUpdate {
@@ -51,11 +59,43 @@ impl AutoUpdate {
             running: false,
             retried: false,
             steam_ready_at: steam_running.then(Instant::now),
+            confirmed_current: HashMap::new(),
+            last_clean_check: None,
         }
     }
 
     fn steam_ready(&self) -> bool {
         self.steam_ready_at.is_some_and(|t| Instant::now() >= t)
+    }
+
+    fn has_fresh_clean_check(&self, paths: &crate::config::ResolvedPaths) -> bool {
+        let Some((at, prev_mtime)) = self.last_clean_check else {
+            return false;
+        };
+        at.elapsed() < CLEAN_CHECK_TTL && mod_updates::appworkshop_mtime(paths) == prev_mtime
+    }
+
+    /// Consumes a queued background auto-update when an Apply sync is about to
+    /// open a Steamworks session anyway, so both share one helper process.
+    pub(crate) fn take_pending_for_sync(&mut self) -> Option<HashMap<u64, i64>> {
+        if self.pending.is_some() && !self.running {
+            self.pending = None;
+            Some(self.confirmed_current.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_confirmed_current(&mut self, entries: impl IntoIterator<Item = (u64, i64)>) {
+        for (wid, ts) in entries {
+            if ts > 0 {
+                self.confirmed_current.insert(wid, ts);
+            }
+        }
+    }
+
+    pub(crate) fn mark_clean_check(&mut self, paths: &crate::config::ResolvedPaths) {
+        self.last_clean_check = Some((Instant::now(), mod_updates::appworkshop_mtime(paths)));
     }
 }
 
@@ -111,7 +151,9 @@ impl ProgressionApp {
             cx.notify();
             return;
         }
-        let update_first = self.config.auto_update_mods && self.guard_status.steam_running;
+        let update_first = self.config.auto_update_mods
+            && self.guard_status.steam_running
+            && !self.auto_update.has_fresh_clean_check(&self.paths);
         if update_first {
             self.auto_update.pending = None;
             self.spawn_mod_update(UpdateTrigger::Launch(target), cx);
@@ -133,16 +175,22 @@ impl ProgressionApp {
         });
         let paths = self.paths.clone();
         let client = self.web_client.clone();
+        let skip_current = self.auto_update.confirmed_current.clone();
         let tx = self.event_tx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
-            let result = mod_updates::update_mods(&paths, client.as_ref(), |fraction, label| {
-                let _ = progress_tx
-                    .send_blocking(WorkerEvent::SyncProgress(SyncProgress { fraction, label }));
-            })
+            let result = mod_updates::update_mods(
+                &paths,
+                client.as_ref(),
+                &skip_current,
+                |fraction, label| {
+                    let _ = progress_tx
+                        .send_blocking(WorkerEvent::SyncProgress(SyncProgress { fraction, label }));
+                },
+            )
             .map_err(|e| format!("{e:#}"));
             let opened_steamworks = result.as_ref().map_or(true, |o| {
-                !o.updated.is_empty() || o.already_current > 0 || !o.failed.is_empty()
+                !o.updated.is_empty() || !o.already_current.is_empty() || !o.failed.is_empty()
             });
             if matches!(trigger, UpdateTrigger::Launch(_)) && opened_steamworks {
                 thread::sleep(HELPER_EXIT_GRACE);
@@ -173,8 +221,13 @@ impl ProgressionApp {
             cx.notify();
             return;
         }
-        if result.is_ok() {
+        if let Ok(outcome) = &result {
             self.auto_update.retried = false;
+            self.auto_update
+                .record_confirmed_current(outcome.already_current.iter().copied());
+            if outcome.failed.is_empty() {
+                self.auto_update.mark_clean_check(&self.paths);
+            }
         }
         let updated = result.as_ref().map_or(0, |o| o.updated.len());
         self.apply_state = if updated > 0 {

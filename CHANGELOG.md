@@ -2,12 +2,16 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.9 - 2026-12-07
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.9-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.9-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Changed
-- Installations, removals, and permanent Workshop deletions now subscribe and unsubscribe in concurrent windows with real Steamworks completion tracking instead of sleeping sequentially between mods, and removals run alongside installations in the same pass.
-- Automatic mod updates now compare Workshop content manifests (`hcontent_file`) to skip description-only edits that previously caused 8-second stalls, remember confirmed-current mods and recent clean checks before Launch RimWorld, and piggyback onto Apply in one Steamworks session when both are pending.
-- Folder deletions run on a background worker pool and `ModsConfig.xml` / history checkpoints flush once per poll tick instead of rewriting on every individual mod.
+- Installations, removals, and permanent Workshop deletions now subscribe and unsubscribe concurrently in batches with real Steam completion tracking instead of sleeping sequentially between mods, and removals run alongside installations in the same pass.
+- Automatic mod updates now compare Workshop content manifests to skip description-only edits that previously caused 8-second stalls, reuse fresh metadata and recent clean checks before **Launch RimWorld**, and run alongside **Apply** in one Steam session when both are due.
+- Mod folder deletions now run in the background and config/history saves are batched per tick instead of rewriting on every individual mod.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.8...v1.9
 
 ## 1.8 - 2026-12-06
 

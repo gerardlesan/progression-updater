@@ -165,7 +165,6 @@ mod tests {
             rimworld_dir: tmp.join("rimworld_game"),
             steam_api_so_path: tmp.join("rimworld_game/libsteam_api.so"),
             steam_bin: "steam".into(),
-            steam_root: tmp.join("steam"),
         };
         (dirs, paths)
     }

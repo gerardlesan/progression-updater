@@ -145,8 +145,7 @@ pub struct Config {
     #[serde(default)]
     pub empty_delta_view: EmptyDeltaView,
     /// Update Workshop mods when the app opens, when Steam starts and before
-    /// launching RimWorld (and in the `--prelaunch` Steam launch option). Off
-    /// until the user turns it on.
+    /// launching RimWorld from this app. Off until the user turns it on.
     #[serde(default)]
     pub auto_update_mods: bool,
 }
@@ -260,7 +259,6 @@ impl Config {
             rimworld_dir: native(rimworld_dir),
             steam_api_so_path: native(steam_api_so_path),
             steam_bin,
-            steam_root: native(steam_root),
         }
     }
 }
@@ -358,8 +356,6 @@ pub struct ResolvedPaths {
     pub rimworld_dir: PathBuf,
     pub steam_api_so_path: PathBuf,
     pub steam_bin: String,
-    /// The Steam install (holds `userdata/` with each account's launch options).
-    pub steam_root: PathBuf,
 }
 
 #[cfg(test)]

@@ -104,17 +104,14 @@ impl ProgressionApp {
         }
     }
 
-    /// Launch RimWorld, updating mods first when automatic updates are on. The
-    /// Steam launch option already updates on every launch, so it is not doubled.
+    /// Launch RimWorld, updating mods first when automatic updates are on.
     pub(crate) fn request_launch(&mut self, target: LaunchTarget, cx: &mut Context<Self>) {
         self.launch_save_menu_open = false;
         if self.is_syncing() || self.guard_status.rimworld_running {
             cx.notify();
             return;
         }
-        let update_first = self.config.auto_update_mods
-            && self.guard_status.steam_running
-            && !mod_updates::wrapper_installed(&self.paths.steam_root);
+        let update_first = self.config.auto_update_mods && self.guard_status.steam_running;
         if update_first {
             self.auto_update.pending = None;
             self.spawn_mod_update(UpdateTrigger::Launch(target), cx);
@@ -135,19 +132,15 @@ impl ProgressionApp {
             label: label.into(),
         });
         let paths = self.paths.clone();
-        let dirs = self.dirs.clone();
         let client = self.web_client.clone();
         let tx = self.event_tx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
-            let result = match mod_updates::lock_updates(&dirs, false) {
-                None => Err("another mod update is already running".to_string()),
-                Some(_lock) => mod_updates::update_mods(&paths, client.as_ref(), |fraction, label| {
-                    let _ = progress_tx
-                        .send_blocking(WorkerEvent::SyncProgress(SyncProgress { fraction, label }));
-                })
-                .map_err(|e| format!("{e:#}")),
-            };
+            let result = mod_updates::update_mods(&paths, client.as_ref(), |fraction, label| {
+                let _ = progress_tx
+                    .send_blocking(WorkerEvent::SyncProgress(SyncProgress { fraction, label }));
+            })
+            .map_err(|e| format!("{e:#}"));
             let opened_steamworks = result.as_ref().map_or(true, |o| {
                 !o.updated.is_empty() || o.already_current > 0 || !o.failed.is_empty()
             });
@@ -269,23 +262,5 @@ impl ProgressionApp {
             text = format!("{text}. {note}");
         }
         self.show_toast_and_wake(text, tone, false, cx);
-    }
-
-    pub(crate) fn copy_launch_option(&mut self, cx: &mut Context<Self>) {
-        let existing = mod_updates::read_launch_options(&self.paths.steam_root)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        let option = mod_updates::compose_launch_option(&mod_updates::wrapper_exe(), &existing);
-        cx.write_to_clipboard(ClipboardItem::new_string(option));
-        let text = if existing.contains(mod_updates::PRELAUNCH_FLAG) {
-            "Copied. It is already set in Steam"
-        } else if existing.trim().is_empty() {
-            "Copied. Paste it in Steam → RimWorld → Properties → Launch Options"
-        } else {
-            "Copied, combined with your current launch options. Replace them in Steam → RimWorld → Properties → Launch Options"
-        };
-        self.show_toast_and_wake(text, Tone::Info, false, cx);
-        cx.notify();
     }
 }

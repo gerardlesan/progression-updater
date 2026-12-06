@@ -14,20 +14,15 @@
 //! the selected branch is a beta rather than stable.
 
 use crate::app_meta::RIMWORLD_APP_ID;
-use crate::config::{AppDirs, Config, ResolvedPaths};
+use crate::config::ResolvedPaths;
 use crate::steam_ugc::SteamUgcSession;
 use crate::steam_web::SteamWebClient;
 use crate::vdf::Vdf;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// Argument that turns the binary into a Steam launch-option wrapper:
-/// `"<exe>" --prelaunch %command%` updates mods, then runs the game command.
-pub const PRELAUNCH_FLAG: &str = "--prelaunch";
 
 /// How long one item may sit without download progress before it is given up.
 const PER_ITEM_TIMEOUT: Duration = Duration::from_secs(120);
@@ -169,13 +164,11 @@ pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) ->
 
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOutcome {
-    pub checked: usize,
     /// Items Steam downloaded a newer version of.
     pub updated: Vec<(u64, String)>,
     /// Items the Web API called newer but Steam had nothing to download for.
     pub already_current: usize,
     pub failed: Vec<(u64, String, String)>,
-    pub web_error: Option<String>,
 }
 
 impl UpdateOutcome {
@@ -205,11 +198,7 @@ pub fn update_mods(
     if let Some(err) = &check.web_error {
         tracing::warn!("Workshop Web API unavailable, using Steam's records only: {err}");
     }
-    let mut outcome = UpdateOutcome {
-        checked: check.checked,
-        web_error: check.web_error.clone(),
-        ..Default::default()
-    };
+    let mut outcome = UpdateOutcome::default();
     if check.outdated.is_empty() {
         return Ok(outcome);
     }
@@ -234,20 +223,6 @@ pub fn update_mods(
     // Ends the helper, so Steam stops counting RimWorld as running.
     drop(session);
     Ok(outcome)
-}
-
-/// Single-flight across processes: the app and a `--prelaunch` wrapper never
-/// drive Steam at once. Released when the file is dropped.
-pub fn lock_updates(dirs: &AppDirs, wait: bool) -> Option<File> {
-    let _ = fs::create_dir_all(&dirs.data_dir);
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dirs.data_dir.join("mod-update.lock"))
-        .ok()?;
-    let locked = if wait { file.lock().is_ok() } else { file.try_lock().is_ok() };
-    locked.then_some(file)
 }
 
 // ─── The game build ───
@@ -327,168 +302,6 @@ pub fn parse_game_build(text: &str) -> Option<GameBuild> {
 
 pub fn read_game_build(paths: &ResolvedPaths) -> Option<GameBuild> {
     parse_game_build(&fs::read_to_string(appmanifest_path(paths)).ok()?)
-}
-
-// ─── The Steam launch option ───
-
-/// The executable Steam should run: the AppImage itself when packaged as one.
-pub fn wrapper_exe() -> PathBuf {
-    std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from(crate::app_meta::APP_SLUG))
-}
-
-/// RimWorld's launch options with the wrapper added, keeping whatever is there
-/// (environment prefixes, other `%command%` wrappers, trailing game arguments).
-pub fn compose_launch_option(exe: &Path, existing: &str) -> String {
-    let existing = existing.trim();
-    if existing.contains(PRELAUNCH_FLAG) {
-        return existing.to_string();
-    }
-    let ours = format!("\"{}\" {PRELAUNCH_FLAG} %command%", exe.display());
-    if existing.is_empty() {
-        ours
-    } else if existing.contains("%command%") {
-        existing.replacen("%command%", &ours, 1)
-    } else {
-        // Plain arguments are appended to the game command by Steam.
-        format!("{ours} {existing}")
-    }
-}
-
-/// RimWorld's launch options per Steam account, most recently used account first.
-pub fn read_launch_options(steam_root: &Path) -> Vec<String> {
-    let Ok(users) = fs::read_dir(steam_root.join("userdata")) else {
-        return Vec::new();
-    };
-    let mut configs: Vec<(std::time::SystemTime, PathBuf)> = users
-        .flatten()
-        .map(|u| u.path().join("config/localconfig.vdf"))
-        .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
-        .collect();
-    configs.sort_by(|a, b| b.0.cmp(&a.0));
-    configs
-        .into_iter()
-        .filter_map(|(_, p)| {
-            let root = Vdf::parse(&fs::read_to_string(p).ok()?);
-            let app = root.path(&[
-                "UserLocalConfigStore",
-                "Software",
-                "Valve",
-                "Steam",
-                "apps",
-                &RIMWORLD_APP_ID.to_string(),
-            ])?;
-            Some(app.str("LaunchOptions").unwrap_or_default().to_string())
-        })
-        .collect()
-}
-
-/// The wrapper is in RimWorld's Steam launch options.
-pub fn wrapper_installed(steam_root: &Path) -> bool {
-    read_launch_options(steam_root)
-        .first()
-        .is_some_and(|opts| opts.contains(PRELAUNCH_FLAG))
-}
-
-// ─── `--prelaunch` ───
-
-/// Entry point of `"<exe>" --prelaunch %command%`: updates mods (when automatic
-/// updates are on), then runs the game command Steam passed and returns its
-/// exit code. Never blocks the game on an update failure.
-pub fn run_prelaunch(command: &[String], launch_env: &crate::process_guard::SteamLaunchEnv) -> i32 {
-    let dirs = AppDirs::discover().ok();
-    let mut log = dirs
-        .as_ref()
-        .and_then(|d| {
-            let _ = fs::create_dir_all(&d.data_dir);
-            File::create(d.data_dir.join("prelaunch.log")).ok()
-        });
-    let mut note = |line: &str| {
-        if let Some(f) = log.as_mut() {
-            let _ = writeln!(f, "[{}] {line}", chrono::Local::now().format("%H:%M:%S"));
-        }
-    };
-    if command.is_empty() {
-        note("no game command given; use `--prelaunch %command%` in Steam's launch options");
-        return 2;
-    }
-    note(&format!("game command: {}", command.join(" ")));
-
-    if let Some(dirs) = &dirs {
-        let config = Config::load(dirs).unwrap_or_default();
-        let paths = config.resolve_paths();
-        if let Some(build) = read_game_build(&paths) {
-            note(&format!(
-                "RimWorld build {} on branch `{}`{}",
-                build.build_id,
-                build.branch,
-                if build.update_pending { " (update pending)" } else { "" }
-            ));
-            if !build.on_stable() {
-                crate::process_guard::notify_desktop(
-                    "RimWorld is not on stable",
-                    &build.launch_note().unwrap_or_default(),
-                );
-            }
-        }
-        if config.auto_update_mods {
-            match lock_updates(dirs, true) {
-                Some(_lock) => {
-                    let mut announced = false;
-                    let result = update_mods(&paths, None, |_, label| {
-                        if !announced && label.starts_with("Connecting") {
-                            announced = true;
-                            crate::process_guard::notify_desktop(
-                                "Updating RimWorld mods",
-                                "RimWorld starts as soon as Steam has downloaded them.",
-                            );
-                        }
-                    });
-                    match result {
-                        Ok(outcome) => {
-                            note(&format!(
-                                "checked {} mods: {} updated, {} already current, {} failed",
-                                outcome.checked,
-                                outcome.updated.len(),
-                                outcome.already_current,
-                                outcome.failed.len()
-                            ));
-                            for (wid, title) in &outcome.updated {
-                                note(&format!("updated {wid} {title}"));
-                            }
-                            for (wid, title, err) in &outcome.failed {
-                                note(&format!("failed {wid} {title}: {err}"));
-                            }
-                            if let Some(err) = &outcome.web_error {
-                                note(&format!("Web API unavailable: {err}"));
-                            }
-                            if !outcome.failed.is_empty()
-                                && let Some(summary) = outcome.summary()
-                            {
-                                crate::process_guard::notify_desktop("RimWorld mod updates", &summary);
-                            }
-                        }
-                        Err(e) => {
-                            note(&format!("update failed, starting anyway: {e:#}"));
-                            crate::process_guard::notify_desktop(
-                                "RimWorld mods were not updated",
-                                &format!("{e:#}"),
-                            );
-                        }
-                    }
-                }
-                None => note("could not take the update lock; starting without updating"),
-            }
-        } else {
-            note("automatic mod updates are off in Settings");
-        }
-    }
-
-    note("starting the game");
-    drop(note);
-    crate::process_guard::run_game(command, launch_env)
 }
 
 #[cfg(test)]
@@ -587,44 +400,6 @@ mod tests {
         let switching = r#""AppState" { "buildid" "5" "StateFlags" "4"
             "UserConfig" { "BetaKey" "public" } "MountedConfig" { "BetaKey" "unstable" } }"#;
         assert!(parse_game_build(switching).unwrap().update_pending);
-    }
-
-    #[test]
-    fn composes_launch_options_around_existing_ones() {
-        let exe = Path::new("/home/u/.local/bin/progressionupdt");
-        let ours = "\"/home/u/.local/bin/progressionupdt\" --prelaunch %command%";
-        assert_eq!(compose_launch_option(exe, ""), ours);
-        assert_eq!(
-            compose_launch_option(exe, "/bin/rw-optimize --wrap -- %command%"),
-            format!("/bin/rw-optimize --wrap -- {ours}")
-        );
-        assert_eq!(
-            compose_launch_option(exe, "SDL_VIDEO_DRIVER=wayland %command% -popupwindow"),
-            format!("SDL_VIDEO_DRIVER=wayland {ours} -popupwindow")
-        );
-        assert_eq!(compose_launch_option(exe, "-popupwindow"), format!("{ours} -popupwindow"));
-        let already = format!("gamemoderun {ours}");
-        assert_eq!(compose_launch_option(exe, &already), already);
-    }
-
-    #[test]
-    fn finds_launch_options_of_the_latest_account() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = tmp.path().join("userdata/42/config");
-        fs::create_dir_all(&cfg).unwrap();
-        fs::write(
-            cfg.join("localconfig.vdf"),
-            r#""UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" {
-                "294100" { "LaunchOptions" "\"/x/progressionupdt\" --prelaunch %command%" }
-                "10" { "LaunchOptions" "other" } } } } } }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            read_launch_options(tmp.path()),
-            vec!["\"/x/progressionupdt\" --prelaunch %command%".to_string()]
-        );
-        assert!(wrapper_installed(tmp.path()));
-        assert!(!wrapper_installed(&tmp.path().join("nowhere")));
     }
 
     #[test]

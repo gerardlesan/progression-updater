@@ -438,12 +438,10 @@ impl ProgressionApp {
         )
     }
 
-    /// The automatic mod updates toggle, plus the Steam launch option that
-    /// extends them to launches from Steam's own library.
+    /// The automatic mod updates toggle.
     fn render_auto_update_setting(&self, cx: &mut Context<Self>) -> Div {
         let p = palette();
         let on = self.settings.auto_update_mods;
-        let wrapper = crate::mod_updates::wrapper_installed(&self.paths.steam_root);
 
         let toggle = h_flex()
             .id("settings-auto-update-toggle")
@@ -471,33 +469,6 @@ impl ProgressionApp {
                     .child("Keep mods updated automatically"),
             );
 
-        let launch_option_btn = div()
-            .id("settings-copy-launch-option")
-            .h(px(30.))
-            .px_3()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.surface_raised)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(p.text)
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.surface_hover))
-            .child(metal(icon::COPY, px(13.)))
-            .child("Copy Steam launch option")
-            .on_click(cx.listener(|this, _, _, cx| this.copy_launch_option(cx)));
-
-        let launch_status = if wrapper {
-            ("Set in Steam", p.add)
-        } else {
-            ("Not set in Steam", p.text_subtle)
-        };
-
         v_flex()
             .mt_1()
             .p_3()
@@ -514,41 +485,6 @@ impl ProgressionApp {
                     .child(
                         "When on, outdated Workshop mods are updated when this app opens, when Steam starts, and before Launch RimWorld. Steam installs the newest stable RimWorld build at launch.",
                     ),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text)
-                                            .child("Launches from Steam"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(launch_status.1)
-                                            .child(launch_status.0),
-                                    ),
-                            )
-                            .child(div().text_xs().text_color(p.text_subtle).child(
-                                "Paste into Steam → RimWorld → Properties → Launch Options to also update mods when RimWorld starts from Steam.",
-                            )),
-                    )
-                    .child(launch_option_btn),
             )
     }
 

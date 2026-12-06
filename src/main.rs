@@ -126,9 +126,8 @@ fn run_readonly_check() -> anyhow::Result<()> {
         None => println!("RimWorld: no Steam app manifest found"),
     }
     println!(
-        "Automatic mod updates: {} (Steam launch option {})",
-        if cfg.auto_update_mods { "on" } else { "off" },
-        if mod_updates::wrapper_installed(&paths.steam_root) { "set" } else { "not set" }
+        "Automatic mod updates: {}",
+        if cfg.auto_update_mods { "on" } else { "off" }
     );
     match mod_updates::check_outdated(&paths, Some(&client)) {
         Ok(check) => {
@@ -177,8 +176,6 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 }
 
 fn main() {
-    // What Steam gave a game it launches, before the next line overwrites it.
-    let launch_env = process_guard::SteamLaunchEnv::capture();
     // Must run before `tracing` or GPUI spawns threads (POSIX `setenv` data-race safety).
     steam_ugc::init_steam_app_id_env();
 
@@ -189,12 +186,6 @@ fn main() {
         let so_path = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
         std::process::exit(steam_ugc::run_host(&so_path));
     }
-    // Steam launch option `"<exe>" --prelaunch %command%`: no window, no stdout
-    // (the game owns it); the wrapper writes `prelaunch.log` instead.
-    if args.get(1).map(String::as_str) == Some(mod_updates::PRELAUNCH_FLAG) {
-        std::process::exit(mod_updates::run_prelaunch(&args[2..], &launch_env));
-    }
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

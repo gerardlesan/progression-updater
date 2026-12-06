@@ -37,8 +37,6 @@ Steam updates Workshop mods lazily, and with a pack this size some can stay outd
 
 A mod counts as outdated when Steam's own records or the Steam Workshop say a newer version exists than the one on disk. RimWorld itself is launched through Steam, which installs a pending RimWorld update first. If RimWorld is set to a beta branch instead of stable, the app tells you so.
 
-To get the same updates when you press Play in Steam's library, click **Copy Steam launch option** in Settings and paste it into Steam → RimWorld → Properties → Launch Options. It keeps any launch options you already have. The game then starts once the updates finish; what happened is written to `prelaunch.log` next to the history file.
-
 ## Is it safe to remove mid-save?
 
 Each pending removal is checked against the save you're playing. Pick a `.rws` file in the toolbar, or choose **Static only** if you're starting a new colony. The check looks at which active mods depend on it, its XML and code, what your save actually contains, and any notes from the mod author.

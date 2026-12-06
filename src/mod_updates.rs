@@ -15,17 +15,23 @@
 
 use crate::app_meta::RIMWORLD_APP_ID;
 use crate::config::ResolvedPaths;
+use crate::state_store::WorkshopItemMeta;
 use crate::steam_ugc::SteamUgcSession;
 use crate::steam_web::SteamWebClient;
 use crate::vdf::Vdf;
 use anyhow::{Context, Result};
+use chrono::{Duration as ChronoDuration, Utc};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long one item may sit without download progress before it is given up.
 const PER_ITEM_TIMEOUT: Duration = Duration::from_secs(120);
+/// Reuse `MetadataCache` entries fetched within this window (e.g. from Refresh)
+/// instead of re-querying Steam Web API for the same items seconds later.
+const FRESH_CACHE_AGE_SECS: i64 = 300;
 
 // ─── Workshop items ───
 
@@ -152,9 +158,14 @@ pub struct OutdatedCheck {
     pub web_error: Option<String>,
 }
 
-/// Compares every installed Workshop item against Steam's records and the Web API.
-pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) -> Result<OutdatedCheck> {
-    check_outdated_filtered(paths, client, &HashMap::new())
+/// Compares every installed Workshop item against Steam's records and the Web API,
+/// reusing any fresh `cached` entries (fetched within [`FRESH_CACHE_AGE_SECS`]).
+pub fn check_outdated(
+    paths: &ResolvedPaths,
+    client: Option<&SteamWebClient>,
+    cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
+) -> Result<OutdatedCheck> {
+    check_outdated_filtered(paths, client, cached, &HashMap::new())
 }
 
 /// Like [`check_outdated`], skipping items in `skip_current` that Steam already
@@ -162,6 +173,7 @@ pub fn check_outdated(paths: &ResolvedPaths, client: Option<&SteamWebClient>) ->
 pub fn check_outdated_filtered(
     paths: &ResolvedPaths,
     client: Option<&SteamWebClient>,
+    cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
     skip_current: &HashMap<u64, i64>,
 ) -> Result<OutdatedCheck> {
     let acf = appworkshop_path(paths);
@@ -171,32 +183,57 @@ pub fn check_outdated_filtered(
     // Only items whose folder is really there; the manifest can lag behind deletes.
     installed.retain(|wid, _| paths.workshop_content_dir.join(wid.to_string()).is_dir());
 
-    let ids: Vec<u64> = installed.keys().copied().collect();
     let mut web_versions: HashMap<u64, WebVersion> = HashMap::new();
     let mut web_times: HashMap<u64, i64> = HashMap::new();
     let mut titles: HashMap<u64, String> = HashMap::new();
-    let mut web_error = None;
-    let fetched = match client {
-        Some(c) => c.fetch_file_details(&ids),
-        None => SteamWebClient::new().and_then(|c| c.fetch_file_details(&ids)),
-    };
-    match fetched {
-        Ok((live, _dead)) => {
-            for (wid, meta) in live {
-                if meta.time_updated > 0 {
-                    web_times.insert(wid, meta.time_updated);
-                }
-                web_versions.insert(
-                    wid,
-                    WebVersion {
-                        time_updated: meta.time_updated,
-                        manifest: meta.content_manifest,
-                    },
-                );
-                titles.insert(wid, meta.title);
+    let mut ids_to_fetch: Vec<u64> = Vec::new();
+    let fresh_cutoff = Utc::now() - ChronoDuration::seconds(FRESH_CACHE_AGE_SECS);
+
+    for &wid in installed.keys() {
+        if let Some(meta) = cached.and_then(|c| c.get(&wid))
+            && meta.fetched_at >= fresh_cutoff
+            && meta.content_manifest.is_some()
+        {
+            if meta.time_updated > 0 {
+                web_times.insert(wid, meta.time_updated);
             }
+            web_versions.insert(
+                wid,
+                WebVersion {
+                    time_updated: meta.time_updated,
+                    manifest: meta.content_manifest.clone(),
+                },
+            );
+            titles.insert(wid, meta.title.clone());
+        } else {
+            ids_to_fetch.push(wid);
         }
-        Err(e) => web_error = Some(format!("{e:#}")),
+    }
+
+    let mut web_error = None;
+    if !ids_to_fetch.is_empty() {
+        let fetched = match client {
+            Some(c) => c.fetch_file_details(&ids_to_fetch),
+            None => SteamWebClient::new().and_then(|c| c.fetch_file_details(&ids_to_fetch)),
+        };
+        match fetched {
+            Ok((live, _dead)) => {
+                for (wid, meta) in live {
+                    if meta.time_updated > 0 {
+                        web_times.insert(wid, meta.time_updated);
+                    }
+                    web_versions.insert(
+                        wid,
+                        WebVersion {
+                            time_updated: meta.time_updated,
+                            manifest: meta.content_manifest,
+                        },
+                    );
+                    titles.insert(wid, meta.title);
+                }
+            }
+            Err(e) => web_error = Some(format!("{e:#}")),
+        }
     }
 
     let outdated = find_outdated(&installed, &web_versions, skip_current)
@@ -230,6 +267,9 @@ pub struct UpdateOutcome {
     /// paired with the Web API `time_updated` seen when confirmed current.
     pub already_current: Vec<(u64, i64)>,
     pub failed: Vec<(u64, String, String)>,
+    /// True only when the Web API check completed without errors (used to gate
+    /// caching a clean check so outages never suppress Launch updates).
+    pub web_ok: bool,
 }
 
 impl UpdateOutcome {
@@ -252,15 +292,19 @@ impl UpdateOutcome {
 pub fn update_mods(
     paths: &ResolvedPaths,
     client: Option<&SteamWebClient>,
+    cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
     skip_current: &HashMap<u64, i64>,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<UpdateOutcome> {
     on_progress(0.03, "Checking Workshop mods for updates…".into());
-    let check = check_outdated_filtered(paths, client, skip_current)?;
+    let check = check_outdated_filtered(paths, client, cached, skip_current)?;
     if let Some(err) = &check.web_error {
         tracing::warn!("Workshop Web API unavailable, using Steam's records only: {err}");
     }
-    let mut outcome = UpdateOutcome::default();
+    let mut outcome = UpdateOutcome {
+        web_ok: check.web_error.is_none(),
+        ..UpdateOutcome::default()
+    };
     if check.outdated.is_empty() {
         return Ok(outcome);
     }
@@ -503,5 +547,64 @@ mod tests {
         assert_eq!(o.summary().unwrap(), "Updated 1 mod to the newest version");
         o.failed.push((2, "B".into(), "timed out".into()));
         assert_eq!(o.summary().unwrap(), "Updated 1 mod, 1 could not be updated");
+    }
+
+    #[test]
+    fn check_outdated_reuses_fresh_cached_manifests_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workshop = tmp.path().join("workshop");
+        let content = workshop.join("content").join("294100");
+        fs::create_dir_all(content.join("200")).unwrap();
+        fs::create_dir_all(content.join("300")).unwrap();
+        let acf = r#"
+"AppWorkshop"
+{
+    "WorkshopItemsInstalled"
+    {
+        "200" { "timeupdated" "2000" "manifest" "m200" }
+        "300" { "timeupdated" "3000" "manifest" "m300" }
+    }
+}
+"#;
+        fs::write(workshop.join(format!("appworkshop_{RIMWORLD_APP_ID}.acf")), acf).unwrap();
+
+        let paths = ResolvedPaths {
+            rimworld_dir: tmp.path().to_path_buf(),
+            rimworld_data_dir: tmp.path().join("Data"),
+            workshop_content_dir: content,
+            local_mods_dir: tmp.path().join("Mods"),
+            mods_config_path: tmp.path().join("ModsConfig.xml"),
+            saves_dir: tmp.path().join("Saves"),
+            steam_api_so_path: tmp.path().join("libsteam_api.so"),
+            steam_bin: "steam".into(),
+        };
+        let now = Utc::now();
+        let make_meta = |wid: u64, manifest: &str, ts: i64| {
+            Arc::new(WorkshopItemMeta {
+                workshop_id: wid,
+                title: format!("Mod {wid}"),
+                description: String::new(),
+                preview_url: None,
+                file_size: 1,
+                time_updated: ts,
+                time_created: 1,
+                subscriptions: 1,
+                tags: vec![],
+                creator_steam_id: None,
+                creator_name: None,
+                content_manifest: Some(manifest.into()),
+                fetched_at: now,
+            })
+        };
+        let cached = HashMap::from([
+            (200, make_meta(200, "m200", 9999)),     // same manifest -> current
+            (300, make_meta(300, "m300-new", 3000)), // new manifest -> outdated
+        ]);
+
+        // Both installed mods are freshly cached, so zero HTTP requests are made.
+        let check = check_outdated_filtered(&paths, None, Some(&cached), &HashMap::new()).unwrap();
+        assert_eq!(check.checked, 2);
+        assert_eq!(check.web_error, None);
+        assert_eq!(check.outdated, vec![(300, "Mod 300".into())]);
     }
 }

@@ -5,7 +5,7 @@ use crate::local_mods::{
 use crate::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
 use crate::process_guard::RuntimeGuardStatus;
 use crate::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
-use crate::steam_ugc::{SteamUgcSession, SyncBatchEvent};
+use crate::steam_ugc::{SteamUgcSession, SyncBatchEvent, SyncBatchSpec};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ pub struct SyncProgress {
     pub label: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SyncOutcome {
     pub succeeded: Vec<HistoryItem>,
     pub failed: HashMap<u64, String>,
@@ -54,29 +54,89 @@ pub struct SyncOutcome {
     pub failed_updates: Vec<(u64, String, String)>,
 }
 
-/// Runs Apply or Rollback atomically per mod:
-/// 1. Checks process guards (Steam running, RimWorld & RimSort closed).
-/// 2. Reads `About.xml` for every Removal *before* unsubscribing so we know its `packageId`.
-/// 3. Opens the Steamworks helper once and runs removals, installations, and any
-///    piggybacked mod updates simultaneously with a concurrent RPC window and
-///    batched helper polling.
-/// 4. Offloads directory deletions to a background thread pool and flushes
-///    `ModsConfig.xml` + `history.json` once per poll tick for crash-safe checkpoints
-///    without per-mod disk rewrite storms.
-pub fn execute_sync<F>(
-    paths: &ResolvedPaths,
-    dirs: &AppDirs,
-    items: &[SyncActionItem],
-    is_rollback: bool,
-    on_progress: F,
-) -> Result<SyncOutcome>
+/// Spawns up to `DELETE_POOL_THREADS` scoped workers pulling tasks from one channel.
+fn spawn_scoped_pool<'scope, 'env, T, F>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    max_tasks: usize,
+    handle: F,
+) -> mpsc::Sender<T>
 where
-    F: FnMut(SyncProgress),
+    T: Send + 'scope,
+    F: Fn(T) + Send + Sync + 'scope,
 {
-    execute_sync_with_updates(paths, dirs, items, &[], is_rollback, on_progress)
+    let (tx, rx) = mpsc::channel::<T>();
+    let rx = Arc::new(Mutex::new(rx));
+    let handle = Arc::new(handle);
+    for _ in 0..max_tasks.min(DELETE_POOL_THREADS) {
+        let rx = Arc::clone(&rx);
+        let handle = Arc::clone(&handle);
+        scope.spawn(move || {
+            loop {
+                let task = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(task) = task else { break };
+                handle(task);
+            }
+        });
+    }
+    tx
 }
 
-pub fn execute_sync_with_updates<F>(
+/// Scans local mods and drops any already-removed Workshop IDs so folders still
+/// being deleted on background threads can never inject stale ordering hints.
+fn build_order_context(
+    paths: &ResolvedPaths,
+    mods_cfg: &ModsConfig,
+    target_ver: Option<&str>,
+    removed_wids: &HashSet<u64>,
+) -> LoadOrderContext {
+    let mut local_index = LocalModIndex::scan_for_version(paths, target_ver);
+    if !removed_wids.is_empty() {
+        local_index.by_workshop_id.retain(|wid, _| !removed_wids.contains(wid));
+        local_index
+            .by_package_id
+            .retain(|_, info| info.workshop_id.is_none_or(|w| !removed_wids.contains(&w)));
+    }
+    LoadOrderContext::build(mods_cfg, &local_index)
+}
+
+fn record_sync_history(
+    history: &mut HistoryStore,
+    is_rollback: bool,
+    run_block_id: &str,
+    item: &SyncActionItem,
+    package_id: Option<String>,
+    action: ChangeKind,
+) -> (HistoryItem, bool) {
+    let hist_item = HistoryItem {
+        workshop_id: item.workshop_id,
+        package_id,
+        title: item.title.clone(),
+        action,
+        rolled_back: false,
+        rolled_back_at: None,
+    };
+    let dirty = if is_rollback {
+        if let Some(src_bid) = &item.source_block_id {
+            history.record_rollback(&[(src_bid.clone(), item.workshop_id)], vec![hist_item.clone()]);
+            true
+        } else {
+            false
+        }
+    } else {
+        history.append_to_block(run_block_id, BlockKind::Apply, hist_item.clone());
+        true
+    };
+    (hist_item, dirty)
+}
+
+/// Runs Apply or Rollback atomically per mod (and any piggybacked Workshop
+/// updates in the same Steamworks helper session):
+/// 1. Checks process guards (Steam running, RimWorld & RimSort closed).
+/// 2. Reads `About.xml` for every Removal *before* unsubscribing so we know its `packageId`.
+/// 3. Runs removals, installations, and updates simultaneously in one `sync_batch`.
+/// 4. Offloads folder deletions to a background pool and flushes `ModsConfig.xml`
+///    + `history.json` once per poll tick for crash-safe checkpoints.
+pub fn execute_sync<F>(
     paths: &ResolvedPaths,
     dirs: &AppDirs,
     items: &[SyncActionItem],
@@ -88,14 +148,7 @@ where
     F: FnMut(SyncProgress),
 {
     if items.is_empty() && extra_updates.is_empty() {
-        return Ok(SyncOutcome {
-            succeeded: Vec::new(),
-            failed: HashMap::new(),
-            backup_path: None,
-            updated_mods: Vec::new(),
-            already_current_updates: Vec::new(),
-            failed_updates: Vec::new(),
-        });
+        return Ok(SyncOutcome::default());
     }
 
     let guard = RuntimeGuardStatus::probe();
@@ -166,12 +219,8 @@ where
 
     let has_activations = add_by_wid.values().any(|i| i.activate_on_add);
     let mut removals_remaining = remove_batch.len();
-    let mut order_ctx: Option<LoadOrderContext> = if has_activations && removals_remaining == 0 {
-        let local_index = LocalModIndex::scan_for_version(paths, target_ver.as_deref());
-        Some(LoadOrderContext::build(&mods_cfg, &local_index))
-    } else {
-        None
-    };
+    let mut removed_wids: HashSet<u64> = HashSet::new();
+    let mut order_ctx: Option<LoadOrderContext> = None;
     let mut deferred_activations: Vec<ModOrderHints> = Vec::new();
     let mut mods_cfg_dirty = false;
     let mut history_dirty = false;
@@ -199,16 +248,16 @@ where
         Ok(())
     };
 
-    let apply_deferred_activations = |order_ctx: &mut Option<LoadOrderContext>,
-                                      deferred: &mut Vec<ModOrderHints>,
-                                      mods_cfg: &mut ModsConfig,
-                                      mods_cfg_dirty: &mut bool| {
+    let apply_activations = |order_ctx: &mut Option<LoadOrderContext>,
+                             deferred: &mut Vec<ModOrderHints>,
+                             mods_cfg: &mut ModsConfig,
+                             mods_cfg_dirty: &mut bool,
+                             removed_wids: &HashSet<u64>| {
         if !has_activations || deferred.is_empty() {
             return;
         }
         let ctx = order_ctx.get_or_insert_with(|| {
-            let local_index = LocalModIndex::scan_for_version(paths, target_ver.as_deref());
-            LoadOrderContext::build(mods_cfg, &local_index)
+            build_order_context(paths, mods_cfg, target_ver.as_deref(), removed_wids)
         });
         for hints in deferred.drain(..) {
             if mods_cfg.insert_with_context(&hints, ctx) {
@@ -217,38 +266,24 @@ where
         }
     };
 
-    // Run removals, installations, and updates simultaneously while a small
-    // scoped thread pool deletes removed Workshop folders in the background.
     std::thread::scope(|scope| {
-        let (del_tx, del_rx) = mpsc::channel::<PathBuf>();
-        let del_rx = Arc::new(Mutex::new(del_rx));
-        let worker_count = remove_batch.len().min(DELETE_POOL_THREADS);
-        for _ in 0..worker_count {
-            let rx = Arc::clone(&del_rx);
-            scope.spawn(move || {
-                loop {
-                    let path = {
-                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.recv()
-                    };
-                    let Ok(dir) = path else {
-                        break;
-                    };
-                    if dir.exists() {
-                        let _ = std::fs::remove_dir_all(&dir);
-                    }
-                }
-            });
-        }
+        let del_tx = spawn_scoped_pool(scope, remove_batch.len(), |dir: PathBuf| {
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
 
+        let spec = SyncBatchSpec {
+            removals: &remove_batch,
+            installs: &add_batch,
+            updates: &update_batch,
+            workshop_content_dir: Some(&paths.workshop_content_dir),
+            uninstall_timeout: Duration::from_secs(45),
+            install_timeout: Duration::from_secs(180),
+            update_timeout: Duration::from_secs(120),
+        };
         session.sync_batch(
-            &remove_batch,
-            &add_batch,
-            &update_batch,
-            &paths.workshop_content_dir,
-            Duration::from_secs(45),
-            Duration::from_secs(180),
-            Duration::from_secs(120),
+            &spec,
             |batch_frac, label| {
                 let frac = (0.05 + batch_frac * 0.88).clamp(0.05, 0.93);
                 on_progress(SyncProgress { fraction: frac, label });
@@ -261,38 +296,23 @@ where
                     };
                     match res {
                         Ok(()) => {
-                            let mod_dir = paths.workshop_content_dir.join(wid.to_string());
-                            let _ = del_tx.send(mod_dir);
+                            removed_wids.insert(wid);
+                            let _ = del_tx.send(paths.workshop_content_dir.join(wid.to_string()));
                             let pkg = removal_pkg_ids.get(&wid).cloned();
                             if let Some(pkg_id) = &pkg
                                 && mods_cfg.remove_package(pkg_id).unwrap_or(false)
                             {
                                 mods_cfg_dirty = true;
                             }
-                            let hist_item = HistoryItem {
-                                workshop_id: wid,
-                                package_id: pkg,
-                                title: item.title.clone(),
-                                action: ChangeKind::Remove,
-                                rolled_back: false,
-                                rolled_back_at: None,
-                            };
-                            if is_rollback {
-                                if let Some(src_bid) = &item.source_block_id {
-                                    history.record_rollback(
-                                        &[(src_bid.clone(), wid)],
-                                        vec![hist_item.clone()],
-                                    );
-                                    history_dirty = true;
-                                }
-                            } else {
-                                history.append_to_block(
-                                    &run_block_id,
-                                    BlockKind::Apply,
-                                    hist_item.clone(),
-                                );
-                                history_dirty = true;
-                            }
+                            let (hist_item, dirty) = record_sync_history(
+                                &mut history,
+                                is_rollback,
+                                &run_block_id,
+                                item,
+                                pkg,
+                                ChangeKind::Remove,
+                            );
+                            history_dirty |= dirty;
                             succeeded_history.push(hist_item);
                         }
                         Err(e) => {
@@ -300,11 +320,12 @@ where
                         }
                     }
                     if removals_remaining == 0 {
-                        apply_deferred_activations(
+                        apply_activations(
                             &mut order_ctx,
                             &mut deferred_activations,
                             &mut mods_cfg,
                             &mut mods_cfg_dirty,
+                            &removed_wids,
                         );
                     }
                 }
@@ -325,45 +346,26 @@ where
                             if item.activate_on_add
                                 && let Some(info) = &parsed
                             {
+                                deferred_activations.push(info.order_hints());
                                 if removals_remaining == 0 {
-                                    let ctx = order_ctx.get_or_insert_with(|| {
-                                        let local_index = LocalModIndex::scan_for_version(
-                                            paths,
-                                            target_ver.as_deref(),
-                                        );
-                                        LoadOrderContext::build(&mods_cfg, &local_index)
-                                    });
-                                    if mods_cfg.insert_with_context(&info.order_hints(), ctx) {
-                                        mods_cfg_dirty = true;
-                                    }
-                                } else {
-                                    deferred_activations.push(info.order_hints());
-                                }
-                            }
-                            let hist_item = HistoryItem {
-                                workshop_id: wid,
-                                package_id: pkg,
-                                title: item.title.clone(),
-                                action: ChangeKind::Add,
-                                rolled_back: false,
-                                rolled_back_at: None,
-                            };
-                            if is_rollback {
-                                if let Some(src_bid) = &item.source_block_id {
-                                    history.record_rollback(
-                                        &[(src_bid.clone(), wid)],
-                                        vec![hist_item.clone()],
+                                    apply_activations(
+                                        &mut order_ctx,
+                                        &mut deferred_activations,
+                                        &mut mods_cfg,
+                                        &mut mods_cfg_dirty,
+                                        &removed_wids,
                                     );
-                                    history_dirty = true;
                                 }
-                            } else {
-                                history.append_to_block(
-                                    &run_block_id,
-                                    BlockKind::Apply,
-                                    hist_item.clone(),
-                                );
-                                history_dirty = true;
                             }
+                            let (hist_item, dirty) = record_sync_history(
+                                &mut history,
+                                is_rollback,
+                                &run_block_id,
+                                item,
+                                pkg,
+                                ChangeKind::Add,
+                            );
+                            history_dirty |= dirty;
                             succeeded_history.push(hist_item);
                         }
                         Err(e) => {
@@ -401,13 +403,13 @@ where
         drop(del_tx);
     });
 
-    // Apply any activations still buffered (e.g., if removals finished abnormally)
-    // and perform a guaranteed final flush.
-    apply_deferred_activations(
+    // Apply any activations still buffered and perform a guaranteed final flush.
+    apply_activations(
         &mut order_ctx,
         &mut deferred_activations,
         &mut mods_cfg,
         &mut mods_cfg_dirty,
+        &removed_wids,
     );
     if fatal_io_error.is_none()
         && let Err(e) = flush_pending_state(
@@ -464,14 +466,7 @@ where
     F: FnMut(SyncProgress),
 {
     if targets.is_empty() {
-        return Ok(SyncOutcome {
-            succeeded: Vec::new(),
-            failed: HashMap::new(),
-            backup_path: None,
-            updated_mods: Vec::new(),
-            already_current_updates: Vec::new(),
-            failed_updates: Vec::new(),
-        });
+        return Ok(SyncOutcome::default());
     }
 
     let guard = RuntimeGuardStatus::probe();
@@ -518,84 +513,99 @@ where
         }
     }
 
-    // 1 & 2. Run local folder deletions AND Workshop unsubscribes + folder deletions
-    // concurrently in a scoped worker pool, flushing history once after deletions settle.
+    // Run local deletions and Workshop unsubscribes + folder deletions concurrently,
+    // flushing completed Workshop delete records to history.json on every TickFlush
+    // so mid-batch crashes still keep rollback entries for already-deleted mods.
     let ws_results: Arc<Mutex<Vec<(u64, Result<()>)>>> = Arc::new(Mutex::new(Vec::new()));
     let local_err_bag: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let local_weight = local_targets.len() as f32 / total as f32;
     let ws_weight = ws_batch.len() as f32 / total as f32;
 
+    let drain_and_flush_ws = |ws_results: &Mutex<Vec<(u64, Result<()>)>>,
+                              history: &mut HistoryStore,
+                              deleted_workshop: &mut Vec<HistoryItem>,
+                              failed: &mut HashMap<u64, String>,
+                              fatal_io_error: &mut Option<anyhow::Error>| {
+        let mut dirty = false;
+        let finished: Vec<(u64, Result<()>)> = ws_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for (wid, disk_res) in finished {
+            let Some(target) = ws_by_wid.get(&wid) else {
+                continue;
+            };
+            match disk_res {
+                Ok(()) => {
+                    let hist_item = HistoryItem {
+                        workshop_id: wid,
+                        package_id: Some(target.package_id.clone()),
+                        title: target.title.clone(),
+                        action: ChangeKind::Remove,
+                        rolled_back: false,
+                        rolled_back_at: None,
+                    };
+                    history.append_to_block(&delete_block_id, BlockKind::Delete, hist_item.clone());
+                    dirty = true;
+                    deleted_workshop.push(hist_item);
+                }
+                Err(e) => {
+                    failed.insert(wid, e.to_string());
+                }
+            }
+        }
+        if dirty
+            && fatal_io_error.is_none()
+            && let Err(e) = history.save(dirs)
+        {
+            *fatal_io_error = Some(e);
+        }
+    };
+
     std::thread::scope(|scope| {
         enum DeleteTask {
-            Local {
-                title: String,
-                folder_path: PathBuf,
-            },
-            Workshop {
-                wid: u64,
-                mod_dir: PathBuf,
-            },
+            Local { title: String, folder_path: PathBuf },
+            Workshop { wid: u64, mod_dir: PathBuf },
         }
 
-        let (del_tx, del_rx) = mpsc::channel::<DeleteTask>();
-        let del_rx = Arc::new(Mutex::new(del_rx));
-        let worker_count = targets.len().min(DELETE_POOL_THREADS);
         let canonical_local_parent = std::fs::canonicalize(&paths.local_mods_dir).ok();
-        for _ in 0..worker_count {
-            let rx = Arc::clone(&del_rx);
-            let ws_results = Arc::clone(&ws_results);
-            let local_err_bag = Arc::clone(&local_err_bag);
-            let parent = canonical_local_parent.clone();
-            scope.spawn(move || {
-                loop {
-                    let task = {
-                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.recv()
-                    };
-                    let Ok(task) = task else {
-                        break;
-                    };
-                    match task {
-                        DeleteTask::Local { title, folder_path } => {
-                            let canonical_target = std::fs::canonicalize(&folder_path).ok();
-                            match (&parent, canonical_target) {
-                                (Some(p), Some(dir)) if dir.starts_with(p) && dir != *p => {
-                                    if let Err(e) = std::fs::remove_dir_all(&dir) {
-                                        local_err_bag
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .push(format!("{title}: {e}"));
-                                    }
-                                }
-                                _ => {
-                                    local_err_bag
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .push(format!(
-                                            "{title}: refused to delete path outside RimWorld/Mods"
-                                        ));
-                                }
-                            }
-                        }
-                        DeleteTask::Workshop { wid, mod_dir } => {
-                            let disk_res = if mod_dir.exists() {
-                                std::fs::remove_dir_all(&mod_dir).with_context(|| {
-                                    format!("failed deleting {}", mod_dir.display())
-                                })
-                            } else {
-                                Ok(())
-                            };
-                            ws_results
+        let ws_res_ref = Arc::clone(&ws_results);
+        let local_err_ref = Arc::clone(&local_err_bag);
+        let del_tx = spawn_scoped_pool(scope, targets.len(), move |task: DeleteTask| match task {
+            DeleteTask::Local { title, folder_path } => {
+                let canonical_target = std::fs::canonicalize(&folder_path).ok();
+                match (&canonical_local_parent, canonical_target) {
+                    (Some(p), Some(dir)) if dir.starts_with(p) && dir != *p => {
+                        if let Err(e) = std::fs::remove_dir_all(&dir) {
+                            local_err_ref
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .push((wid, disk_res));
+                                .push(format!("{title}: {e}"));
                         }
                     }
+                    _ => {
+                        local_err_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(format!("{title}: refused to delete path outside RimWorld/Mods"));
+                    }
                 }
-            });
-        }
+            }
+            DeleteTask::Workshop { wid, mod_dir } => {
+                let disk_res = if mod_dir.exists() {
+                    std::fs::remove_dir_all(&mod_dir)
+                        .with_context(|| format!("failed deleting {}", mod_dir.display()))
+                } else {
+                    Ok(())
+                };
+                ws_res_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((wid, disk_res));
+            }
+        });
 
-        // Queue all local deletes right away so they run alongside Steam unsubscribes.
         if !local_targets.is_empty() {
             on_progress(SyncProgress {
                 fraction: 0.08,
@@ -614,22 +624,39 @@ where
                 .as_ref()
                 .expect("Steam session opened for workshop targets");
             let ws_base = 0.08 + local_weight * 0.84;
-            sess.uninstall_batch(
-                &ws_batch,
-                &paths.workshop_content_dir,
-                Duration::from_secs(45),
+            let spec = SyncBatchSpec {
+                removals: &ws_batch,
+                installs: &[],
+                updates: &[],
+                workshop_content_dir: Some(&paths.workshop_content_dir),
+                uninstall_timeout: Duration::from_secs(45),
+                install_timeout: Duration::from_secs(45),
+                update_timeout: Duration::from_secs(45),
+            };
+            sess.sync_batch(
+                &spec,
                 |batch_frac, label| {
                     let frac = (ws_base + batch_frac * ws_weight * 0.84).clamp(0.08, 0.92);
                     on_progress(SyncProgress { fraction: frac, label });
                 },
-                |wid, unsub| match unsub {
-                    Ok(()) => {
+                |ev| match ev {
+                    SyncBatchEvent::RemovalDone(wid, Ok(())) => {
                         let mod_dir = paths.workshop_content_dir.join(wid.to_string());
                         let _ = del_tx.send(DeleteTask::Workshop { wid, mod_dir });
                     }
-                    Err(e) => {
+                    SyncBatchEvent::RemovalDone(wid, Err(e)) => {
                         failed.insert(wid, e.to_string());
                     }
+                    SyncBatchEvent::TickFlush => {
+                        drain_and_flush_ws(
+                            &ws_results,
+                            &mut history,
+                            &mut deleted_workshop,
+                            &mut failed,
+                            &mut fatal_io_error,
+                        );
+                    }
+                    _ => {}
                 },
             );
         }
@@ -643,33 +670,13 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .drain(..),
     );
-    let mut history_dirty = false;
-    for (wid, disk_res) in ws_results.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-        let Some(target) = ws_by_wid.get(&wid) else {
-            continue;
-        };
-        match disk_res {
-            Ok(()) => {
-                let hist_item = HistoryItem {
-                    workshop_id: wid,
-                    package_id: Some(target.package_id.clone()),
-                    title: target.title.clone(),
-                    action: ChangeKind::Remove,
-                    rolled_back: false,
-                    rolled_back_at: None,
-                };
-                history.append_to_block(&delete_block_id, BlockKind::Delete, hist_item.clone());
-                history_dirty = true;
-                deleted_workshop.push(hist_item);
-            }
-            Err(e) => {
-                failed.insert(wid, e.to_string());
-            }
-        }
-    }
-    if history_dirty && let Err(e) = history.save(dirs) {
-        fatal_io_error = Some(e);
-    }
+    drain_and_flush_ws(
+        &ws_results,
+        &mut history,
+        &mut deleted_workshop,
+        &mut failed,
+        &mut fatal_io_error,
+    );
 
     if let Some(err) = fatal_io_error {
         return Err(err);
@@ -693,10 +700,7 @@ where
     Ok(SyncOutcome {
         succeeded: deleted_workshop,
         failed,
-        backup_path: None,
-        updated_mods: Vec::new(),
-        already_current_updates: Vec::new(),
-        failed_updates: Vec::new(),
+        ..SyncOutcome::default()
     })
 }
 
@@ -737,4 +741,64 @@ pub fn reenable_mods_in_config(
     }
     cfg.save_with_backup(&paths.mods_config_path, &dirs.backups_dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn build_order_context_ignores_removed_workshop_folders_still_on_disk() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workshop");
+        let removed_about = ws.join("999").join("About");
+        fs::create_dir_all(&removed_about).unwrap();
+        // A removed mod that asks to load AFTER `mod.new` (reverse constraint pushing `mod.new` earlier).
+        fs::write(
+            removed_about.join("About.xml"),
+            r#"<ModMetaData>
+                <name>Removed</name>
+                <packageId>mod.removed</packageId>
+                <loadAfter><li>mod.new</li></loadAfter>
+            </ModMetaData>"#,
+        )
+        .unwrap();
+
+        let paths = ResolvedPaths {
+            rimworld_dir: tmp.path().to_path_buf(),
+            rimworld_data_dir: tmp.path().join("Data"),
+            workshop_content_dir: ws,
+            local_mods_dir: tmp.path().join("Mods"),
+            mods_config_path: tmp.path().join("ModsConfig.xml"),
+            saves_dir: tmp.path().join("Saves"),
+            steam_api_so_path: tmp.path().join("libsteam_api.so"),
+            steam_bin: "steam".into(),
+        };
+
+        let mut cfg_with_stale = ModsConfig {
+            version: "1.5.4104".into(),
+            active_mods: vec!["ludeon.rimworld".into(), "mod.removed".into()],
+            known_expansions: vec![],
+        };
+        let mut cfg_filtered = cfg_with_stale.clone();
+        let new_hints = ModOrderHints {
+            package_id: "mod.new".into(),
+            name: Some("Zeta Mod".into()),
+            load_after: vec![],
+            load_before: vec![],
+        };
+
+        // Without filtering 999, `mod.removed`'s loadAfter pushes `mod.new` before `mod.removed`.
+        let mut ctx_stale = build_order_context(&paths, &cfg_with_stale, Some("1.5"), &HashSet::new());
+        cfg_with_stale.insert_with_context(&new_hints, &mut ctx_stale);
+        assert_eq!(cfg_with_stale.active_mods, vec!["ludeon.rimworld", "mod.new", "mod.removed"]);
+
+        // With 999 in removed_wids, its lingering folder on disk is ignored.
+        let removed = HashSet::from([999u64]);
+        let mut ctx_clean = build_order_context(&paths, &cfg_filtered, Some("1.5"), &removed);
+        cfg_filtered.insert_with_context(&new_hints, &mut ctx_clean);
+        assert_eq!(cfg_filtered.active_mods, vec!["ludeon.rimworld", "mod.removed", "mod.new"]);
+    }
 }

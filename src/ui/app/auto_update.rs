@@ -77,25 +77,35 @@ impl AutoUpdate {
 
     /// Consumes a queued background auto-update when an Apply sync is about to
     /// open a Steamworks session anyway, so both share one helper process.
-    pub(crate) fn take_pending_for_sync(&mut self) -> Option<HashMap<u64, i64>> {
-        if self.pending.is_some() && !self.running {
-            self.pending = None;
-            Some(self.confirmed_current.clone())
+    pub(crate) fn take_pending_for_sync(&mut self) -> Option<(UpdateTrigger, HashMap<u64, i64>)> {
+        if !self.running
+            && let Some(trigger) = self.pending.take()
+        {
+            Some((trigger, self.confirmed_current.clone()))
         } else {
             None
         }
     }
 
-    pub(crate) fn record_confirmed_current(&mut self, entries: impl IntoIterator<Item = (u64, i64)>) {
-        for (wid, ts) in entries {
+    pub(crate) fn restore_pending(&mut self, trigger: UpdateTrigger) {
+        self.pending.get_or_insert(trigger);
+    }
+
+    pub(crate) fn record_update_outcome(
+        &mut self,
+        paths: &crate::config::ResolvedPaths,
+        confirmed_current: impl IntoIterator<Item = (u64, i64)>,
+        web_ok: bool,
+        had_failures: bool,
+    ) {
+        for (wid, ts) in confirmed_current {
             if ts > 0 {
                 self.confirmed_current.insert(wid, ts);
             }
         }
-    }
-
-    pub(crate) fn mark_clean_check(&mut self, paths: &crate::config::ResolvedPaths) {
-        self.last_clean_check = Some((Instant::now(), mod_updates::appworkshop_mtime(paths)));
+        if web_ok && !had_failures {
+            self.last_clean_check = Some((Instant::now(), mod_updates::appworkshop_mtime(paths)));
+        }
     }
 }
 
@@ -175,6 +185,7 @@ impl ProgressionApp {
         });
         let paths = self.paths.clone();
         let client = self.web_client.clone();
+        let cached_meta = self.metadata_cache.items.clone();
         let skip_current = self.auto_update.confirmed_current.clone();
         let tx = self.event_tx.clone();
         thread::spawn(move || {
@@ -182,6 +193,7 @@ impl ProgressionApp {
             let result = mod_updates::update_mods(
                 &paths,
                 client.as_ref(),
+                Some(&cached_meta),
                 &skip_current,
                 |fraction, label| {
                     let _ = progress_tx
@@ -223,11 +235,12 @@ impl ProgressionApp {
         }
         if let Ok(outcome) = &result {
             self.auto_update.retried = false;
-            self.auto_update
-                .record_confirmed_current(outcome.already_current.iter().copied());
-            if outcome.failed.is_empty() {
-                self.auto_update.mark_clean_check(&self.paths);
-            }
+            self.auto_update.record_update_outcome(
+                &self.paths,
+                outcome.already_current.iter().copied(),
+                outcome.web_ok,
+                !outcome.failed.is_empty(),
+            );
         }
         let updated = result.as_ref().map_or(0, |o| o.updated.len());
         self.apply_state = if updated > 0 {
@@ -315,5 +328,37 @@ impl ProgressionApp {
             text = format!("{text}. {note}");
         }
         self.show_toast_and_wake(text, tone, false, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ResolvedPaths;
+
+    fn dummy_paths() -> ResolvedPaths {
+        let root = std::env::temp_dir().join("progressionupdt-autoupdate-test");
+        ResolvedPaths {
+            rimworld_dir: root.clone(),
+            rimworld_data_dir: root.join("Data"),
+            workshop_content_dir: root.join("workshop/content/294100"),
+            local_mods_dir: root.join("Mods"),
+            mods_config_path: root.join("ModsConfig.xml"),
+            saves_dir: root.join("Saves"),
+            steam_api_so_path: root.join("libsteam_api.so"),
+            steam_bin: "steam".into(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn web_outage_or_failures_never_mark_clean_check() {
+        let paths = dummy_paths();
+        let mut au = AutoUpdate::new(true, true);
+        au.record_update_outcome(&paths, [(10, 100)], false, false);
+        assert!(!au.has_fresh_clean_check(&paths), "web outage must not suppress launch check");
+        au.record_update_outcome(&paths, [], true, true);
+        assert!(!au.has_fresh_clean_check(&paths), "failed updates must not suppress launch check");
+        au.record_update_outcome(&paths, [], true, false);
+        assert!(au.has_fresh_clean_check(&paths));
     }
 }

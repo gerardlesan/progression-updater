@@ -126,7 +126,7 @@ impl SteamWebClient {
         let chunks: Vec<&[u64]> = workshop_ids.chunks(100).collect();
         let total_batches = chunks.len();
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let worker_count = total_batches.min(6);
+        let worker_count = total_batches.min(4);
         let (tx, rx) = std::sync::mpsc::channel::<Result<(HashMap<u64, WorkshopItemMeta>, HashSet<u64>)>>();
 
         let mut live: HashMap<u64, WorkshopItemMeta> = HashMap::new();
@@ -331,9 +331,7 @@ fn fetch_one_details_chunk(
                 tags,
                 creator_steam_id: item.creator,
                 creator_name: None,
-                content_manifest: item
-                    .hcontent_file
-                    .filter(|m| !m.is_empty() && m != "0"),
+                content_manifest: item.hcontent_file,
                 fetched_at: now,
             },
         );

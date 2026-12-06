@@ -423,8 +423,9 @@ impl SteamworksHost {
             ) != 0
         };
         if !got {
-            // `IsAPICallCompleted` already confirmed completion without IPC failure.
-            return ApiCallStatus::Ok;
+            // Do not silently claim Ok if Steam rejected the buffer size or callback ID;
+            // fall back to state polling so a layout mismatch never masquerades as success.
+            return ApiCallStatus::Unavailable;
         }
         if res_failed != 0 {
             return ApiCallStatus::Failed(0);
@@ -538,29 +539,11 @@ fn parse_u64_list<'a>(
         .collect()
 }
 
-/// Answers one request line; `Err` carries the message for an `err` reply.
+/// Answers one batched request line; `Err` carries the message for an `err` reply.
 fn handle_request(backend: &impl UgcBackend, line: &str) -> std::result::Result<String, String> {
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or_default();
-    let parse_one = |next: Option<&str>| match next.map(str::parse::<u64>) {
-        Some(Ok(n)) => Ok(n),
-        _ => Err(format!("`{cmd}` needs a number")),
-    };
     match cmd {
-        "tick" => {
-            backend.tick();
-            Ok(String::new())
-        }
-        "sub" => {
-            let h = backend.subscribe(parse_one(parts.next())?);
-            backend.tick();
-            Ok(h.to_string())
-        }
-        "unsub" => {
-            let h = backend.unsubscribe(parse_one(parts.next())?);
-            backend.tick();
-            Ok(h.to_string())
-        }
         "subb" => {
             let ids = parse_u64_list(cmd, parts)?;
             let handles: Vec<String> = ids
@@ -579,12 +562,6 @@ fn handle_request(backend: &impl UgcBackend, line: &str) -> std::result::Result<
             backend.tick();
             Ok(handles.join(" "))
         }
-        "dl" => Ok(if backend.download(parse_one(parts.next())?) {
-            "1"
-        } else {
-            "0"
-        }
-        .into()),
         "dlb" => {
             let ids = parse_u64_list(cmd, parts)?;
             let mut flags = String::with_capacity(ids.len());
@@ -594,11 +571,6 @@ fn handle_request(backend: &impl UgcBackend, line: &str) -> std::result::Result<
             backend.tick();
             Ok(flags)
         }
-        "state" => Ok(backend.state(parse_one(parts.next())?).to_string()),
-        "info" => Ok(match backend.info(parse_one(parts.next())?) {
-            Some((done, total)) => format!("{done} {total}"),
-            None => "none".into(),
-        }),
         "poll" => {
             let ids = parse_u64_list(cmd, parts)?;
             backend.tick();
@@ -847,106 +819,158 @@ fn parse_call_status_token(tok: &str) -> ApiCallStatus {
     }
 }
 
+/// Inputs and per-operation timeouts for [`SteamUgcSession::sync_batch`].
+pub struct SyncBatchSpec<'a> {
+    pub removals: &'a [(u64, String)],
+    pub installs: &'a [(u64, String)],
+    pub updates: &'a [(u64, String)],
+    pub workshop_content_dir: Option<&'a Path>,
+    pub uninstall_timeout: Duration,
+    pub install_timeout: Duration,
+    pub update_timeout: Duration,
+}
+
+impl SteamUgcSession {
+    /// Sends one request; a dead helper marks the session broken so active
+    /// batches fail remaining items immediately instead of stalling.
+    fn call(&self, cmd: &str) -> Option<String> {
+        let mut link = self.link.borrow_mut();
+        if link.broken {
+            return None;
+        }
+        match link.request(cmd) {
+            Ok(payload) => Some(payload),
+            Err(e) => {
+                tracing::warn!("Steamworks helper request `{cmd}` failed: {e:#}");
+                link.broken = true;
+                None
+            }
+        }
+    }
+
+    fn call_chunked<T, R: Clone>(
+        &self,
+        cmd: &str,
+        items: &[T],
+        fmt_item: impl Fn(&T, &mut String),
+        parse_tok: impl Fn(&str) -> R,
+        fallback: R,
+    ) -> Vec<R> {
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(HELPER_BATCH_CHUNK) {
+            let mut line = String::from(cmd);
+            for item in chunk {
+                line.push(' ');
+                fmt_item(item, &mut line);
+            }
+            if let Some(payload) = self.call(&line) {
+                let mut parsed = payload.split_whitespace().map(&parse_tok);
+                for _ in chunk {
+                    out.push(parsed.next().unwrap_or_else(|| fallback.clone()));
+                }
+            } else {
+                out.extend(std::iter::repeat_n(fallback.clone(), chunk.len()));
+            }
+        }
+        out
+    }
+
+    /// Runs removals, installations, and updates concurrently inside one Steamworks
+    /// loop using a sliding window of async `SubscribeItem`/`UnsubscribeItem` RPCs
+    /// and batched helper polling.
+    pub fn sync_batch<P, C>(&self, spec: &SyncBatchSpec<'_>, on_progress: P, on_event: C)
+    where
+        P: FnMut(f32, String),
+        C: FnMut(SyncBatchEvent),
+    {
+        sync_batch_with_ops(self, spec, DEFAULT_POLL_INTERVAL, on_progress, on_event);
+    }
+
+    /// Has Steam download the newest version of already installed items in one
+    /// batched queue and poll loop.
+    pub fn update_batch<P, C>(
+        &self,
+        items: &[(u64, String)],
+        per_item_timeout: Duration,
+        on_progress: P,
+        mut on_item_done: C,
+    ) where
+        P: FnMut(f32, String),
+        C: FnMut(u64, Result<bool>),
+    {
+        let spec = SyncBatchSpec {
+            removals: &[],
+            installs: &[],
+            updates: items,
+            workshop_content_dir: None,
+            uninstall_timeout: per_item_timeout,
+            install_timeout: per_item_timeout,
+            update_timeout: per_item_timeout,
+        };
+        sync_batch_with_ops(self, &spec, DEFAULT_POLL_INTERVAL, on_progress, |ev| {
+            if let SyncBatchEvent::UpdateDone(wid, res) = ev {
+                on_item_done(wid, res);
+            }
+        });
+    }
+}
+
 impl UgcOps for SteamUgcSession {
     fn is_broken(&self) -> bool {
         self.link.borrow().broken
     }
 
     fn subscribe_many(&self, wids: &[u64]) -> Vec<u64> {
-        let mut out = Vec::with_capacity(wids.len());
-        for chunk in wids.chunks(HELPER_BATCH_CHUNK) {
-            let mut cmd = String::from("subb");
-            for wid in chunk {
-                cmd.push(' ');
-                cmd.push_str(&wid.to_string());
-            }
-            if let Some(payload) = self.call(&cmd) {
-                let mut parsed = payload.split_whitespace().map(|s| s.parse::<u64>().unwrap_or(0));
-                for _ in chunk {
-                    out.push(parsed.next().unwrap_or(0));
-                }
-            } else {
-                out.extend(std::iter::repeat_n(0, chunk.len()));
-            }
-        }
-        out
+        self.call_chunked("subb", wids, |w, s| s.push_str(&w.to_string()), |t| t.parse().unwrap_or(0), 0)
     }
 
     fn unsubscribe_many(&self, wids: &[u64]) -> Vec<u64> {
-        let mut out = Vec::with_capacity(wids.len());
-        for chunk in wids.chunks(HELPER_BATCH_CHUNK) {
-            let mut cmd = String::from("unsubb");
-            for wid in chunk {
-                cmd.push(' ');
-                cmd.push_str(&wid.to_string());
-            }
-            if let Some(payload) = self.call(&cmd) {
-                let mut parsed = payload.split_whitespace().map(|s| s.parse::<u64>().unwrap_or(0));
-                for _ in chunk {
-                    out.push(parsed.next().unwrap_or(0));
-                }
-            } else {
-                out.extend(std::iter::repeat_n(0, chunk.len()));
-            }
-        }
-        out
+        self.call_chunked("unsubb", wids, |w, s| s.push_str(&w.to_string()), |t| t.parse().unwrap_or(0), 0)
     }
 
     fn poll_calls(&self, calls: &[(u64, ApiCallKind)]) -> Vec<ApiCallStatus> {
-        let mut out = Vec::with_capacity(calls.len());
-        for chunk in calls.chunks(HELPER_BATCH_CHUNK) {
-            let mut cmd = String::from("calls");
-            for &(handle, kind) in chunk {
-                cmd.push(' ');
-                cmd.push_str(&handle.to_string());
-                cmd.push(':');
-                cmd.push(match kind {
+        self.call_chunked(
+            "calls",
+            calls,
+            |&(h, k), s| {
+                s.push_str(&h.to_string());
+                s.push(':');
+                s.push(match k {
                     ApiCallKind::Subscribe => 's',
                     ApiCallKind::Unsubscribe => 'u',
                 });
-            }
-            if let Some(payload) = self.call(&cmd) {
-                let mut parsed = payload.split_whitespace().map(parse_call_status_token);
-                for _ in chunk {
-                    out.push(parsed.next().unwrap_or(ApiCallStatus::Unavailable));
-                }
-            } else {
-                out.extend(std::iter::repeat_n(ApiCallStatus::Unavailable, chunk.len()));
-            }
-        }
-        out
+            },
+            parse_call_status_token,
+            ApiCallStatus::Unavailable,
+        )
     }
 
     fn trigger_downloads(&self, wids: &[u64]) {
         for chunk in wids.chunks(HELPER_BATCH_CHUNK) {
-            let mut cmd = String::from("dlb");
+            let mut line = String::from("dlb");
             for wid in chunk {
-                cmd.push(' ');
-                cmd.push_str(&wid.to_string());
+                line.push(' ');
+                line.push_str(&wid.to_string());
             }
-            let _ = self.call(&cmd);
+            let _ = self.call(&line);
         }
     }
 
     fn poll_items(&self, wids: &[u64]) -> Vec<ItemPoll> {
-        let mut out = Vec::with_capacity(wids.len());
-        for chunk in wids.chunks(HELPER_BATCH_CHUNK) {
-            let mut cmd = String::from("poll");
-            for wid in chunk {
-                cmd.push(' ');
-                cmd.push_str(&wid.to_string());
-            }
-            if let Some(payload) = self.call(&cmd) {
-                let mut parsed = payload.split_whitespace().map(parse_poll_token);
-                for _ in chunk {
-                    out.push(parsed.next().unwrap_or_default());
-                }
-            } else {
-                out.extend(std::iter::repeat_n(ItemPoll::default(), chunk.len()));
-            }
-        }
-        out
+        self.call_chunked(
+            "poll",
+            wids,
+            |w, s| s.push_str(&w.to_string()),
+            parse_poll_token,
+            ItemPoll::default(),
+        )
     }
+}
+
+/// Steam `EResult` codes that are transient (IPC failure, generic fail, timeout,
+/// busy, rate limit, service unavailable) and worth retrying with backoff.
+fn is_retryable_eresult(code: i32) -> bool {
+    matches!(code, 0 | 2 | 16 | 20 | 25 | 35)
 }
 
 fn retry_backoff(attempts: u8) -> Duration {
@@ -956,41 +980,57 @@ fn retry_backoff(attempts: u8) -> Duration {
     }
 }
 
+enum RpcResolution {
+    StillPending,
+    Confirmed,
+    Unavailable,
+    RetryAfter(Duration),
+    PermanentFail(i32),
+    TimedOut,
+}
+
+fn resolve_rpc_status(
+    status: ApiCallStatus,
+    sent_at: Instant,
+    attempts: u8,
+    now: Instant,
+) -> RpcResolution {
+    match status {
+        ApiCallStatus::Ok => RpcResolution::Confirmed,
+        ApiCallStatus::Unavailable => RpcResolution::Unavailable,
+        ApiCallStatus::Failed(code) if is_retryable_eresult(code) && attempts < 3 => {
+            RpcResolution::RetryAfter(retry_backoff(attempts))
+        }
+        ApiCallStatus::Failed(code) => RpcResolution::PermanentFail(code),
+        ApiCallStatus::Pending if now.duration_since(sent_at) > RPC_TIMEOUT => {
+            RpcResolution::TimedOut
+        }
+        ApiCallStatus::Pending => RpcResolution::StillPending,
+    }
+}
+
 enum RemovalPhase {
-    Queued {
-        ready_at: Instant,
-        attempts: u8,
-    },
-    Unsubscribing {
-        handle: u64,
-        sent_at: Instant,
-        attempts: u8,
-    },
+    Queued { ready_at: Instant, attempts: u8 },
+    Unsubscribing { handle: u64, sent_at: Instant, attempts: u8 },
     Settling {
         started_at: Instant,
         unsubscribed_since: Option<Instant>,
         rpc_confirmed: bool,
+        fail_if_subscribed: Option<i32>,
     },
 }
 
 struct PendingRemoval {
     workshop_id: u64,
     title: String,
-    created_at: Instant,
+    dispatched_at: Option<Instant>,
     retried_in_settle: bool,
     phase: RemovalPhase,
 }
 
 enum InstallPhase {
-    Queued {
-        ready_at: Instant,
-        attempts: u8,
-    },
-    Subscribing {
-        handle: u64,
-        sent_at: Instant,
-        attempts: u8,
-    },
+    Queued { ready_at: Instant, attempts: u8 },
+    Subscribing { handle: u64, sent_at: Instant, attempts: u8 },
     Downloading {
         queued_at: Instant,
         last_progress_at: Instant,
@@ -1013,15 +1053,324 @@ struct PendingUpdate {
     watch: UpdateWatch,
 }
 
+fn queued_suffix(len: usize) -> String {
+    if len > 1 {
+        format!(" (+{} queued)", len - 1)
+    } else {
+        String::new()
+    }
+}
+
+fn dispatch_rpc_window(
+    ops: &impl UgcOps,
+    pending_removals: &mut [PendingRemoval],
+    pending_installs: &mut [PendingInstall],
+    utils_available: bool,
+    next_fallback_dispatch: &mut Instant,
+    now: Instant,
+) {
+    let in_flight = pending_removals
+        .iter()
+        .filter(|r| matches!(r.phase, RemovalPhase::Unsubscribing { .. }))
+        .count()
+        + pending_installs
+            .iter()
+            .filter(|i| matches!(i.phase, InstallPhase::Subscribing { .. }))
+            .count();
+
+    let can_dispatch = if utils_available {
+        in_flight < MAX_IN_FLIGHT_RPC
+    } else {
+        now >= *next_fallback_dispatch && in_flight == 0
+    };
+    if !can_dispatch {
+        return;
+    }
+
+    let budget = if utils_available {
+        MAX_IN_FLIGHT_RPC - in_flight
+    } else {
+        FALLBACK_DISPATCH_CHUNK
+    };
+    let ready_rem: Vec<usize> = pending_removals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| match r.phase {
+            RemovalPhase::Queued { ready_at, .. } if ready_at <= now => Some(idx),
+            _ => None,
+        })
+        .collect();
+    let ready_ins: Vec<usize> = pending_installs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, i)| match i.phase {
+            InstallPhase::Queued { ready_at, .. } if ready_at <= now => Some(idx),
+            _ => None,
+        })
+        .collect();
+
+    // Interleave removals and installs so both start on tick 0.
+    let (mut rem_indices, mut ins_indices) = (Vec::new(), Vec::new());
+    let (mut ri, mut ii) = (0, 0);
+    while rem_indices.len() + ins_indices.len() < budget
+        && (ri < ready_rem.len() || ii < ready_ins.len())
+    {
+        if ri < ready_rem.len() {
+            rem_indices.push(ready_rem[ri]);
+            ri += 1;
+        }
+        if rem_indices.len() + ins_indices.len() < budget && ii < ready_ins.len() {
+            ins_indices.push(ready_ins[ii]);
+            ii += 1;
+        }
+    }
+
+    if !rem_indices.is_empty() {
+        let wids: Vec<u64> = rem_indices
+            .iter()
+            .map(|&i| pending_removals[i].workshop_id)
+            .collect();
+        let handles = ops.unsubscribe_many(&wids);
+        for (idx, handle) in rem_indices.into_iter().zip(handles) {
+            let item = &mut pending_removals[idx];
+            item.dispatched_at.get_or_insert(now);
+            let prev_attempts = match item.phase {
+                RemovalPhase::Queued { attempts, .. } => attempts,
+                _ => 0,
+            };
+            // A single `handle == 0` only skips RPC tracking for that item without
+            // poisoning `utils_available` for the rest of the batch.
+            item.phase = if utils_available && handle != 0 {
+                RemovalPhase::Unsubscribing {
+                    handle,
+                    sent_at: now,
+                    attempts: prev_attempts + 1,
+                }
+            } else {
+                RemovalPhase::Settling {
+                    started_at: now,
+                    unsubscribed_since: None,
+                    rpc_confirmed: false,
+                    fail_if_subscribed: None,
+                }
+            };
+        }
+        if !utils_available {
+            *next_fallback_dispatch = now + FALLBACK_DISPATCH_PACING;
+        }
+    }
+
+    if !ins_indices.is_empty() {
+        let wids: Vec<u64> = ins_indices
+            .iter()
+            .map(|&i| pending_installs[i].workshop_id)
+            .collect();
+        let handles = ops.subscribe_many(&wids);
+        let mut fallback_dl = Vec::new();
+        for (idx, handle) in ins_indices.into_iter().zip(handles) {
+            let item = &mut pending_installs[idx];
+            let prev_attempts = match item.phase {
+                InstallPhase::Queued { attempts, .. } => attempts,
+                _ => 0,
+            };
+            if utils_available && handle != 0 {
+                item.phase = InstallPhase::Subscribing {
+                    handle,
+                    sent_at: now,
+                    attempts: prev_attempts + 1,
+                };
+            } else {
+                fallback_dl.push(item.workshop_id);
+                item.phase = InstallPhase::Downloading {
+                    queued_at: now,
+                    last_progress_at: now,
+                    last_trigger_at: now,
+                    last_bytes: 0,
+                    fraction: 0.10,
+                };
+            }
+        }
+        if !fallback_dl.is_empty() {
+            ops.trigger_downloads(&fallback_dl);
+            if !utils_available {
+                *next_fallback_dispatch = now + FALLBACK_DISPATCH_PACING;
+            }
+        }
+    }
+}
+
+fn format_batch_label(
+    done_plus: usize,
+    total: usize,
+    remaining: usize,
+    active_downloads: usize,
+    spotlight_dl: Option<(bool, String, u64, u64)>,
+    pending_removals: &[PendingRemoval],
+    pending_installs: &[PendingInstall],
+    pending_updates: &[PendingUpdate],
+) -> String {
+    if let Some((is_update, title, got, tot)) = spotlight_dl {
+        let verb = if is_update { "Updating" } else { "Downloading" };
+        let extra = if active_downloads > 1 {
+            format!(" (+{} active)", active_downloads - 1)
+        } else {
+            queued_suffix(remaining)
+        };
+        return format!(
+            "{verb} {done_plus}/{total}: {title} ({:.1}/{:.1} MB){extra}",
+            got as f64 / (1024.0 * 1024.0),
+            tot as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let active_kinds = usize::from(!pending_removals.is_empty())
+        + usize::from(!pending_installs.is_empty())
+        + usize::from(!pending_updates.is_empty());
+    if active_kinds > 1 {
+        let mut parts = Vec::new();
+        if !pending_removals.is_empty() {
+            parts.push(format!("{} removing", pending_removals.len()));
+        }
+        if !pending_installs.is_empty() {
+            parts.push(format!("{} installing", pending_installs.len()));
+        }
+        if !pending_updates.is_empty() {
+            parts.push(format!("{} updating", pending_updates.len()));
+        }
+        format!("Syncing {done_plus}/{total}: {}", parts.join(", "))
+    } else if let Some(first) = pending_removals.first() {
+        format!(
+            "Removing {done_plus}/{total}: {}{}",
+            first.title,
+            queued_suffix(pending_removals.len())
+        )
+    } else if let Some(first) = pending_installs.first() {
+        format!(
+            "Installing {done_plus}/{total}: {}{}",
+            first.title,
+            queued_suffix(pending_installs.len())
+        )
+    } else if let Some(first) = pending_updates.first() {
+        format!(
+            "Updating {done_plus}/{total}: {}{}",
+            first.title,
+            queued_suffix(pending_updates.len())
+        )
+    } else {
+        format!("Completed {total}/{total}")
+    }
+}
+
+/// Polls every in-flight Subscribe/Unsubscribe `SteamAPICall_t` in one batched
+/// helper call, transitions completed items, triggers newly subscribed downloads,
+/// and returns permanently failed install `(workshop_id, eresult)` pairs.
+fn poll_in_flight_rpcs(
+    ops: &impl UgcOps,
+    pending_removals: &mut [PendingRemoval],
+    pending_installs: &mut Vec<PendingInstall>,
+    utils_available: &mut bool,
+    now: Instant,
+) -> Vec<(u64, i32)> {
+    let mut queries: Vec<(u64, ApiCallKind)> = Vec::new();
+    let mut rem_map: Vec<usize> = Vec::new();
+    let mut ins_map: Vec<usize> = Vec::new();
+    for (idx, r) in pending_removals.iter().enumerate() {
+        if let RemovalPhase::Unsubscribing { handle, .. } = r.phase {
+            queries.push((handle, ApiCallKind::Unsubscribe));
+            rem_map.push(idx);
+        }
+    }
+    for (idx, i) in pending_installs.iter().enumerate() {
+        if let InstallPhase::Subscribing { handle, .. } = i.phase {
+            queries.push((handle, ApiCallKind::Subscribe));
+            ins_map.push(idx);
+        }
+    }
+    if queries.is_empty() {
+        return Vec::new();
+    }
+
+    let statuses = ops.poll_calls(&queries);
+    let rem_count = rem_map.len();
+    for (pos, &idx) in rem_map.iter().enumerate() {
+        let status = statuses.get(pos).copied().unwrap_or(ApiCallStatus::Unavailable);
+        let (sent_at, attempts) = match pending_removals[idx].phase {
+            RemovalPhase::Unsubscribing { sent_at, attempts, .. } => (sent_at, attempts),
+            _ => continue,
+        };
+        let settle = |rpc_confirmed, fail_if_subscribed| RemovalPhase::Settling {
+            started_at: now,
+            unsubscribed_since: None,
+            rpc_confirmed,
+            fail_if_subscribed,
+        };
+        match resolve_rpc_status(status, sent_at, attempts, now) {
+            RpcResolution::StillPending => {}
+            RpcResolution::Confirmed => pending_removals[idx].phase = settle(true, None),
+            RpcResolution::Unavailable => {
+                *utils_available = false;
+                pending_removals[idx].phase = settle(false, None);
+            }
+            RpcResolution::RetryAfter(wait) => {
+                pending_removals[idx].phase = RemovalPhase::Queued { ready_at: now + wait, attempts };
+            }
+            RpcResolution::PermanentFail(code) => {
+                pending_removals[idx].retried_in_settle = true;
+                pending_removals[idx].phase = settle(false, Some(code));
+            }
+            RpcResolution::TimedOut => pending_removals[idx].phase = settle(false, None),
+        }
+    }
+
+    let mut newly_subscribed_dls: Vec<u64> = Vec::new();
+    let mut failed_indices: Vec<(usize, i32)> = Vec::new();
+    for (offset, &idx) in ins_map.iter().enumerate() {
+        let status = statuses
+            .get(rem_count + offset)
+            .copied()
+            .unwrap_or(ApiCallStatus::Unavailable);
+        let (sent_at, attempts) = match pending_installs[idx].phase {
+            InstallPhase::Subscribing { sent_at, attempts, .. } => (sent_at, attempts),
+            _ => continue,
+        };
+        let start_dl = || InstallPhase::Downloading {
+            queued_at: now,
+            last_progress_at: now,
+            last_trigger_at: now,
+            last_bytes: 0,
+            fraction: 0.12,
+        };
+        match resolve_rpc_status(status, sent_at, attempts, now) {
+            RpcResolution::StillPending => {}
+            RpcResolution::Confirmed | RpcResolution::TimedOut => {
+                newly_subscribed_dls.push(pending_installs[idx].workshop_id);
+                pending_installs[idx].phase = start_dl();
+            }
+            RpcResolution::Unavailable => {
+                *utils_available = false;
+                newly_subscribed_dls.push(pending_installs[idx].workshop_id);
+                pending_installs[idx].phase = start_dl();
+            }
+            RpcResolution::RetryAfter(wait) => {
+                pending_installs[idx].phase = InstallPhase::Queued { ready_at: now + wait, attempts };
+            }
+            RpcResolution::PermanentFail(code) => failed_indices.push((idx, code)),
+        }
+    }
+
+    if !newly_subscribed_dls.is_empty() {
+        ops.trigger_downloads(&newly_subscribed_dls);
+    }
+
+    failed_indices
+        .into_iter()
+        .rev()
+        .map(|(idx, code)| (pending_installs.remove(idx).workshop_id, code))
+        .collect()
+}
+
 fn sync_batch_with_ops<O, P, C>(
     ops: &O,
-    removals: &[(u64, String)],
-    installs: &[(u64, String)],
-    updates: &[(u64, String)],
-    workshop_content_dir: &Path,
-    uninstall_timeout: Duration,
-    install_timeout: Duration,
-    update_timeout: Duration,
+    spec: &SyncBatchSpec<'_>,
     poll_interval: Duration,
     mut on_progress: P,
     mut on_event: C,
@@ -1030,38 +1379,35 @@ fn sync_batch_with_ops<O, P, C>(
     P: FnMut(f32, String),
     C: FnMut(SyncBatchEvent),
 {
-    let total = removals.len() + installs.len() + updates.len();
+    let total = spec.removals.len() + spec.installs.len() + spec.updates.len();
     if total == 0 {
         return;
     }
 
     let start = Instant::now();
-    let mut pending_removals: Vec<PendingRemoval> = removals
+    let mut pending_removals: Vec<PendingRemoval> = spec
+        .removals
         .iter()
         .map(|(wid, title)| PendingRemoval {
             workshop_id: *wid,
             title: title.clone(),
-            created_at: start,
+            dispatched_at: None,
             retried_in_settle: false,
-            phase: RemovalPhase::Queued {
-                ready_at: start,
-                attempts: 0,
-            },
+            phase: RemovalPhase::Queued { ready_at: start, attempts: 0 },
         })
         .collect();
-    let mut pending_installs: Vec<PendingInstall> = installs
+    let mut pending_installs: Vec<PendingInstall> = spec
+        .installs
         .iter()
         .map(|(wid, title)| PendingInstall {
             workshop_id: *wid,
             title: title.clone(),
             retried_subscribe: false,
-            phase: InstallPhase::Queued {
-                ready_at: start,
-                attempts: 0,
-            },
+            phase: InstallPhase::Queued { ready_at: start, attempts: 0 },
         })
         .collect();
-    let mut pending_updates: Vec<PendingUpdate> = updates
+    let mut pending_updates: Vec<PendingUpdate> = spec
+        .updates
         .iter()
         .map(|(wid, title)| PendingUpdate {
             workshop_id: *wid,
@@ -1070,7 +1416,6 @@ fn sync_batch_with_ops<O, P, C>(
         })
         .collect();
 
-    // Queue all updates immediately in one batched helper call so Steam starts them right away.
     if !pending_updates.is_empty() {
         let update_wids: Vec<u64> = pending_updates.iter().map(|u| u.workshop_id).collect();
         ops.trigger_downloads(&update_wids);
@@ -1100,269 +1445,32 @@ fn sync_batch_with_ops<O, P, C>(
         let now = Instant::now();
 
         // 1. Dispatch a concurrent window of SubscribeItem / UnsubscribeItem RPCs.
-        let in_flight_removals = pending_removals
-            .iter()
-            .filter(|r| matches!(r.phase, RemovalPhase::Unsubscribing { .. }))
-            .count();
-        let in_flight_installs = pending_installs
-            .iter()
-            .filter(|i| matches!(i.phase, InstallPhase::Subscribing { .. }))
-            .count();
-        let in_flight = in_flight_removals + in_flight_installs;
+        dispatch_rpc_window(
+            ops,
+            &mut pending_removals,
+            &mut pending_installs,
+            utils_available,
+            &mut next_fallback_dispatch,
+            now,
+        );
 
-        let can_dispatch = if utils_available {
-            in_flight < MAX_IN_FLIGHT_RPC
-        } else {
-            now >= next_fallback_dispatch && in_flight == 0
-        };
-
-        if can_dispatch {
-            let budget = if utils_available {
-                MAX_IN_FLIGHT_RPC - in_flight
-            } else {
-                FALLBACK_DISPATCH_CHUNK
-            };
-
-            let ready_rem: Vec<usize> = pending_removals
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, r)| match r.phase {
-                    RemovalPhase::Queued { ready_at, .. } if ready_at <= now => Some(idx),
-                    _ => None,
-                })
-                .collect();
-            let ready_ins: Vec<usize> = pending_installs
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, i)| match i.phase {
-                    InstallPhase::Queued { ready_at, .. } if ready_at <= now => Some(idx),
-                    _ => None,
-                })
-                .collect();
-
-            // Interleave removals and installs so both start on tick 0.
-            let mut rem_indices = Vec::new();
-            let mut ins_indices = Vec::new();
-            let mut ri = 0;
-            let mut ii = 0;
-            while rem_indices.len() + ins_indices.len() < budget
-                && (ri < ready_rem.len() || ii < ready_ins.len())
-            {
-                if ri < ready_rem.len() {
-                    rem_indices.push(ready_rem[ri]);
-                    ri += 1;
-                }
-                if rem_indices.len() + ins_indices.len() < budget && ii < ready_ins.len() {
-                    ins_indices.push(ready_ins[ii]);
-                    ii += 1;
-                }
-            }
-
-            if !rem_indices.is_empty() {
-                let wids: Vec<u64> = rem_indices
-                    .iter()
-                    .map(|&idx| pending_removals[idx].workshop_id)
-                    .collect();
-                let handles = ops.unsubscribe_many(&wids);
-                for (idx, handle) in rem_indices.into_iter().zip(handles) {
-                    let prev_attempts = match pending_removals[idx].phase {
-                        RemovalPhase::Queued { attempts, .. } => attempts,
-                        _ => 0,
-                    };
-                    if utils_available && handle != 0 {
-                        pending_removals[idx].phase = RemovalPhase::Unsubscribing {
-                            handle,
-                            sent_at: now,
-                            attempts: prev_attempts + 1,
-                        };
-                    } else {
-                        utils_available = false;
-                        pending_removals[idx].phase = RemovalPhase::Settling {
-                            started_at: now,
-                            unsubscribed_since: None,
-                            rpc_confirmed: false,
-                        };
-                    }
-                }
-                if !utils_available {
-                    next_fallback_dispatch = now + FALLBACK_DISPATCH_PACING;
-                }
-            }
-
-            if !ins_indices.is_empty() {
-                let wids: Vec<u64> = ins_indices
-                    .iter()
-                    .map(|&idx| pending_installs[idx].workshop_id)
-                    .collect();
-                let handles = ops.subscribe_many(&wids);
-                let mut fallback_dl = Vec::new();
-                for (idx, handle) in ins_indices.into_iter().zip(handles) {
-                    let prev_attempts = match pending_installs[idx].phase {
-                        InstallPhase::Queued { attempts, .. } => attempts,
-                        _ => 0,
-                    };
-                    if utils_available && handle != 0 {
-                        pending_installs[idx].phase = InstallPhase::Subscribing {
-                            handle,
-                            sent_at: now,
-                            attempts: prev_attempts + 1,
-                        };
-                    } else {
-                        utils_available = false;
-                        fallback_dl.push(pending_installs[idx].workshop_id);
-                        pending_installs[idx].phase = InstallPhase::Downloading {
-                            queued_at: now,
-                            last_progress_at: now,
-                            last_trigger_at: now,
-                            last_bytes: 0,
-                            fraction: 0.10,
-                        };
-                    }
-                }
-                if !fallback_dl.is_empty() {
-                    ops.trigger_downloads(&fallback_dl);
-                    next_fallback_dispatch = now + FALLBACK_DISPATCH_PACING;
-                }
-            }
-        }
-
-        // 2. Poll all in-flight Subscribe / Unsubscribe RPC handles in one batched call.
-        let mut rpc_queries: Vec<(u64, ApiCallKind)> = Vec::new();
-        let mut rpc_rem_map: Vec<usize> = Vec::new();
-        let mut rpc_ins_map: Vec<usize> = Vec::new();
-        for (idx, r) in pending_removals.iter().enumerate() {
-            if let RemovalPhase::Unsubscribing { handle, .. } = r.phase {
-                rpc_queries.push((handle, ApiCallKind::Unsubscribe));
-                rpc_rem_map.push(idx);
-            }
-        }
-        for (idx, i) in pending_installs.iter().enumerate() {
-            if let InstallPhase::Subscribing { handle, .. } = i.phase {
-                rpc_queries.push((handle, ApiCallKind::Subscribe));
-                rpc_ins_map.push(idx);
-            }
-        }
-
-        let mut newly_subscribed_dls: Vec<u64> = Vec::new();
-        if !rpc_queries.is_empty() {
-            let statuses = ops.poll_calls(&rpc_queries);
-            let rem_count = rpc_rem_map.len();
-            for (pos, &idx) in rpc_rem_map.iter().enumerate() {
-                let status = statuses.get(pos).copied().unwrap_or(ApiCallStatus::Unavailable);
-                let (sent_at, attempts) = match pending_removals[idx].phase {
-                    RemovalPhase::Unsubscribing {
-                        sent_at, attempts, ..
-                    } => (sent_at, attempts),
-                    _ => continue,
-                };
-                match status {
-                    ApiCallStatus::Ok => {
-                        pending_removals[idx].phase = RemovalPhase::Settling {
-                            started_at: now,
-                            unsubscribed_since: None,
-                            rpc_confirmed: true,
-                        };
-                    }
-                    ApiCallStatus::Unavailable => {
-                        utils_available = false;
-                        pending_removals[idx].phase = RemovalPhase::Settling {
-                            started_at: now,
-                            unsubscribed_since: None,
-                            rpc_confirmed: false,
-                        };
-                    }
-                    ApiCallStatus::Failed(_) if attempts < 3 => {
-                        pending_removals[idx].phase = RemovalPhase::Queued {
-                            ready_at: now + retry_backoff(attempts),
-                            attempts,
-                        };
-                    }
-                    ApiCallStatus::Failed(_) => {
-                        pending_removals[idx].retried_in_settle = true;
-                        pending_removals[idx].phase = RemovalPhase::Settling {
-                            started_at: now,
-                            unsubscribed_since: None,
-                            rpc_confirmed: false,
-                        };
-                    }
-                    ApiCallStatus::Pending if now.duration_since(sent_at) > RPC_TIMEOUT => {
-                        pending_removals[idx].phase = RemovalPhase::Settling {
-                            started_at: now,
-                            unsubscribed_since: None,
-                            rpc_confirmed: false,
-                        };
-                    }
-                    ApiCallStatus::Pending => {}
-                }
-            }
-
-            for (offset, &idx) in rpc_ins_map.iter().enumerate() {
-                let status = statuses
-                    .get(rem_count + offset)
-                    .copied()
-                    .unwrap_or(ApiCallStatus::Unavailable);
-                let (sent_at, attempts) = match pending_installs[idx].phase {
-                    InstallPhase::Subscribing {
-                        sent_at, attempts, ..
-                    } => (sent_at, attempts),
-                    _ => continue,
-                };
-                match status {
-                    ApiCallStatus::Ok => {
-                        newly_subscribed_dls.push(pending_installs[idx].workshop_id);
-                        pending_installs[idx].phase = InstallPhase::Downloading {
-                            queued_at: now,
-                            last_progress_at: now,
-                            last_trigger_at: now,
-                            last_bytes: 0,
-                            fraction: 0.12,
-                        };
-                    }
-                    ApiCallStatus::Unavailable => {
-                        utils_available = false;
-                        newly_subscribed_dls.push(pending_installs[idx].workshop_id);
-                        pending_installs[idx].phase = InstallPhase::Downloading {
-                            queued_at: now,
-                            last_progress_at: now,
-                            last_trigger_at: now,
-                            last_bytes: 0,
-                            fraction: 0.12,
-                        };
-                    }
-                    ApiCallStatus::Failed(_) if attempts < 3 => {
-                        pending_installs[idx].phase = InstallPhase::Queued {
-                            ready_at: now + retry_backoff(attempts),
-                            attempts,
-                        };
-                    }
-                    ApiCallStatus::Failed(_) => {
-                        newly_subscribed_dls.push(pending_installs[idx].workshop_id);
-                        pending_installs[idx].retried_subscribe = true;
-                        pending_installs[idx].phase = InstallPhase::Downloading {
-                            queued_at: now,
-                            last_progress_at: now,
-                            last_trigger_at: now,
-                            last_bytes: 0,
-                            fraction: 0.10,
-                        };
-                    }
-                    ApiCallStatus::Pending if now.duration_since(sent_at) > RPC_TIMEOUT => {
-                        newly_subscribed_dls.push(pending_installs[idx].workshop_id);
-                        pending_installs[idx].phase = InstallPhase::Downloading {
-                            queued_at: now,
-                            last_progress_at: now,
-                            last_trigger_at: now,
-                            last_bytes: 0,
-                            fraction: 0.10,
-                        };
-                    }
-                    ApiCallStatus::Pending => {}
-                }
-            }
-        }
-
-        if !newly_subscribed_dls.is_empty() {
-            ops.trigger_downloads(&newly_subscribed_dls);
+        // 2. Poll all in-flight RPC handles in one batched helper call.
+        let mut completed_this_tick = false;
+        for (wid, code) in poll_in_flight_rpcs(
+            ops,
+            &mut pending_removals,
+            &mut pending_installs,
+            &mut utils_available,
+            now,
+        ) {
+            finished += 1;
+            completed_this_tick = true;
+            on_event(SyncBatchEvent::InstallDone(
+                wid,
+                Err(anyhow!(
+                    "Steam SubscribeItem failed for Workshop item {wid} (EResult={code})"
+                )),
+            ));
         }
 
         // 3. Poll all active removals, downloads, and updates in ONE batched helper call.
@@ -1391,23 +1499,21 @@ fn sync_batch_with_ops<O, P, C>(
         } else {
             ops.poll_items(&poll_wids)
         };
-
         if ops.is_broken() {
             continue;
         }
 
-        let mut completed_this_tick = false;
         let mut retrigger_dls: Vec<u64> = Vec::new();
         let mut active_frac_sum = 0.0f32;
         let mut active_downloads = 0usize;
-        let mut spotlight_dl: Option<(bool, String, u64, u64)> = None; // (is_update, title, got, tot)
+        let mut spotlight_dl: Option<(bool, String, u64, u64)> = None;
 
         // 3a. Evaluate settling removals.
         let mut rem_done: Vec<(usize, Result<()>)> = Vec::new();
         for (pos, &idx) in poll_rem_indices.iter().enumerate() {
             let poll = polls.get(pos).copied().unwrap_or_default();
             let wid = pending_removals[idx].workshop_id;
-            let created_at = pending_removals[idx].created_at;
+            let dispatched_at = pending_removals[idx].dispatched_at.unwrap_or(now);
             let retried = pending_removals[idx].retried_in_settle;
             let state = poll.state;
             let still_subscribed = (state & ITEM_STATE_SUBSCRIBED) != 0;
@@ -1417,16 +1523,19 @@ fn sync_batch_with_ops<O, P, C>(
                 started_at,
                 unsubscribed_since,
                 rpc_confirmed,
+                fail_if_subscribed,
             } = &mut pending_removals[idx].phase
             {
                 if !still_subscribed {
-                    let mod_dir = workshop_content_dir.join(wid.to_string());
+                    let dir_missing = spec
+                        .workshop_content_dir
+                        .is_none_or(|d| !d.join(wid.to_string()).exists());
                     let settle_needed = if *rpc_confirmed {
                         CONFIRMED_UNSUB_SETTLE
                     } else {
                         FALLBACK_UNSUB_SETTLE
                     };
-                    let ready = !mod_dir.exists()
+                    let ready = dir_missing
                         || now.duration_since(*unsubscribed_since.get_or_insert(now))
                             >= settle_needed;
                     if ready {
@@ -1434,6 +1543,14 @@ fn sync_batch_with_ops<O, P, C>(
                         continue;
                     }
                     active_frac_sum += 0.85;
+                } else if let Some(code) = *fail_if_subscribed {
+                    rem_done.push((
+                        idx,
+                        Err(anyhow!(
+                            "Steam UnsubscribeItem failed for Workshop item {wid} (EResult={code}, state=0x{state:x})"
+                        )),
+                    ));
+                    continue;
                 } else {
                     *unsubscribed_since = None;
                     if !retried && now.duration_since(*started_at) > Duration::from_secs(4) {
@@ -1442,26 +1559,23 @@ fn sync_batch_with_ops<O, P, C>(
                     active_frac_sum += 0.50;
                 }
 
-                if now.duration_since(created_at) > uninstall_timeout {
-                    if !still_subscribed {
-                        rem_done.push((idx, Ok(())));
-                    } else {
-                        rem_done.push((
-                            idx,
+                if now.duration_since(dispatched_at) > spec.uninstall_timeout {
+                    rem_done.push((
+                        idx,
+                        if !still_subscribed {
+                            Ok(())
+                        } else {
                             Err(anyhow!(
                                 "timed out waiting for Steam to unsubscribe Workshop item {wid} (state=0x{state:x})"
-                            )),
-                        ));
-                    }
+                            ))
+                        },
+                    ));
                     continue;
                 }
             }
             if requeue {
                 pending_removals[idx].retried_in_settle = true;
-                pending_removals[idx].phase = RemovalPhase::Queued {
-                    ready_at: now,
-                    attempts: 1,
-                };
+                pending_removals[idx].phase = RemovalPhase::Queued { ready_at: now, attempts: 1 };
             }
         }
         for (idx, res) in rem_done.into_iter().rev() {
@@ -1485,8 +1599,11 @@ fn sync_batch_with_ops<O, P, C>(
                 && (state & ITEM_STATE_NEEDS_UPDATE) == 0
                 && !is_downloading;
 
-            let mod_dir = workshop_content_dir.join(wid.to_string());
-            if find_about_xml(&mod_dir).is_some() && !is_downloading {
+            if spec
+                .workshop_content_dir
+                .is_some_and(|d| find_about_xml(&d.join(wid.to_string())).is_some())
+                && !is_downloading
+            {
                 ins_done.push((idx, Ok(())));
                 continue;
             }
@@ -1538,7 +1655,7 @@ fn sync_batch_with_ops<O, P, C>(
                     *last_trigger_at = now;
                 }
 
-                if now.duration_since(*last_progress_at) > install_timeout {
+                if now.duration_since(*last_progress_at) > spec.install_timeout {
                     ins_done.push((
                         idx,
                         Err(anyhow!(
@@ -1550,10 +1667,7 @@ fn sync_batch_with_ops<O, P, C>(
             }
             if resub {
                 pending_installs[idx].retried_subscribe = true;
-                pending_installs[idx].phase = InstallPhase::Queued {
-                    ready_at: now,
-                    attempts: 1,
-                };
+                pending_installs[idx].phase = InstallPhase::Queued { ready_at: now, attempts: 1 };
             }
         }
         for (idx, res) in ins_done.into_iter().rev() {
@@ -1566,11 +1680,8 @@ fn sync_batch_with_ops<O, P, C>(
         // 3c. Evaluate updates.
         let mut upd_done: Vec<(usize, Result<bool>)> = Vec::new();
         for (pos, u) in pending_updates.iter_mut().enumerate() {
-            let poll = polls
-                .get(update_poll_offset + pos)
-                .copied()
-                .unwrap_or_default();
-            match u.watch.observe(poll.state, poll.download, now, update_timeout) {
+            let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
+            match u.watch.observe(poll.state, poll.download, now, spec.update_timeout) {
                 UpdateVerdict::Waiting { retrigger } => {
                     if retrigger {
                         retrigger_dls.push(u.workshop_id);
@@ -1583,19 +1694,15 @@ fn sync_batch_with_ops<O, P, C>(
                         }
                     }
                 }
-                UpdateVerdict::Done(downloaded) => {
-                    upd_done.push((pos, Ok(downloaded)));
-                }
-                UpdateVerdict::Stalled => {
-                    upd_done.push((
-                        pos,
-                        Err(anyhow!(
-                            "Steam did not download Workshop item {} (state=0x{:x})",
-                            u.workshop_id,
-                            poll.state
-                        )),
-                    ));
-                }
+                UpdateVerdict::Done(downloaded) => upd_done.push((pos, Ok(downloaded))),
+                UpdateVerdict::Stalled => upd_done.push((
+                    pos,
+                    Err(anyhow!(
+                        "Steam did not download Workshop item {} (state=0x{:x})",
+                        u.workshop_id,
+                        poll.state
+                    )),
+                )),
             }
         }
         for (idx, res) in upd_done.into_iter().rev() {
@@ -1608,202 +1715,38 @@ fn sync_batch_with_ops<O, P, C>(
         if !retrigger_dls.is_empty() {
             ops.trigger_downloads(&retrigger_dls);
         }
-
         if completed_this_tick {
             on_event(SyncBatchEvent::TickFlush);
         }
 
-        // Add fractional progress for items still in Queued/Subscribing/Unsubscribing.
-        for r in &pending_removals {
-            if matches!(r.phase, RemovalPhase::Unsubscribing { .. }) {
-                active_frac_sum += 0.25;
-            }
-        }
-        for i in &pending_installs {
-            if matches!(i.phase, InstallPhase::Subscribing { .. }) {
-                active_frac_sum += 0.08;
-            }
-        }
+        active_frac_sum += pending_removals
+            .iter()
+            .filter(|r| matches!(r.phase, RemovalPhase::Unsubscribing { .. }))
+            .count() as f32
+            * 0.25
+            + pending_installs
+                .iter()
+                .filter(|i| matches!(i.phase, InstallPhase::Subscribing { .. }))
+                .count() as f32
+                * 0.08;
 
         let remaining = pending_removals.len() + pending_installs.len() + pending_updates.len();
         let overall = ((finished as f32 + active_frac_sum) / total as f32).clamp(0.0, 1.0);
-        let done_plus = (finished + 1).min(total);
-        let label = if let Some((is_update, title, got, tot)) = spotlight_dl {
-            let verb = if is_update { "Updating" } else { "Downloading" };
-            let extra = if active_downloads > 1 {
-                format!(" (+{} active)", active_downloads - 1)
-            } else if remaining > 1 {
-                format!(" (+{} queued)", remaining - 1)
-            } else {
-                String::new()
-            };
-            format!(
-                "{verb} {done_plus}/{total}: {title} ({:.1}/{:.1} MB){extra}",
-                got as f64 / (1024.0 * 1024.0),
-                tot as f64 / (1024.0 * 1024.0)
-            )
-        } else {
-            let active_kinds = usize::from(!pending_removals.is_empty())
-                + usize::from(!pending_installs.is_empty())
-                + usize::from(!pending_updates.is_empty());
-            if active_kinds > 1 {
-                let mut parts = Vec::new();
-                if !pending_removals.is_empty() {
-                    parts.push(format!("{} removing", pending_removals.len()));
-                }
-                if !pending_installs.is_empty() {
-                    parts.push(format!("{} installing", pending_installs.len()));
-                }
-                if !pending_updates.is_empty() {
-                    parts.push(format!("{} updating", pending_updates.len()));
-                }
-                format!("Syncing {done_plus}/{total}: {}", parts.join(", "))
-            } else if let Some(first) = pending_removals.first() {
-                let extra = if pending_removals.len() > 1 {
-                    format!(" (+{} queued)", pending_removals.len() - 1)
-                } else {
-                    String::new()
-                };
-                format!("Removing {done_plus}/{total}: {}{extra}", first.title)
-            } else if let Some(first) = pending_installs.first() {
-                let extra = if pending_installs.len() > 1 {
-                    format!(" (+{} queued)", pending_installs.len() - 1)
-                } else {
-                    String::new()
-                };
-                format!("Installing {done_plus}/{total}: {}{extra}", first.title)
-            } else if let Some(first) = pending_updates.first() {
-                let extra = if pending_updates.len() > 1 {
-                    format!(" (+{} queued)", pending_updates.len() - 1)
-                } else {
-                    String::new()
-                };
-                format!("Updating {done_plus}/{total}: {}{extra}", first.title)
-            } else {
-                format!("Completed {total}/{total}")
-            }
-        };
+        let label = format_batch_label(
+            (finished + 1).min(total),
+            total,
+            remaining,
+            active_downloads,
+            spotlight_dl,
+            &pending_removals,
+            &pending_installs,
+            &pending_updates,
+        );
         on_progress(overall, label);
 
         if remaining > 0 && !poll_interval.is_zero() {
             thread::sleep(poll_interval);
         }
-    }
-}
-
-impl SteamUgcSession {
-    /// Sends one request; a dead helper marks the session broken so active
-    /// batches fail remaining items immediately instead of stalling.
-    fn call(&self, cmd: &str) -> Option<String> {
-        let mut link = self.link.borrow_mut();
-        if link.broken {
-            return None;
-        }
-        match link.request(cmd) {
-            Ok(payload) => Some(payload),
-            Err(e) => {
-                tracing::warn!("Steamworks helper request `{cmd}` failed: {e:#}");
-                link.broken = true;
-                None
-            }
-        }
-    }
-
-    /// Runs removals, installations, and updates concurrently inside one Steamworks
-    /// loop using a sliding window of async `SubscribeItem`/`UnsubscribeItem` RPCs
-    /// and batched helper polling.
-    pub fn sync_batch<P, C>(
-        &self,
-        removals: &[(u64, String)],
-        installs: &[(u64, String)],
-        updates: &[(u64, String)],
-        workshop_content_dir: &Path,
-        uninstall_timeout: Duration,
-        install_timeout: Duration,
-        update_timeout: Duration,
-        on_progress: P,
-        on_event: C,
-    ) where
-        P: FnMut(f32, String),
-        C: FnMut(SyncBatchEvent),
-    {
-        sync_batch_with_ops(
-            self,
-            removals,
-            installs,
-            updates,
-            workshop_content_dir,
-            uninstall_timeout,
-            install_timeout,
-            update_timeout,
-            DEFAULT_POLL_INTERVAL,
-            on_progress,
-            on_event,
-        );
-    }
-
-    /// Concurrent multi-mod uninstall using the shared sliding-window batch engine.
-    pub fn uninstall_batch<P, C>(
-        &self,
-        items: &[(u64, String)],
-        workshop_content_dir: &Path,
-        per_item_timeout: Duration,
-        on_progress: P,
-        mut on_item_done: C,
-    ) where
-        P: FnMut(f32, String),
-        C: FnMut(u64, Result<()>),
-    {
-        sync_batch_with_ops(
-            self,
-            items,
-            &[],
-            &[],
-            workshop_content_dir,
-            per_item_timeout,
-            per_item_timeout,
-            per_item_timeout,
-            DEFAULT_POLL_INTERVAL,
-            on_progress,
-            |ev| {
-                if let SyncBatchEvent::RemovalDone(wid, res) = ev {
-                    on_item_done(wid, res);
-                }
-            },
-        );
-    }
-
-    /// Has Steam download the newest version of already installed items in one
-    /// batched queue and poll loop. Each item reports `Ok(true)` once Steam
-    /// downloaded it, `Ok(false)` when Steam had nothing newer, or an error
-    /// when it stalled for `per_item_timeout`.
-    pub fn update_batch<P, C>(
-        &self,
-        items: &[(u64, String)],
-        per_item_timeout: Duration,
-        on_progress: P,
-        mut on_item_done: C,
-    ) where
-        P: FnMut(f32, String),
-        C: FnMut(u64, Result<bool>),
-    {
-        sync_batch_with_ops(
-            self,
-            &[],
-            &[],
-            items,
-            Path::new(""),
-            per_item_timeout,
-            per_item_timeout,
-            per_item_timeout,
-            DEFAULT_POLL_INTERVAL,
-            on_progress,
-            |ev| {
-                if let SyncBatchEvent::UpdateDone(wid, res) = ev {
-                    on_item_done(wid, res);
-                }
-            },
-        );
     }
 }
 
@@ -1971,21 +1914,13 @@ mod tests {
     fn helper_protocol_round_trips_every_request() {
         let backend = FakeBackend { log: RefCell::new(Vec::new()) };
         let input = concat!(
-            "tick\n",
-            "sub 7\n",
-            "unsub 9\n",
             "subb 7 8\n",
             "unsubb 9\n",
-            "dl 7\n",
-            "dl 8\n",
             "dlb 7 8\n",
-            "state 7\n",
-            "info 7\n",
-            "info 8\n",
             "poll 7 8\n",
             "calls 1007:s 1008:s 2009:u 99:s\n",
             "bogus\n",
-            "sub x\n",
+            "subb x\n",
         );
         let mut out = Vec::new();
         serve(&backend, input.as_bytes(), &mut out).unwrap();
@@ -1998,40 +1933,18 @@ mod tests {
         assert_eq!(
             replies,
             vec![
-                Ok(String::new()),
-                Ok("1007".into()),
-                Ok("2009".into()),
                 Ok("1007 1008".into()),
                 Ok("2009".into()),
-                Ok("1".into()),
-                Ok("0".into()),
                 Ok("10".into()),
-                Ok("5".into()),
-                Ok("40 100".into()),
-                Ok("none".into()),
                 Ok("5:40/100 0:-".into()),
                 Ok("o p f20 n".into()),
                 Err("unknown request `bogus`".into()),
-                Err("`sub` needs a number".into()),
+                Err("`subb` needs numeric workshop IDs".into()),
             ]
         );
         assert_eq!(
             *backend.log.borrow(),
-            [
-                "tick",
-                "sub 7",
-                "tick",
-                "unsub 9",
-                "tick",
-                "sub 7",
-                "sub 8",
-                "tick",
-                "unsub 9",
-                "tick",
-                "tick",
-                "tick",
-                "tick",
-            ]
+            ["sub 7", "sub 8", "tick", "unsub 9", "tick", "tick", "tick", "tick"]
         );
     }
 
@@ -2040,9 +1953,12 @@ mod tests {
         sub_batches: RefCell<Vec<Vec<u64>>>,
         unsub_batches: RefCell<Vec<Vec<u64>>>,
         dl_batches: RefCell<Vec<Vec<u64>>>,
+        call_poll_count: RefCell<usize>,
         next_handle: RefCell<u64>,
         handle_to_wid: RefCell<HashMap<u64, u64>>,
         fail_first_sub_wid: Option<u64>,
+        perm_fail_sub_wid: Option<(u64, i32)>,
+        zero_handle_wid: Option<u64>,
         failed_once: RefCell<bool>,
         broken_after_calls: Option<usize>,
         poll_count: RefCell<usize>,
@@ -2055,9 +1971,12 @@ mod tests {
                 sub_batches: RefCell::new(Vec::new()),
                 unsub_batches: RefCell::new(Vec::new()),
                 dl_batches: RefCell::new(Vec::new()),
+                call_poll_count: RefCell::new(0),
                 next_handle: RefCell::new(100),
                 handle_to_wid: RefCell::new(HashMap::new()),
                 fail_first_sub_wid: None,
+                perm_fail_sub_wid: None,
+                zero_handle_wid: None,
                 failed_once: RefCell::new(false),
                 broken_after_calls: None,
                 poll_count: RefCell::new(0),
@@ -2075,6 +1994,9 @@ mod tests {
             self.sub_batches.borrow_mut().push(wids.to_vec());
             wids.iter()
                 .map(|&wid| {
+                    if self.zero_handle_wid == Some(wid) {
+                        return 0;
+                    }
                     let mut h = self.next_handle.borrow_mut();
                     *h += 1;
                     let handle = *h;
@@ -2098,16 +2020,23 @@ mod tests {
         }
 
         fn poll_calls(&self, calls: &[(u64, ApiCallKind)]) -> Vec<ApiCallStatus> {
+            *self.call_poll_count.borrow_mut() += 1;
             calls
                 .iter()
                 .map(|&(handle, kind)| {
-                    if kind == ApiCallKind::Subscribe
-                        && let Some(target) = self.fail_first_sub_wid
-                        && self.handle_to_wid.borrow().get(&handle) == Some(&target)
-                        && !*self.failed_once.borrow()
-                    {
-                        *self.failed_once.borrow_mut() = true;
-                        return ApiCallStatus::Failed(20); // k_EResultBusy
+                    if kind == ApiCallKind::Subscribe {
+                        if let Some((target, code)) = self.perm_fail_sub_wid
+                            && self.handle_to_wid.borrow().get(&handle) == Some(&target)
+                        {
+                            return ApiCallStatus::Failed(code);
+                        }
+                        if let Some(target) = self.fail_first_sub_wid
+                            && self.handle_to_wid.borrow().get(&handle) == Some(&target)
+                            && !*self.failed_once.borrow()
+                        {
+                            *self.failed_once.borrow_mut() = true;
+                            return ApiCallStatus::Failed(20); // k_EResultBusy
+                        }
                     }
                     ApiCallStatus::Ok
                 })
@@ -2141,6 +2070,23 @@ mod tests {
         }
     }
 
+    fn test_spec<'a>(
+        removals: &'a [(u64, String)],
+        installs: &'a [(u64, String)],
+        dir: &'a Path,
+        timeout: Duration,
+    ) -> SyncBatchSpec<'a> {
+        SyncBatchSpec {
+            removals,
+            installs,
+            updates: &[],
+            workshop_content_dir: Some(dir),
+            uninstall_timeout: timeout,
+            install_timeout: timeout,
+            update_timeout: timeout,
+        }
+    }
+
     #[test]
     fn sync_batch_dispatches_removals_and_installs_concurrently_in_windows() {
         let dir = std::env::temp_dir().join(format!(
@@ -2159,13 +2105,7 @@ mod tests {
 
         sync_batch_with_ops(
             &ops,
-            &removals,
-            &installs,
-            &[],
-            &dir,
-            Duration::from_secs(10),
-            Duration::from_secs(10),
-            Duration::from_secs(10),
+            &test_spec(&removals, &installs, &dir, Duration::from_secs(10)),
             Duration::ZERO,
             |_, _| {},
             |ev| match ev {
@@ -2183,9 +2123,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-
-        // All 4 removals and all 4 installs fit inside one MAX_IN_FLIGHT_RPC=12 window:
-        // dispatched in ONE batch each on tick 0, never one-by-one!
         assert_eq!(ops.unsub_batches.borrow().len(), 1);
         assert_eq!(ops.unsub_batches.borrow()[0], vec![1, 2, 3, 4]);
         assert_eq!(ops.sub_batches.borrow().len(), 1);
@@ -2194,7 +2131,6 @@ mod tests {
         assert_eq!(ops.dl_batches.borrow()[0], vec![101, 102, 103, 104]);
         assert_eq!(removed.len(), 4);
         assert_eq!(installed.len(), 4);
-        // All 8 completed in a single poll tick -> only 1 TickFlush instead of 8 disk rewrites!
         assert_eq!(flushes, 1);
     }
 
@@ -2215,13 +2151,7 @@ mod tests {
 
         sync_batch_with_ops(
             &ops,
-            &removals,
-            &installs,
-            &[],
-            &dir,
-            Duration::from_secs(180),
-            Duration::from_secs(180),
-            Duration::from_secs(180),
+            &test_spec(&removals, &installs, &dir, Duration::from_secs(180)),
             Duration::ZERO,
             |_, _| {},
             |ev| match ev {
@@ -2255,13 +2185,7 @@ mod tests {
 
         sync_batch_with_ops(
             &ops,
-            &[],
-            &installs,
-            &[],
-            &dir,
-            Duration::from_secs(10),
-            Duration::from_secs(10),
-            Duration::from_secs(10),
+            &test_spec(&[], &installs, &dir, Duration::from_secs(10)),
             Duration::from_millis(10),
             |_, _| {},
             |ev| {
@@ -2273,12 +2197,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-        // Fast A and Fast B finish immediately while 201 backs off and retries.
         assert_eq!(order.len(), 3);
         assert_eq!(order[2], 201, "throttled item retried after others finished");
         assert_eq!(ops.sub_batches.borrow().len(), 2);
         assert_eq!(ops.sub_batches.borrow()[0], vec![201, 202, 203]);
         assert_eq!(ops.sub_batches.borrow()[1], vec![201]);
+    }
+
+    #[test]
+    fn sync_batch_fails_fast_on_permanent_eresult_and_zero_handle_keeps_utils_enabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "progressionupdt-ugc-permfail-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut ops = MockConcurrentOps::new(dir.clone());
+        // 301 gets permanent EResult::FileNotFound (9); 302 gets handle=0; 303..=315 exceed one window.
+        ops.perm_fail_sub_wid = Some((301, 9));
+        ops.zero_handle_wid = Some(302);
+
+        let installs: Vec<(u64, String)> = (301..=315).map(|i| (i, format!("Mod {i}"))).collect();
+        let mut failed_301 = false;
+        let mut succeeded = 0usize;
+
+        sync_batch_with_ops(
+            &ops,
+            &test_spec(&[], &installs, &dir, Duration::from_secs(180)),
+            Duration::ZERO,
+            |_, _| {},
+            |ev| match ev {
+                SyncBatchEvent::InstallDone(301, Err(e)) => {
+                    assert!(e.to_string().contains("EResult=9"));
+                    failed_301 = true;
+                }
+                SyncBatchEvent::InstallDone(_, Ok(())) => succeeded += 1,
+                _ => {}
+            },
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(failed_301, "permanent EResult=9 should fail fast");
+        assert_eq!(succeeded, 14);
+        // 301 was never retried or queued for download.
+        assert_eq!(ops.sub_batches.borrow().len(), 2);
+        assert!(!ops.dl_batches.borrow().iter().flatten().any(|&w| w == 301));
+        // Second window still used ISteamUtils (handle=0 on 302 did not disable it).
+        assert!(*ops.call_poll_count.borrow() >= 2);
     }
 
     #[test]

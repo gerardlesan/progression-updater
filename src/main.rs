@@ -129,7 +129,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
         "Automatic mod updates: {}",
         if cfg.auto_update_mods { "on" } else { "off" }
     );
-    match mod_updates::check_outdated(&paths, Some(&client)) {
+    match mod_updates::check_outdated(&paths, Some(&client), Some(&live_arc_map)) {
         Ok(check) => {
             println!(
                 "Workshop mods: {} installed, {} with a newer version{}",

@@ -15,7 +15,7 @@ use crate::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
 use crate::steam_web::SteamWebClient;
 use crate::sync::{
     DeleteTarget, SyncActionItem, SyncOutcome, SyncProgress, execute_permanent_delete,
-    execute_sync, execute_sync_with_updates,
+    execute_sync,
 };
 use crate::ui::state::Tone;
 use async_channel::Sender;
@@ -157,7 +157,8 @@ pub(crate) enum WorkerEvent {
     SyncFinished {
         job: SyncJobKind,
         result: Result<SyncOutcome, String>,
-        checked_updates: bool,
+        piggyback_trigger: Option<super::auto_update::UpdateTrigger>,
+        update_web_ok: bool,
         update_web_times: HashMap<u64, i64>,
     },
     SafetyComplete {
@@ -386,19 +387,28 @@ impl ProgressionApp {
             WorkerEvent::SyncFinished {
                 job,
                 result,
-                checked_updates,
+                piggyback_trigger,
+                update_web_ok,
                 update_web_times,
             } => {
                 self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
-                if checked_updates && let Ok(outcome) = &result {
-                    self.auto_update.record_confirmed_current(
-                        outcome
-                            .already_current_updates
-                            .iter()
-                            .filter_map(|wid| update_web_times.get(wid).map(|&ts| (*wid, ts))),
-                    );
-                    if outcome.failed_updates.is_empty() {
-                        self.auto_update.mark_clean_check(&self.paths);
+                if let Some(trigger) = piggyback_trigger {
+                    match &result {
+                        Ok(outcome) => {
+                            let had_failures = !outcome.failed_updates.is_empty();
+                            self.auto_update.record_update_outcome(
+                                &self.paths,
+                                outcome.already_current_updates.iter().filter_map(|wid| {
+                                    update_web_times.get(wid).map(|&ts| (*wid, ts))
+                                }),
+                                update_web_ok,
+                                had_failures,
+                            );
+                            if !update_web_ok || had_failures {
+                                self.auto_update.restore_pending(trigger);
+                            }
+                        }
+                        Err(_) => self.auto_update.restore_pending(trigger),
                     }
                 }
                 self.finish_sync(job, result, cx);
@@ -650,15 +660,29 @@ impl ProgressionApp {
                         _ => {
                             let noun = if n == 1 { "change" } else { "changes" };
                             let upd = outcome.updated_mods.len();
-                            if upd > 0 {
-                                let unoun = if upd == 1 { "mod" } else { "mods" };
-                                format!("{verb} {n} {noun} and updated {upd} {unoun}")
-                            } else {
-                                format!("{verb} {n} {noun}")
+                            let upd_fail = outcome.failed_updates.len();
+                            match (upd, upd_fail) {
+                                (0, 0) => format!("{verb} {n} {noun}"),
+                                (u, 0) => {
+                                    let unoun = if u == 1 { "mod" } else { "mods" };
+                                    format!("{verb} {n} {noun} and updated {u} {unoun}")
+                                }
+                                (0, f) => {
+                                    let fnoun = if f == 1 { "mod" } else { "mods" };
+                                    format!("{verb} {n} {noun} ({f} {fnoun} failed to update)")
+                                }
+                                (u, f) => {
+                                    format!("{verb} {n} {noun}, updated {u} ({f} failed to update)")
+                                }
                             }
                         }
                     };
-                    self.show_toast(msg, Tone::Success, false);
+                    let tone = if outcome.failed_updates.is_empty() {
+                        Tone::Success
+                    } else {
+                        Tone::Error
+                    };
+                    self.show_toast(msg, tone, false);
                 } else {
                     self.apply_state = ApplyState::Idle;
                     let delta = self.selections.get_mut(GridKind::Delta);
@@ -977,7 +1001,7 @@ impl ProgressionApp {
         };
         // If automatic mod updates are enabled and queued, piggyback them onto
         // this Steamworks helper session so everything runs concurrently in one pass.
-        let piggyback_skip = if job == SyncJobKind::Apply
+        let piggyback = if job == SyncJobKind::Apply
             && self.config.auto_update_mods
             && self.guard_status.steam_running
         {
@@ -985,44 +1009,38 @@ impl ProgressionApp {
         } else {
             None
         };
+        let cached_meta = piggyback.as_ref().map(|_| self.metadata_cache.items.clone());
         thread::spawn(move || {
             let tx_progress = tx.clone();
             let mut extra_updates = Vec::new();
             let mut update_web_times = HashMap::new();
-            let mut checked_updates = false;
-            if let Some(skip_current) = piggyback_skip {
+            let mut update_web_ok = false;
+            let mut piggyback_trigger = None;
+            if let Some((trigger, skip_current)) = piggyback {
+                piggyback_trigger = Some(trigger);
                 let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(SyncProgress {
                     fraction: 0.02,
                     label: "Checking Workshop mods for updates…".into(),
                 }));
-                if let Ok(check) =
-                    crate::mod_updates::check_outdated_filtered(&paths, client.as_ref(), &skip_current)
-                {
+                if let Ok(check) = crate::mod_updates::check_outdated_filtered(
+                    &paths,
+                    client.as_ref(),
+                    cached_meta.as_ref(),
+                    &skip_current,
+                ) {
                     extra_updates = check.outdated;
                     update_web_times = check.web_times;
-                    checked_updates = true;
+                    update_web_ok = check.web_error.is_none();
                 }
             }
-            let res = if extra_updates.is_empty() {
-                execute_sync(&paths, &dirs, &items, is_rollback, move |progress| {
-                    let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(progress));
-                })
-            } else {
-                execute_sync_with_updates(
-                    &paths,
-                    &dirs,
-                    &items,
-                    &extra_updates,
-                    is_rollback,
-                    move |progress| {
-                        let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(progress));
-                    },
-                )
-            };
+            let res = execute_sync(&paths, &dirs, &items, &extra_updates, is_rollback, move |progress| {
+                let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(progress));
+            });
             let _ = tx.send_blocking(WorkerEvent::SyncFinished {
                 job,
                 result: res.map_err(|e| format!("{e:#}")),
-                checked_updates,
+                piggyback_trigger,
+                update_web_ok,
                 update_web_times,
             });
         });
@@ -1050,7 +1068,8 @@ impl ProgressionApp {
             let _ = tx.send_blocking(WorkerEvent::SyncFinished {
                 job: SyncJobKind::Delete,
                 result: res.map_err(|e| format!("{e:#}")),
-                checked_updates: false,
+                piggyback_trigger: None,
+                update_web_ok: false,
                 update_web_times: HashMap::new(),
             });
         });

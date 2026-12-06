@@ -895,6 +895,176 @@ impl SteamUgcSession {
             }
         }
     }
+
+    /// Has Steam download the newest version of already installed items. All
+    /// downloads are queued up front so Steam overlaps them; each item reports
+    /// `Ok(true)` once Steam downloaded it, `Ok(false)` when Steam had nothing
+    /// newer, or an error when it stalled for `per_item_timeout`.
+    pub fn update_batch<P, C>(
+        &self,
+        items: &[(u64, String)],
+        per_item_timeout: Duration,
+        mut on_progress: P,
+        mut on_item_done: C,
+    ) where
+        P: FnMut(f32, String),
+        C: FnMut(u64, Result<bool>),
+    {
+        if items.is_empty() {
+            return;
+        }
+        let total = items.len();
+        let mut pending: Vec<(u64, &str, UpdateWatch)> = Vec::with_capacity(total);
+        for (idx, (wid, title)) in items.iter().enumerate() {
+            on_progress(
+                (idx as f32 / total as f32 * 0.05).clamp(0.0, 0.05),
+                format!("Queueing update {}/{total}: {title}", idx + 1),
+            );
+            let _ = self.trigger_download(*wid);
+            self.tick_callbacks();
+            pending.push((*wid, title.as_str(), UpdateWatch::new(Instant::now())));
+        }
+
+        let mut finished = 0usize;
+        while !pending.is_empty() {
+            self.tick_callbacks();
+            let now = Instant::now();
+            let mut active_sum = 0.0f32;
+            let mut spotlight: Option<(String, u64, u64)> = None;
+            let mut idx = 0;
+            while idx < pending.len() {
+                let (wid, title, watch) = &mut pending[idx];
+                let state = self.item_state(*wid);
+                let dl = self.download_info(*wid);
+                match watch.observe(state, dl, now, per_item_timeout) {
+                    UpdateVerdict::Waiting { retrigger } => {
+                        if retrigger {
+                            let _ = self.trigger_download(*wid);
+                        }
+                        active_sum += watch.fraction;
+                        if spotlight.is_none()
+                            && let Some((got, tot)) = dl
+                        {
+                            spotlight = Some((title.to_string(), got, tot));
+                        }
+                        idx += 1;
+                    }
+                    UpdateVerdict::Done(downloaded) => {
+                        let wid = *wid;
+                        pending.remove(idx);
+                        finished += 1;
+                        on_item_done(wid, Ok(downloaded));
+                    }
+                    UpdateVerdict::Stalled => {
+                        let wid = *wid;
+                        pending.remove(idx);
+                        finished += 1;
+                        on_item_done(
+                            wid,
+                            Err(anyhow!(
+                                "Steam did not download Workshop item {wid} (state=0x{state:x})"
+                            )),
+                        );
+                    }
+                }
+            }
+            let overall = 0.05 + 0.95 * ((finished as f32 + active_sum) / total as f32);
+            let done_plus = (finished + 1).min(total);
+            let label = match (spotlight, pending.first()) {
+                (Some((title, got, tot)), _) => format!(
+                    "Updating {done_plus}/{total}: {title} ({:.1}/{:.1} MB)",
+                    got as f64 / (1024.0 * 1024.0),
+                    tot as f64 / (1024.0 * 1024.0)
+                ),
+                (None, Some((_, title, _))) => format!("Updating {done_plus}/{total}: {title}"),
+                (None, None) => format!("Updated {total}/{total}"),
+            };
+            on_progress(overall.clamp(0.0, 1.0), label);
+            if !pending.is_empty() {
+                thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+}
+
+/// What one polled item update has come to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateVerdict {
+    Waiting { retrigger: bool },
+    /// `true` when Steam was seen downloading it.
+    Done(bool),
+    Stalled,
+}
+
+/// Follows one `DownloadItem` request through Steam's item state flags. Right
+/// after the request Steam may still report the old copy as installed and
+/// clean, so "done" needs either a download seen and then settled, or a quiet
+/// grace period in which Steam never started one.
+#[derive(Debug, Clone)]
+struct UpdateWatch {
+    started_at: Instant,
+    last_progress_at: Instant,
+    last_bytes: u64,
+    saw_busy: bool,
+    clean_since: Option<Instant>,
+    retriggered: bool,
+    fraction: f32,
+}
+
+const UPDATE_SETTLE: Duration = Duration::from_secs(1);
+const UPDATE_QUIET_GRACE: Duration = Duration::from_secs(8);
+const UPDATE_RETRIGGER_AFTER: Duration = Duration::from_secs(4);
+
+impl UpdateWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            started_at: now,
+            last_progress_at: now,
+            last_bytes: 0,
+            saw_busy: false,
+            clean_since: None,
+            retriggered: false,
+            fraction: 0.0,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        state: u32,
+        dl: Option<(u64, u64)>,
+        now: Instant,
+        timeout: Duration,
+    ) -> UpdateVerdict {
+        let busy = state & (ITEM_STATE_NEEDS_UPDATE | ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING) != 0;
+        if busy {
+            self.saw_busy = true;
+            self.clean_since = None;
+        }
+        if let Some((got, tot)) = dl {
+            if got > self.last_bytes {
+                self.last_bytes = got;
+                self.last_progress_at = now;
+            }
+            self.fraction = (got as f32 / tot.max(1) as f32).clamp(0.0, 0.99);
+        }
+        if !busy && state & ITEM_STATE_INSTALLED != 0 {
+            let since = *self.clean_since.get_or_insert(now);
+            let settled = now.duration_since(since);
+            if (self.saw_busy && settled >= UPDATE_SETTLE) || settled >= UPDATE_QUIET_GRACE {
+                return UpdateVerdict::Done(self.saw_busy);
+            }
+        }
+        if now.duration_since(self.last_progress_at) > timeout {
+            return UpdateVerdict::Stalled;
+        }
+        let retrigger = !self.saw_busy
+            && !self.retriggered
+            && now.duration_since(self.started_at) >= UPDATE_RETRIGGER_AFTER;
+        if retrigger {
+            self.retriggered = true;
+        }
+        UpdateVerdict::Waiting { retrigger }
+    }
 }
 
 impl Drop for SteamUgcSession {
@@ -979,6 +1149,45 @@ mod tests {
             ]
         );
         assert_eq!(*backend.log.borrow(), ["tick", "sub 7", "unsub 9"]);
+    }
+
+    #[test]
+    fn update_watch_waits_for_a_seen_download_to_settle() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let timeout = Duration::from_secs(120);
+        let clean = ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED;
+        let mut w = UpdateWatch::new(t0);
+        // Steam still reports the old copy as clean for a moment.
+        assert_eq!(w.observe(clean, None, at(100), timeout), UpdateVerdict::Waiting { retrigger: false });
+        let busy = clean | ITEM_STATE_NEEDS_UPDATE | ITEM_STATE_DOWNLOADING;
+        assert_eq!(w.observe(busy, Some((10, 100)), at(500), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(2000), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(3100), timeout), UpdateVerdict::Done(true));
+    }
+
+    #[test]
+    fn update_watch_retriggers_once_then_accepts_a_quiet_item() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let timeout = Duration::from_secs(120);
+        let clean = ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED;
+        let mut w = UpdateWatch::new(t0);
+        assert_eq!(w.observe(clean, None, at(1), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(4), timeout), UpdateVerdict::Waiting { retrigger: true });
+        assert_eq!(w.observe(clean, None, at(5), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(9), timeout), UpdateVerdict::Done(false));
+    }
+
+    #[test]
+    fn update_watch_gives_up_without_progress() {
+        let t0 = Instant::now();
+        let pending = ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED | ITEM_STATE_DOWNLOAD_PENDING;
+        let mut w = UpdateWatch::new(t0);
+        let timeout = Duration::from_secs(60);
+        assert!(matches!(w.observe(pending, Some((5, 10)), t0 + Duration::from_secs(30), timeout), UpdateVerdict::Waiting { .. }));
+        assert!(matches!(w.observe(pending, Some((5, 10)), t0 + Duration::from_secs(80), timeout), UpdateVerdict::Waiting { .. }));
+        assert_eq!(w.observe(pending, Some((5, 10)), t0 + Duration::from_secs(91), timeout), UpdateVerdict::Stalled);
     }
 
     #[test]

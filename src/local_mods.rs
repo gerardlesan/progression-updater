@@ -992,6 +992,7 @@ mod tests {
             rimworld_dir: tmp.path().to_path_buf(),
             steam_api_so_path: tmp.path().join("libsteam_api.so"),
             steam_bin: "steam".into(),
+            steam_root: tmp.path().join("steam"),
         };
         let index = LocalModIndex::scan_for_version(&paths, Some("1.7"));
         let info = index.by_package_id.get("me.custom").unwrap();

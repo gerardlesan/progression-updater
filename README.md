@@ -27,6 +27,18 @@ When the Progression collections on the Steam Workshop change, the app shows how
 - Every update is recorded. You can roll back a whole update or single mods later, which re-downloads Workshop mods that were removed.
 - Optionally, a small helper mod lets **Launch RimWorld** start straight into a save you pick, without Dev Mode.
 
+## Keeping mods updated
+
+Steam updates Workshop mods lazily, and with a pack this size some can stay outdated for months. Turn on **Settings → Keep mods updated automatically** (it's off by default) and the app has Steam download the newest version of every outdated Workshop mod:
+
+- when the app opens,
+- when Steam starts while the app is open,
+- right before **Launch RimWorld** starts the game.
+
+A mod counts as outdated when Steam's own records or the Steam Workshop say a newer version exists than the one on disk. RimWorld itself is launched through Steam, which installs a pending RimWorld update first. If RimWorld is set to a beta branch instead of stable, the app tells you so.
+
+To get the same updates when you press Play in Steam's library, click **Copy Steam launch option** in Settings and paste it into Steam → RimWorld → Properties → Launch Options. It keeps any launch options you already have. The game then starts once the updates finish; what happened is written to `prelaunch.log` next to the history file.
+
 ## Is it safe to remove mid-save?
 
 Each pending removal is checked against the save you're playing. Pick a `.rws` file in the toolbar, or choose **Static only** if you're starting a new colony. The check looks at which active mods depend on it, its XML and code, what your save actually contains, and any notes from the mod author.
@@ -141,7 +153,7 @@ On Windows:
 - Hidden mods, history, backups and cache: `%LOCALAPPDATA%\progressionupdt\`
 - RimWorld's `ModsConfig.xml` and saves: `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\…`
 
-To print the differences and safety ratings in a terminal without changing anything:
+To print the differences, safety ratings, outdated mods and RimWorld's branch in a terminal without changing anything:
 
 ```bash
 progressionupdt --check

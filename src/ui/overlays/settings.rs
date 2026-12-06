@@ -30,6 +30,7 @@ pub struct SettingsForm {
     steam_bin: Entity<InputState>,
     pub(crate) empty_delta_view: EmptyDeltaView,
     pub(crate) empty_delta_menu_open: bool,
+    pub(crate) auto_update_mods: bool,
 }
 
 fn input(
@@ -101,12 +102,14 @@ impl SettingsForm {
             ),
             empty_delta_view: config.empty_delta_view,
             empty_delta_menu_open: false,
+            auto_update_mods: config.auto_update_mods,
         }
     }
 
     pub fn sync_from_config(&mut self, config: &Config) {
         self.empty_delta_view = config.empty_delta_view;
         self.empty_delta_menu_open = false;
+        self.auto_update_mods = config.auto_update_mods;
     }
 
     /// Reads the form into a config, or says what is wrong with it.
@@ -134,6 +137,7 @@ impl SettingsForm {
             steam_bin: (!steam_bin.is_empty()).then_some(steam_bin),
             safety_save: current_safety_save,
             empty_delta_view: self.empty_delta_view,
+            auto_update_mods: self.auto_update_mods,
         })
     }
 
@@ -154,6 +158,7 @@ impl SettingsForm {
         }
         self.empty_delta_view = defaults.empty_delta_view;
         self.empty_delta_menu_open = false;
+        self.auto_update_mods = defaults.auto_update_mods;
     }
 }
 
@@ -352,6 +357,7 @@ impl ProgressionApp {
                         &f.collections,
                     ))
                     .child(dropdown_field)
+                    .child(self.render_auto_update_setting(cx))
                     .child(row(
                         field("ModsConfig.xml", "Blank detects it", &f.mods_config),
                         field("Workshop content folder", "Blank detects it", &f.workshop),
@@ -430,6 +436,120 @@ impl ProgressionApp {
             Some(footer),
             cx,
         )
+    }
+
+    /// The automatic mod updates toggle, plus the Steam launch option that
+    /// extends them to launches from Steam's own library.
+    fn render_auto_update_setting(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette();
+        let on = self.settings.auto_update_mods;
+        let wrapper = crate::mod_updates::wrapper_installed(&self.paths.steam_root);
+
+        let toggle = h_flex()
+            .id("settings-auto-update-toggle")
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings.auto_update_mods = !this.settings.auto_update_mods;
+                cx.notify();
+            }))
+            .child(crate::ui::widgets::check_box(
+                if on {
+                    crate::ui::widgets::CheckState::On
+                } else {
+                    crate::ui::widgets::CheckState::Off
+                },
+                None,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child("Keep mods updated automatically"),
+            );
+
+        let launch_option_btn = div()
+            .id("settings-copy-launch-option")
+            .h(px(30.))
+            .px_3()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.surface_raised)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.text)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.surface_hover))
+            .child(metal(icon::COPY, px(13.)))
+            .child("Copy Steam launch option")
+            .on_click(cx.listener(|this, _, _, cx| this.copy_launch_option(cx)));
+
+        let launch_status = if wrapper {
+            ("Set in Steam", p.add)
+        } else {
+            ("Not set in Steam", p.text_subtle)
+        };
+
+        v_flex()
+            .mt_1()
+            .p_3()
+            .gap_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.surface)
+            .child(toggle)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_subtle)
+                    .child(
+                        "When on, outdated Workshop mods are updated when this app opens, when Steam starts, and before Launch RimWorld. Steam installs the newest stable RimWorld build at launch.",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("Launches from Steam"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(launch_status.1)
+                                            .child(launch_status.0),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(p.text_subtle).child(
+                                "Paste into Steam → RimWorld → Properties → Launch Options to also update mods when RimWorld starts from Steam.",
+                            )),
+                    )
+                    .child(launch_option_btn),
+            )
     }
 
     fn render_autoload_mod_setting(&self, cx: &mut Context<Self>) -> Div {

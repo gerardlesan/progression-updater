@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Added
+- **Keep mods updated automatically** in **Settings** (off by default): has Steam download the newest version of every outdated Workshop mod when the app opens, when Steam starts, and right before **Launch RimWorld**, so the game starts with current mods.
+- **Copy Steam launch option** in **Settings**: paste it into RimWorld's launch options in Steam and pressing Play in Steam's library updates mods first too. Your existing launch options are kept.
+- Launching tells you when Steam will install a RimWorld update first, and warns when RimWorld is on a beta branch instead of stable.
+- `--check` also lists outdated Workshop mods and RimWorld's build and branch.
+
 ## 1.7 - 2026-12-05
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.7-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.7-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

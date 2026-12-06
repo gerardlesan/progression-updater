@@ -163,6 +163,10 @@ pub(crate) enum WorkerEvent {
         batch: SafetyBatchResult,
         asm_cache: StayingAssemblyCache,
     },
+    ModUpdateFinished {
+        trigger: super::auto_update::UpdateTrigger,
+        result: Result<crate::mod_updates::UpdateOutcome, String>,
+    },
 }
 
 pub(crate) struct RefreshPayload {
@@ -211,9 +215,11 @@ impl ProgressionApp {
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     if app.guard_status != status {
-                        app.guard_status = status;
+                        let old = std::mem::replace(&mut app.guard_status, status);
+                        app.on_guard_change(&old);
                         cx.notify();
                     }
+                    app.maybe_start_auto_update(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -300,6 +306,7 @@ impl ProgressionApp {
                 self.rebuild_snapshot();
                 self.sync_discovery_pool(cx);
                 self.trigger_safety_scan(cx);
+                self.maybe_start_auto_update(cx);
 
                 // Pre-fetch pending thumbnails so hover previews are instant.
                 let wanted: Vec<(u64, String)> = self
@@ -377,6 +384,9 @@ impl ProgressionApp {
             WorkerEvent::SyncFinished { job, result } => {
                 self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
                 self.finish_sync(job, result, cx);
+            }
+            WorkerEvent::ModUpdateFinished { trigger, result } => {
+                self.finish_mod_update(trigger, result, cx);
             }
             WorkerEvent::SafetyComplete {
                 generation,

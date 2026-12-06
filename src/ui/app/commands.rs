@@ -6,7 +6,7 @@ use crate::app_meta::is_protected_package_id;
 use crate::autoload_mod;
 use crate::local_mods::{ModSource, parse_mod_folder};
 use crate::mods_config::ModsConfig;
-use crate::process_guard::{launch_rimworld, open_url};
+use crate::process_guard::open_url;
 use crate::safety::{SaveSelection, discover_saves};
 use crate::state_store::HiddenEntry;
 use crate::sync::{
@@ -344,49 +344,11 @@ impl ProgressionApp {
     }
 
     pub(crate) fn launch_game(&mut self, cx: &mut Context<Self>) {
-        self.launch_save_menu_open = false;
-        autoload_mod::clear_launch_save(&self.paths);
-        match launch_rimworld(&self.paths.steam_bin) {
-            Ok(()) => self.show_toast_and_wake("Launching RimWorld through Steam", Tone::Info, false, cx),
-            Err(e) => self.show_toast_and_wake(format!("Could not launch RimWorld: {e}"), Tone::Error, false, cx),
-        }
-        cx.notify();
+        self.request_launch(super::LaunchTarget::MainMenu, cx);
     }
 
     pub(crate) fn launch_game_into_save(&mut self, save_display_name: String, cx: &mut Context<Self>) {
-        self.launch_save_menu_open = false;
-        if self.is_syncing() || self.guard_status.rimworld_running {
-            cx.notify();
-            return;
-        }
-        if let Err(e) = autoload_mod::set_launch_save(&self.paths, &save_display_name) {
-            self.show_toast_and_wake(
-                format!("Could not prepare save autoload: {e}"),
-                Tone::Error,
-                false,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-        match launch_rimworld(&self.paths.steam_bin) {
-            Ok(()) => self.show_toast_and_wake(
-                format!("Launching RimWorld into {save_display_name}"),
-                Tone::Info,
-                false,
-                cx,
-            ),
-            Err(e) => {
-                autoload_mod::clear_launch_save(&self.paths);
-                self.show_toast_and_wake(
-                    format!("Could not launch RimWorld: {e}"),
-                    Tone::Error,
-                    false,
-                    cx,
-                );
-            }
-        }
-        cx.notify();
+        self.request_launch(super::LaunchTarget::Save(save_display_name), cx);
     }
 
     pub(crate) fn open_launch_save_menu(&mut self, cx: &mut Context<Self>) {
@@ -557,6 +519,7 @@ impl ProgressionApp {
                     || config.rimworld_dir != self.config.rimworld_dir
                     || config.steam_api_so_path != self.config.steam_api_so_path
                     || config.steam_bin != self.config.steam_bin;
+                let auto_update_changed = config.auto_update_mods != self.config.auto_update_mods;
                 self.config = config;
                 self.paths = self.config.resolve_paths();
                 if let Err(e) = self.config.save(&self.dirs) {
@@ -564,6 +527,9 @@ impl ProgressionApp {
                 } else {
                     self.close_modal(window, cx);
                     self.show_toast_and_wake("Settings saved", Tone::Success, false, cx);
+                    if auto_update_changed {
+                        self.on_auto_update_setting(cx);
+                    }
                     if needs_refresh {
                         self.trigger_refresh(cx);
                     } else {

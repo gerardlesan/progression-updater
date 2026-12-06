@@ -1,5 +1,6 @@
 //! The root view: state, construction, and the top-level layout.
 
+mod auto_update;
 mod commands;
 mod grids;
 mod keys;
@@ -34,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+pub(crate) use auto_update::LaunchTarget;
 pub(crate) use workers::WorkerEvent;
 use workers::FetchJob;
 
@@ -253,6 +255,7 @@ pub struct ProgressionApp {
     pub(crate) pending_delete: Vec<DeleteTarget>,
     pub(crate) settings: SettingsForm,
     pub(crate) toast: Option<Toast>,
+    pub(crate) auto_update: auto_update::AutoUpdate,
 
     // Apply, refresh, undo and motion feedback
     pub(crate) apply_state: ApplyState,
@@ -362,6 +365,9 @@ impl ProgressionApp {
             }
         });
 
+        let guard_status = RuntimeGuardStatus::probe();
+        let auto_update =
+            auto_update::AutoUpdate::new(guard_status.steam_running, config.auto_update_mods);
         let mut app = Self {
             hidden_store: HiddenStore::load(&dirs).unwrap_or_default(),
             history_store: HistoryStore::load(&dirs).unwrap_or_default(),
@@ -376,7 +382,7 @@ impl ProgressionApp {
             mods_config: None,
             local_index: LocalModIndex::default(),
             snapshot: DiffSnapshot::default(),
-            guard_status: RuntimeGuardStatus::probe(),
+            guard_status,
             safety_reports: HashMap::new(),
             safety_saves: Vec::new(),
             safety_scanned_save: None,
@@ -410,6 +416,7 @@ impl ProgressionApp {
             pending_delete: Vec::new(),
             settings,
             toast: None,
+            auto_update,
             apply_state: ApplyState::Idle,
             is_refreshing: false,
             has_confirmed_delta: false,

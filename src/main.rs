@@ -7,6 +7,7 @@ mod autoload_mod;
 mod config;
 mod diff;
 mod local_mods;
+mod mod_updates;
 mod mods_config;
 mod process_guard;
 mod safety;
@@ -15,6 +16,7 @@ mod steam_ugc;
 mod steam_web;
 mod sync;
 mod ui;
+mod vdf;
 
 use app_meta::APP_NAME;
 use gpui_kit::*;
@@ -111,6 +113,41 @@ fn run_readonly_check() -> anyhow::Result<()> {
     } else {
         println!("Removal safety mode: static only");
     }
+    match mod_updates::read_game_build(&paths) {
+        Some(build) => println!(
+            "RimWorld: build {} on branch `{}`{}",
+            build.build_id,
+            build.branch,
+            build
+                .launch_note()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default()
+        ),
+        None => println!("RimWorld: no Steam app manifest found"),
+    }
+    println!(
+        "Automatic mod updates: {} (Steam launch option {})",
+        if cfg.auto_update_mods { "on" } else { "off" },
+        if mod_updates::wrapper_installed(&paths.steam_root) { "set" } else { "not set" }
+    );
+    match mod_updates::check_outdated(&paths, Some(&client)) {
+        Ok(check) => {
+            println!(
+                "Workshop mods: {} installed, {} with a newer version{}",
+                check.checked,
+                check.outdated.len(),
+                check
+                    .web_error
+                    .as_ref()
+                    .map(|e| format!(" (Steam records only: {e})"))
+                    .unwrap_or_default()
+            );
+            for (wid, title) in &check.outdated {
+                println!("  [^] {title} ({wid})");
+            }
+        }
+        Err(e) => println!("Workshop mods: update check failed: {e:#}"),
+    }
     for item in &snap.pending {
         let sym = match item.kind {
             state_store::ChangeKind::Add => "+",
@@ -140,6 +177,8 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 }
 
 fn main() {
+    // What Steam gave a game it launches, before the next line overwrites it.
+    let launch_env = process_guard::SteamLaunchEnv::capture();
     // Must run before `tracing` or GPUI spawns threads (POSIX `setenv` data-race safety).
     steam_ugc::init_steam_app_id_env();
 
@@ -149,6 +188,11 @@ fn main() {
     if args.get(1).map(String::as_str) == Some(steam_ugc::HOST_FLAG) {
         let so_path = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
         std::process::exit(steam_ugc::run_host(&so_path));
+    }
+    // Steam launch option `"<exe>" --prelaunch %command%`: no window, no stdout
+    // (the game owns it); the wrapper writes `prelaunch.log` instead.
+    if args.get(1).map(String::as_str) == Some(mod_updates::PRELAUNCH_FLAG) {
+        std::process::exit(mod_updates::run_prelaunch(&args[2..], &launch_env));
     }
 
     tracing_subscriber::fmt()

@@ -144,6 +144,11 @@ pub struct Config {
     /// What to display in the Delta view when there are no pending changes.
     #[serde(default)]
     pub empty_delta_view: EmptyDeltaView,
+    /// Update Workshop mods when the app opens, when Steam starts and before
+    /// launching RimWorld (and in the `--prelaunch` Steam launch option). Off
+    /// until the user turns it on.
+    #[serde(default)]
+    pub auto_update_mods: bool,
 }
 
 fn default_collection_ids() -> Vec<u64> {
@@ -162,6 +167,7 @@ impl Default for Config {
             steam_bin: None,
             safety_save: None,
             empty_delta_view: EmptyDeltaView::default(),
+            auto_update_mods: false,
         }
     }
 }
@@ -254,6 +260,7 @@ impl Config {
             rimworld_dir: native(rimworld_dir),
             steam_api_so_path: native(steam_api_so_path),
             steam_bin,
+            steam_root: native(steam_root),
         }
     }
 }
@@ -351,6 +358,8 @@ pub struct ResolvedPaths {
     pub rimworld_dir: PathBuf,
     pub steam_api_so_path: PathBuf,
     pub steam_bin: String,
+    /// The Steam install (holds `userdata/` with each account's launch options).
+    pub steam_root: PathBuf,
 }
 
 #[cfg(test)]
@@ -366,11 +375,13 @@ mod tests {
         let loaded_default = Config::load(&dirs).unwrap();
         assert_eq!(loaded_default.collection_ids, DEFAULT_COLLECTION_IDS);
         assert_eq!(loaded_default.empty_delta_view, EmptyDeltaView::None);
+        assert!(!loaded_default.auto_update_mods, "automatic updates are opt-in");
 
         let mut cfg = Config::default();
         cfg.collection_ids = vec![123, 456];
         cfg.mods_config_path = Some(PathBuf::from("/tmp/custom/ModsConfig.xml"));
         cfg.empty_delta_view = EmptyDeltaView::Discovery;
+        cfg.auto_update_mods = true;
         cfg.save(&dirs).unwrap();
 
         let reloaded = Config::load(&dirs).unwrap();

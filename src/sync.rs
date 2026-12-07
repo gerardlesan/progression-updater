@@ -99,6 +99,34 @@ fn build_order_context(
     LoadOrderContext::build(mods_cfg, &local_index)
 }
 
+/// Package IDs of removals that another installed copy, not removed in this run,
+/// also provides. Their `ModsConfig.xml` entry stays: it enables that copy.
+fn shared_removal_package_ids(
+    paths: &ResolvedPaths,
+    items: &[SyncActionItem],
+    removal_pkg_ids: &HashMap<u64, String>,
+) -> HashSet<String> {
+    if removal_pkg_ids.is_empty() {
+        return HashSet::new();
+    }
+    let removing: HashSet<u64> = items
+        .iter()
+        .filter(|i| i.action == ChangeKind::Remove)
+        .map(|i| i.workshop_id)
+        .collect();
+    let index = LocalModIndex::scan(paths);
+    removal_pkg_ids
+        .iter()
+        .filter(|(wid, _)| {
+            index
+                .by_workshop_id
+                .get(wid)
+                .is_some_and(|info| index.staying_copy(info, |w| removing.contains(&w)).is_some())
+        })
+        .map(|(_, pkg)| pkg.clone())
+        .collect()
+}
+
 fn record_sync_history(
     history: &mut HistoryStore,
     is_rollback: bool,
@@ -173,6 +201,7 @@ where
             }
         }
     }
+    let shared_pkg_ids = shared_removal_package_ids(paths, items, &removal_pkg_ids);
 
     let session = SteamUgcSession::open(&paths.steam_api_so_path)
         .context("could not initialize Steamworks UGC session")?;
@@ -300,6 +329,7 @@ where
                             let _ = del_tx.send(paths.workshop_content_dir.join(wid.to_string()));
                             let pkg = removal_pkg_ids.get(&wid).cloned();
                             if let Some(pkg_id) = &pkg
+                                && !shared_pkg_ids.contains(pkg_id)
                                 && mods_cfg.remove_package(pkg_id).unwrap_or(false)
                             {
                                 mods_cfg_dirty = true;

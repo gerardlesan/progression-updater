@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Fixed
+- A second copy of a pack mod that uses the same package ID (such as a fork that took over the original's ID) now shows in the Delta as a duplicate rated Safe, and removing it unsubscribes only that copy, so the pack's copy stays enabled instead of being switched off with it.
+
 ## 1.9 - 2026-12-07
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.9-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.9-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

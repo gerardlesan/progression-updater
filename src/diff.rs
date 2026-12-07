@@ -462,7 +462,18 @@ pub fn compute_snapshot(
         }
 
         let mut warnings = Vec::new();
-        if let Some(dependents) = reverse_deps.get(local_info.package_id.as_str()) {
+        // A second copy sharing a pack mod's package ID (a fork that took over the
+        // original's ID): removing it unsubscribes only this copy, and the entry in
+        // `ModsConfig.xml` stays for the pack's copy, so its dependents are unaffected.
+        let pack_copy = local_index.staying_copy(local_info, |w| {
+            !raw_upstream_ids.contains(&w) && !upstream_live_ids.contains(&w)
+        });
+        if let Some(kept) = pack_copy {
+            let name = &kept.name;
+            warnings.push(format!(
+                "Duplicate of {name} (same package ID): removing this copy keeps {name} enabled"
+            ));
+        } else if let Some(dependents) = reverse_deps.get(local_info.package_id.as_str()) {
             let staying_dependents: Vec<&str> = dependents
                 .iter()
                 .copied()
@@ -761,6 +772,44 @@ mod tests {
             disk_size: Some(4096),
             disk_time_updated: Some(1_700_000_000),
         }
+    }
+
+    #[test]
+    fn duplicate_of_pack_mod_is_flagged_as_duplicate_not_dependency() {
+        // The pack lists the original (818); a fork (384) took over its package ID.
+        let upstream: HashSet<u64> = [818].into_iter().collect();
+        let mods_config = ModsConfig {
+            version: "1.6".into(),
+            active_mods: vec!["unlimitedhugs.hugslib".into(), "pack.user".into()],
+            known_expansions: vec![],
+        };
+        let mut index = LocalModIndex::default();
+        for info in [
+            make_local("unlimitedhugs.hugslib", "HugsLib", ModSource::Workshop, Some(384), &[]),
+            make_local("unlimitedhugs.hugslib", "HugsLib", ModSource::Workshop, Some(818), &[]),
+            make_local("pack.user", "User", ModSource::Workshop, Some(900), &["unlimitedhugs.hugslib"]),
+        ] {
+            index.insert(info);
+        }
+        let mut with_user = upstream.clone();
+        with_user.insert(900);
+
+        let snap = compute_snapshot(
+            &with_user,
+            &with_user,
+            0,
+            &mods_config,
+            &index,
+            &HiddenStore::default(),
+            &HashMap::new(),
+            Path::new("/tmp"),
+        );
+
+        assert_eq!(snap.pending.len(), 1);
+        assert_eq!(snap.pending[0].workshop_id, 384);
+        assert_eq!(snap.pending[0].kind, ChangeKind::Remove);
+        assert_eq!(snap.pending[0].warnings.len(), 1);
+        assert!(snap.pending[0].warnings[0].starts_with("Duplicate of HugsLib"));
     }
 
     #[test]

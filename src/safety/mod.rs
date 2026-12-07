@@ -190,10 +190,38 @@ pub fn analyze_removals(
             .or_else(|| available_saves.first()),
     };
 
+    // A copy whose package ID another staying copy also provides leaves that ID
+    // active, so its content stays loaded: rate it Safe without inspecting it.
+    let leaving: HashSet<u64> = candidates
+        .iter()
+        .filter(|c| c.is_pending_removal)
+        .map(|c| c.workshop_id)
+        .collect();
+    let mut duplicate_reports: HashMap<u64, Arc<SafetyReport>> = HashMap::new();
+    let candidates: Vec<RemovalCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            let kept = local_index
+                .by_workshop_id
+                .get(&c.workshop_id)
+                .and_then(|info| local_index.staying_copy(info, |w| leaving.contains(&w)));
+            match kept {
+                Some(kept) => {
+                    let report = duplicate_report(c.workshop_id, &kept.name, chosen_save);
+                    duplicate_reports.insert(c.workshop_id, Arc::new(report));
+                    false
+                }
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
+    let candidates = candidates.as_slice();
+
     if candidates.is_empty() {
         return (
             SafetyBatchResult {
-                reports: HashMap::new(),
+                reports: duplicate_reports,
                 available_saves: available_saves.clone(),
                 scanned_save: chosen_save.map(|s| s.file_name.clone()),
             },
@@ -267,7 +295,7 @@ pub fn analyze_removals(
     let scanned_save = save_scan.as_ref().map(|s| s.save_name.clone());
 
     // Combine all 4 layers into one SafetyReport per candidate.
-    let mut reports = HashMap::with_capacity(static_results.len());
+    let mut reports = duplicate_reports;
     for st in &static_results {
         let report = score_candidate(
             st,
@@ -287,6 +315,26 @@ pub fn analyze_removals(
         },
         next_asm_cache,
     )
+}
+
+fn duplicate_report(
+    workshop_id: u64,
+    kept_name: &str,
+    chosen_save: Option<&SaveFileInfo>,
+) -> SafetyReport {
+    SafetyReport {
+        workshop_id,
+        tier: SafetyTier::Safe,
+        checked_save: chosen_save.map(|s| s.file_name.clone()),
+        why: format!("Duplicate of {kept_name}: the same package ID stays enabled through it."),
+        summary: format!("Safe: duplicate of {kept_name}"),
+        evidence: vec![EvidenceItem {
+            tone: EvidenceTone::Good,
+            text: format!(
+                "{kept_name} shares this package ID and stays installed, so removing this copy keeps it enabled in ModsConfig.xml."
+            ),
+        }],
+    }
 }
 
 /// Helper to build `RemovalCandidate`s from the current snapshot:

@@ -69,7 +69,6 @@ pub struct LocalModIndex {
 }
 
 impl LocalModIndex {
-    #[allow(dead_code)]
     pub fn scan(paths: &ResolvedPaths) -> Self {
         Self::scan_for_version(paths, None)
     }
@@ -186,6 +185,22 @@ impl LocalModIndex {
             .entry(arc.package_id.clone())
             .or_insert_with(|| Arc::clone(&arc));
         self.all_installed.push(arc);
+    }
+
+    /// Another installed copy of `info`'s package ID that stays installed, i.e. is
+    /// not a Workshop item for which `leaving` returns true. While one exists,
+    /// removing `info` must not take the package ID out of `ModsConfig.xml`:
+    /// the entry belongs to that copy too.
+    pub fn staying_copy(
+        &self,
+        info: &LocalModInfo,
+        leaving: impl Fn(u64) -> bool,
+    ) -> Option<&Arc<LocalModInfo>> {
+        self.all_installed.iter().find(|other| {
+            !std::ptr::eq(other.as_ref(), info)
+                && other.package_id == info.package_id
+                && other.workshop_id.is_none_or(|w| w != info.workshop_id.unwrap_or(0) && !leaving(w))
+        })
     }
 }
 
@@ -1006,6 +1021,42 @@ mod tests {
         assert_eq!(
             read_about_description(&info.folder_path),
             "Long mod description kept off the heap during bulk scans."
+        );
+    }
+
+    #[test]
+    fn staying_copy_ignores_self_and_leaving_copies() {
+        let make = |wid: Option<u64>, source: ModSource| LocalModInfo {
+            package_id: "unlimitedhugs.hugslib".into(),
+            name: format!("HugsLib {wid:?}"),
+            author: String::new(),
+            description: String::new(),
+            supported_versions: vec![],
+            dependencies: vec![],
+            load_after: vec![],
+            load_before: vec![],
+            source,
+            workshop_id: wid,
+            folder_path: PathBuf::from("/tmp/mod"),
+            preview_image_path: None,
+            disk_size: None,
+            disk_time_updated: None,
+        };
+        let mut index = LocalModIndex::default();
+        index.insert(make(Some(1), ModSource::Workshop));
+        index.insert(make(Some(2), ModSource::Workshop));
+        let fork = Arc::clone(&index.by_workshop_id[&1]);
+
+        assert_eq!(
+            index.staying_copy(&fork, |_| false).and_then(|c| c.workshop_id),
+            Some(2)
+        );
+        assert!(index.staying_copy(&fork, |w| w == 2).is_none());
+
+        index.insert(make(None, ModSource::Local));
+        assert_eq!(
+            index.staying_copy(&fork, |w| w == 2).map(|c| c.source),
+            Some(ModSource::Local)
         );
     }
 }

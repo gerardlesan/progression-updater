@@ -11,7 +11,7 @@ use crate::diff::ModPreviewData;
 use crate::safety::{EvidenceTone, SafetyReport};
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::grid::render_safety_indicator;
-use crate::ui::theme::{change_icon, flat, icon, metal, palette};
+use crate::ui::theme::{Round, Shape, Sides, change_icon, flat, icon, metal, palette};
 use crate::ui::widgets::icon_button;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::tooltip::Tooltip;
@@ -231,7 +231,7 @@ impl ProgressionApp {
                 .gap_1p5()
                 .items_center()
                 .self_start()
-                .rounded(px(7.))
+                .round(Round::CONTROL)
                 .border_1()
                 .border_color(p.border)
                 .bg(p.surface_raised)
@@ -458,7 +458,7 @@ fn render_banner(
         .w_full()
         .h(px(172.))
         .flex_none()
-        .rounded(px(10.))
+        .round(Round::CARD)
         .overflow_hidden()
         .border_1()
         .border_color(p.border)
@@ -472,7 +472,8 @@ fn render_banner(
                     .child(
                         img(path)
                             .size_full()
-                            .rounded(px(9.))
+                            // An image is a fill too: concentric with the frame.
+                            .flush(Round::CARD, Sides::ALL)
                             .object_fit(ObjectFit::Cover),
                     ),
             )
@@ -519,7 +520,7 @@ fn render_safety_card(report: Option<&SafetyReport>) -> Option<impl IntoElement>
         v_flex()
             .gap_2()
             .p_3()
-            .rounded(px(8.))
+            .round(Round::BUTTON)
             .border_1()
             .border_color(p.border)
             .bg(p.surface_raised)
@@ -590,7 +591,7 @@ fn render_warnings(data: &ModPreviewData) -> Option<impl IntoElement> {
         v_flex()
             .gap_1p5()
             .p_3()
-            .rounded(px(8.))
+            .round(Round::BUTTON)
             .bg(p.warning_wash)
             .children(data.warnings.iter().map(move |w| {
                 h_flex()
@@ -638,7 +639,7 @@ fn render_properties(data: &ModPreviewData) -> impl IntoElement {
         props.push((icon::VERSIONS, "Tags", tags.join(", ")));
     }
     v_flex()
-        .rounded(px(8.))
+        .round(Round::BUTTON)
         .border_1()
         .border_color(p.border_subtle)
         .children(props.into_iter().enumerate().map(move |(i, (glyph, label, value))| {

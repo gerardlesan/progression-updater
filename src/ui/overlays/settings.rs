@@ -6,7 +6,7 @@ use super::{
 use crate::autoload_mod;
 use crate::config::{Config, EmptyDeltaView, ResolvedPaths};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{icon, metal, palette};
+use crate::ui::theme::{Round, Shape, icon, metal, palette};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -230,7 +230,7 @@ impl ProgressionApp {
                     .gap_2()
                     .items_center()
                     .justify_between()
-                    .rounded(px(6.))
+                    .round(Round::ITEM)
                     .border_1()
                     .border_color(if menu_open { p.border_strong } else { p.border })
                     .bg(p.surface)
@@ -273,7 +273,7 @@ impl ProgressionApp {
                 .left(px(16.))
                 .right(px(16.))
                 .p_1()
-                .rounded(px(8.))
+                .round(Round::BUTTON)
                 .bg(p.surface_raised)
                 .border_1()
                 .border_color(p.border_strong)
@@ -288,7 +288,7 @@ impl ProgressionApp {
                         .py_2()
                         .gap_2()
                         .items_center()
-                        .rounded(px(6.))
+                        .round(Round::ITEM)
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.wash_selected))
                         .when(active, |el| el.bg(p.wash_hover))
@@ -437,7 +437,7 @@ impl ProgressionApp {
             .mt_1()
             .p_3()
             .gap_2()
-            .rounded(px(8.))
+            .round(Round::BUTTON)
             .border_1()
             .border_color(p.border_subtle)
             .bg(p.surface)
@@ -484,7 +484,7 @@ impl ProgressionApp {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded(px(7.))
+                .round(Round::CONTROL)
                 .border_1()
                 .border_color(p.border)
                 .bg(p.surface_raised)
@@ -507,7 +507,7 @@ impl ProgressionApp {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded(px(7.))
+                .round(Round::CONTROL)
                 .border_1()
                 .border_color(if can_edit { p.border_strong } else { p.border })
                 .bg(p.surface_raised)
@@ -529,7 +529,7 @@ impl ProgressionApp {
             .gap_3()
             .items_center()
             .justify_between()
-            .rounded(px(8.))
+            .round(Round::BUTTON)
             .border_1()
             .border_color(p.border_subtle)
             .bg(p.surface)

@@ -1,4 +1,4 @@
-use crate::ui::theme::{flat, icon, metal_fill, palette};
+use crate::ui::theme::{Round, Shape, flat, icon, metal_fill, palette};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -26,7 +26,7 @@ pub fn check_box(state: CheckState, pop: Option<u64>) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .round(Round::CHECK)
         .border_1()
         .map(|el| match state {
             CheckState::Off => el.border_color(p.border_strong).bg(p.surface),

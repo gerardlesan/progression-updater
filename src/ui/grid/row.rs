@@ -58,7 +58,8 @@ impl ProgressionApp {
             .when(!selected && !pinned, |el| el.hover(|s| s.bg(p.wash_hover)))
             // Change color washes in from the left edge, under the content.
             .when_some(row.change, |el, change| {
-                el.child(change_glow(change, if row.settled { 0.45 } else { 1.0 }))
+                // Grid rows sit in a square pane: no corner to follow.
+                el.child(change_glow(change, if row.settled { 0.45 } else { 1.0 }, Corners::default()))
             })
             // The row in the preview pane gets a silver edge.
             .when(shown, |el| {

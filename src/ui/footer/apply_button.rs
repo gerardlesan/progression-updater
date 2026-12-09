@@ -1,12 +1,15 @@
 //! Apply: idle → live progress bar → "Done!" with sparks → idle. The button
-//! changes width on a spring, the fill follows progress on a spring inside a
-//! clean inset clip track so the outer 1px rounded border stays unbroken, and
-//! sparks radiate outside the button frame on completion.
+//! changes width on a spring, the fill follows progress on a spring inside the
+//! border, shaped concentric with it (see `theme::Round`), and sparks radiate
+//! outside the button frame on completion.
 
 use super::sparks::render_sparks;
 use crate::ui::app::{ApplyState, ProgressionApp};
 use crate::ui::state::GridKind;
-use crate::ui::theme::{flat, icon, metal_fill, metal_fill_hover, palette, progress_fill};
+use crate::ui::theme::{
+    Round, Shape, Sides, flat, icon, metal_fill, metal_fill_hover, palette, progress_fill, sweep_band,
+    sweep_to,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,6 +20,10 @@ const IDLE_SELECTED_WIDTH: f32 = 104.;
 const DONE_WIDTH: f32 = 104.;
 const RUNNING_WIDTH: f32 = 320.;
 const HEIGHT: f32 = 36.;
+/// The running sheen's share of the track (~70 px of 318).
+const SHEEN_WIDTH: f32 = 0.22;
+/// The done gleam's share of the track (~52 px of 102).
+const GLEAM_WIDTH: f32 = 0.5;
 
 fn spring() -> SpringAnimation {
     SpringAnimation::new(SpringConfig::new(360., 36., 1.))
@@ -81,8 +88,7 @@ impl ProgressionApp {
             .items_center()
             .justify_center()
             .gap_1p5()
-            .rounded(px(8.))
-            .overflow_hidden()
+            .round(Round::BUTTON)
             .border_1()
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
@@ -138,21 +144,21 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
         .id("apply-running")
         .relative()
         .size_full()
-        .rounded(px(8.))
-        .overflow_hidden()
+        .round(Round::BUTTON)
         .bg(p.surface_raised)
         .border_1()
         .border_color(p.border_strong)
-        // Inset inner track so the fill and sheen never paint over the 1px rounded outer border.
+        // The track is the inside of the border (absolute insets start there).
         .child(
             div()
                 .absolute()
-                .inset(px(1.))
-                .rounded(px(7.))
-                .overflow_hidden()
+                .inset_0()
                 .child(
                     div()
                         .h_full()
+                        // Rounded at both ends: a square leading edge would
+                        // poke out of the track's right end near 100%.
+                        .flush(Round::BUTTON, Sides::ALL)
                         .bg(progress_fill())
                         .when(show_leading_edge, |el| {
                             el.border_r_1().border_color(p.silver.opacity(0.65))
@@ -163,13 +169,9 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
                             |el, f| el.w(relative(f.clamp(0.0, 1.0))),
                         ),
                 )
-                // Sheen sweeping cleanly inside the clipped inner track.
+                // Sheen sweeping inside the track.
                 .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(70.))
+                    sweep_band(Round::BUTTON, SHEEN_WIDTH)
                         .bg(linear_gradient(
                             90.,
                             linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
@@ -178,7 +180,7 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
                         .with_animation(
                             "apply-sheen",
                             Animation::new(Duration::from_millis(1600)).repeat(),
-                            |el, t| el.left(px(-70. + (RUNNING_WIDTH + 70.) * t)),
+                            |el, t| sweep_to(el, SHEEN_WIDTH, t, 1.0),
                         ),
                 ),
         )
@@ -223,24 +225,17 @@ fn render_apply_done(generation: u64) -> AnyElement {
         .id("apply-done")
         .relative()
         .size_full()
-        .rounded(px(8.))
-        .overflow_hidden()
+        .round(Round::BUTTON)
         .bg(metal_fill())
         .border_1()
         .border_color(p.silver)
-        // One-shot metallic gleam sweeping inside the clipped inner track.
+        // One-shot metallic gleam sweeping inside the border.
         .child(
             div()
                 .absolute()
-                .inset(px(1.))
-                .rounded(px(7.))
-                .overflow_hidden()
+                .inset_0()
                 .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(52.))
+                    sweep_band(Round::BUTTON, GLEAM_WIDTH)
                         .bg(linear_gradient(
                             90.,
                             linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
@@ -249,10 +244,7 @@ fn render_apply_done(generation: u64) -> AnyElement {
                         .with_animation(
                             ("apply-done-gleam", anim_gen),
                             Animation::new(Duration::from_millis(620)).with_easing(ease_out_quint()),
-                            |el, t| {
-                                el.left(px(-52. + (DONE_WIDTH + 60.) * t))
-                                    .opacity(1.0 - t * 0.85)
-                            },
+                            |el, t| sweep_to(el, GLEAM_WIDTH, t, 1.0 - t * 0.85),
                         ),
                 ),
         )

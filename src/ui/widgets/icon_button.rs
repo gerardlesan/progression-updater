@@ -1,5 +1,5 @@
 use crate::ui::app::KEY_CONTEXT;
-use crate::ui::theme::{metal, palette};
+use crate::ui::theme::{Round, Shape, metal, palette};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,7 +23,7 @@ pub fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .round(Round::CONTROL)
         .child(metal(icon, px(16.)).when(!enabled, |icon| icon.opacity(0.3)))
         .tooltip(move |window, cx| {
             let tip = Tooltip::new(tooltip.clone());
@@ -56,7 +56,7 @@ pub fn labeled_button(
         .flex()
         .items_center()
         .gap_2()
-        .rounded(px(8.))
+        .round(Round::BUTTON)
         .border_1()
         .border_color(p.border)
         .bg(p.surface_raised)

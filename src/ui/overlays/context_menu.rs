@@ -6,7 +6,7 @@ use crate::app_meta::workshop_url;
 use crate::process_guard::open_local_folder;
 use crate::ui::app::ProgressionApp;
 use crate::ui::state::{GridKind, Tone};
-use crate::ui::theme::{flat, icon, metal, palette};
+use crate::ui::theme::{Round, Shape, flat, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -255,7 +255,7 @@ impl ProgressionApp {
             .top(px(y))
             .w(px(MENU_WIDTH))
             .p_1()
-            .rounded(px(10.))
+            .round(Round::CARD)
             .bg(p.surface_raised)
             .border_1()
             .border_color(p.border_strong)
@@ -291,7 +291,7 @@ impl ProgressionApp {
                             .px_2p5()
                             .gap_2()
                             .items_center()
-                            .rounded(px(6.))
+                            .round(Round::ITEM)
                             .text_xs()
                             .font_weight(if item.danger {
                                 FontWeight::MEDIUM

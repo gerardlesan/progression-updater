@@ -2,18 +2,20 @@
 
 mod icons;
 pub(crate) mod palette;
+mod shape;
 
 pub use icons::{MetalAssets, flat, logo, metal};
 pub use palette::{
     chrome_fill, graphite_fill, metal_fill, metal_fill_hover, metallic_red_fill, palette,
     progress_fill,
 };
+pub use shape::{Round, Shape, Sides, sweep_band, sweep_to};
 
 use crate::state_store::ChangeKind;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, Div, ParentElement, Pixels, Styled, Svg, div, hsla, linear_color_stop, linear_gradient,
-    px,
+    App, Corners, Div, ParentElement, Pixels, Styled, Svg, div, hsla, linear_color_stop,
+    linear_gradient, px,
 };
 
 /// Green plus or red minus: the marker for an addition or a removal.
@@ -33,7 +35,10 @@ pub const CHANGE_GLOW_WIDTH: f32 = 112.;
 /// past the first characters. GPUI gradients have two stops, so the eased
 /// falloff is two stacked fades: a short strong one over a long faint one.
 /// `strength` scales it (1.0 normal, lower for settled or rolled-back rows).
-pub fn change_glow(kind: ChangeKind, strength: f32) -> Div {
+/// `corners` are the row's own radii (from [`Round::flush`]; zero for a row
+/// that touches no rounded corner): the wash starts at the row's left edge,
+/// so it must follow the row's left corners.
+pub fn change_glow(kind: ChangeKind, strength: f32, corners: Corners<Pixels>) -> Div {
     let p = palette();
     let color = match kind {
         ChangeKind::Add => p.add,
@@ -46,6 +51,9 @@ pub fn change_glow(kind: ChangeKind, strength: f32) -> Div {
             .top_0()
             .bottom_0()
             .w(px(width))
+            // Its right end is fully transparent, so the row's right radii
+            // change nothing there.
+            .corners(corners)
             .bg(linear_gradient(
                 90.,
                 linear_color_stop(color.opacity(alpha * strength), 0.0),

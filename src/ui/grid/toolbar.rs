@@ -6,7 +6,7 @@ use crate::state_store::ChangeKind;
 use crate::ui::app::{ProgressionApp, Redo, Undo};
 use crate::ui::preview::format_bytes;
 use crate::ui::state::GridKind;
-use crate::ui::theme::{icon, metal, palette};
+use crate::ui::theme::{Round, Shape, icon, metal, palette};
 use crate::ui::widgets::icon_button;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::tooltip::Tooltip;
@@ -116,7 +116,7 @@ impl ProgressionApp {
                         .px_2()
                         .gap_1p5()
                         .items_center()
-                        .rounded(px(6.))
+                        .round(Round::ITEM)
                         .border_1()
                         .border_color(if self.save_picker_pos.is_some() {
                             p.border_strong

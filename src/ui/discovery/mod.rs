@@ -17,7 +17,7 @@ pub(crate) use thumbs::{
 };
 
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{icon, metal, palette};
+use crate::ui::theme::{Round, Sides, icon, metal, palette};
 use async_channel::Sender;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -26,7 +26,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const CARD_RADIUS: f32 = 12.0;
+/// Tiles are painted by hand, layer by layer, with the same concentric radii
+/// as any other rounded frame (see `theme::Round`).
+const TILE: Round = Round::PANEL;
 const TITLE_SIZE: f32 = 12.0;
 const AUTHOR_SIZE: f32 = 10.5;
 const TEXT_PAD_X: f32 = 10.0;
@@ -489,12 +491,9 @@ impl DiscoveryCarousel {
             point(self.origin.x + px(r.x), self.origin.y + px(r.y)),
             size(px(r.w), px(r.h)),
         );
-        let inner = Bounds::new(
-            bounds.origin + point(px(1.), px(1.)),
-            size(bounds.size.width - px(2.), bounds.size.height - px(2.)),
-        );
-        let radius = px(CARD_RADIUS);
-        let inner_radius = px(CARD_RADIUS - 1.0);
+        let inner = Round::inset(bounds);
+        let radius = TILE.outer();
+        let inner_radius = TILE.inner();
 
         // Lift: a crisp drop shadow plus a cool silver halo, both scaled by focus
         // and smoothly boosted on selection. Tighter blur radii keep shadow
@@ -551,12 +550,7 @@ impl DiscoveryCarousel {
                     linear_color_stop(hsla(0., 0., 0.03, 0.9), 1.0),
                 ),
             )
-            .corner_radii(Corners {
-                top_left: px(0.),
-                top_right: px(0.),
-                bottom_left: inner_radius,
-                bottom_right: inner_radius,
-            }),
+            .corner_radii(TILE.flush(Sides::BOTTOM)),
         );
 
         // Title and author painted from cached ShapedLines so animation frames

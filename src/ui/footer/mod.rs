@@ -4,7 +4,7 @@ mod apply_button;
 mod sparks;
 
 use crate::ui::app::{Modal, OpenEntireList, OpenRecent, ProgressionApp};
-use crate::ui::theme::{chrome_fill, icon, metal, palette};
+use crate::ui::theme::{Round, Shape, Sides, chrome_fill, icon, metal, palette};
 use crate::ui::widgets::{count_badge, labeled_button};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::tooltip::Tooltip;
@@ -81,6 +81,7 @@ impl ProgressionApp {
         let main_half = div()
             .id("footer-launch")
             .h_full()
+            .flush(Round::BUTTON, Sides::LEFT)
             .px_3()
             .flex()
             .items_center()
@@ -100,6 +101,7 @@ impl ProgressionApp {
             .id("footer-launch-saves")
             .h_full()
             .w(px(30.))
+            .flush(Round::BUTTON, Sides::RIGHT)
             .flex()
             .items_center()
             .justify_center()
@@ -121,7 +123,7 @@ impl ProgressionApp {
             .h(px(36.))
             .flex_none()
             .items_center()
-            .rounded(px(8.))
+            .round(Round::BUTTON)
             .border_1()
             .border_color(if menu_open && can_launch {
                 p.border_strong

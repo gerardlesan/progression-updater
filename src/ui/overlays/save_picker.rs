@@ -4,7 +4,7 @@
 use crate::safety::SaveSelection;
 use crate::ui::app::ProgressionApp;
 use crate::ui::preview::format_bytes;
-use crate::ui::theme::{icon, metal, palette};
+use crate::ui::theme::{Round, Shape, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -95,6 +95,9 @@ impl ProgressionApp {
         let x = (f32::from(anchor.x) - PICKER_WIDTH + 24.0).clamp(MARGIN, max_x);
         let y = (f32::from(anchor.y) + 12.0).clamp(MARGIN, max_y);
 
+        // The list scrolls inside the padding, not the rounded frame itself:
+        // rows cut off mid-scroll have square ends, which must stay clear of
+        // the frame's curved corners.
         let panel = v_flex()
             .id("save-picker-panel")
             .absolute()
@@ -102,24 +105,29 @@ impl ProgressionApp {
             .top(px(y))
             .w(px(PICKER_WIDTH))
             .max_h(px(380.))
-            .overflow_y_scroll()
-            .p_1()
-            .rounded(px(10.))
+            .p(Round::CARD.clearance().max(px(4.)))
+            .round(Round::CARD)
             .bg(p.surface_raised)
             .border_1()
             .border_color(p.border_strong)
             .shadow_xl()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
-                    .px_2p5()
-                    .py_1()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_subtle)
-                    .child("REMOVAL SAFETY SAVE"),
-            )
-            .children(rows);
+                v_flex()
+                    .id("save-picker-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_subtle)
+                            .child("REMOVAL SAFETY SAVE"),
+                    )
+                    .children(rows),
+            );
 
         Some(
             div()
@@ -158,7 +166,7 @@ fn picker_row(
         .px_2()
         .gap_2()
         .items_center()
-        .rounded(px(6.))
+        .round(Round::ITEM)
         .cursor_pointer()
         .hover(move |s| s.bg(p.wash_selected))
         .when(selected, |el| el.bg(p.wash_hover))

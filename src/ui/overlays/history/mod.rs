@@ -9,7 +9,7 @@ pub use plan::build_rollback_plan;
 use super::{PopupBody, PopupFooter, PopupWindow, popup_primary_button};
 use crate::state_store::{BlockKind, ChangeKind, UpdateBlock};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{change_glow, change_icon, icon, metal, palette};
+use crate::ui::theme::{Round, Shape, Sides, change_glow, change_icon, icon, metal, palette};
 use crate::ui::widgets::{CheckState, check_box};
 use chrono::Local;
 use gpui_kit::component::tooltip::Tooltip;
@@ -131,6 +131,7 @@ impl ProgressionApp {
         };
         let adds = block.items.iter().filter(|i| i.action == ChangeKind::Add).count();
         let removes = block.items.len() - adds;
+        let item_count = block.items.len();
         let when = block
             .timestamp
             .with_timezone(&Local)
@@ -145,6 +146,7 @@ impl ProgressionApp {
         let header = h_flex()
             .flex_none()
             .w_full()
+            .flush(Round::CARD, Sides::TOP)
             .min_h(px(44.))
             .px_4()
             .py(px(10.))
@@ -236,7 +238,7 @@ impl ProgressionApp {
         v_flex()
             .w_full()
             .flex_none()
-            .rounded(px(10.))
+            .round(Round::CARD)
             .border_1()
             .border_color(p.border)
             .bg(p.canvas)
@@ -249,19 +251,23 @@ impl ProgressionApp {
                     .children(block.items.iter().enumerate().map(|(i, item)| {
                         let key = (block_id.clone(), item.workshop_id);
                         let checked = self.history_selected.contains(&key);
+                        // The header is the block's first row; the last item
+                        // takes the bottom corners, for its washes and glow.
+                        let corners = Round::CARD.flush(Sides::row(i + 1, item_count + 1));
                         h_flex()
                             .id(ElementId::Name(format!("history-item-{}-{i}", block.id).into()))
                             .relative()
                             .flex_none()
                             .w_full()
                             .min_h(px(38.))
+                            .corners(corners)
                             .px_4()
                             .py_2()
                             .gap_3()
                             .items_center()
                             .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
                             .when(checked, |el| el.bg(p.wash_selected))
-                            .child(change_glow(item.action, if item.rolled_back { 0.35 } else { 1.0 }))
+                            .child(change_glow(item.action, if item.rolled_back { 0.35 } else { 1.0 }, corners))
                             .child(
                                 change_icon(item.action, px(15.))
                                     .opacity(if item.rolled_back { 0.35 } else { 1.0 }),

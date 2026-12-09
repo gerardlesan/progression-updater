@@ -10,7 +10,7 @@ pub(crate) use row::render_safety_indicator;
 
 use crate::ui::app::{Modal, ProgressionApp};
 use crate::ui::state::{Column, GridKind};
-use crate::ui::theme::{flat, icon, metal, palette, progress_fill};
+use crate::ui::theme::{Round, flat, icon, metal, palette, progress_fill, sweep_band, sweep_to};
 use crate::ui::widgets::labeled_button;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{h_flex, v_flex};
@@ -177,11 +177,7 @@ impl ProgressionApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .bottom_0()
-                                            .w(px(72.))
+                                        sweep_band(Round::PILL, 0.2)
                                             .bg(linear_gradient(
                                                 90.,
                                                 linear_color_stop(hsla(0.0, 0.0, 1.0, 0.0), 0.0),
@@ -191,7 +187,7 @@ impl ProgressionApp {
                                                 "initial-load-sheen",
                                                 Animation::new(Duration::from_millis(1400))
                                                     .repeat(),
-                                                |el, t| el.left(px(-72. + 432. * t)),
+                                                |el, t| sweep_to(el, 0.2, t, 1.0),
                                             ),
                                     ),
                             ),

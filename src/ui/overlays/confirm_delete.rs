@@ -4,7 +4,7 @@
 
 use super::{PopupBody, PopupFooter, PopupWindow, popup_danger_button, popup_ghost_button};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{flat, icon, metal, palette};
+use crate::ui::theme::{Round, Shape, flat, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -38,7 +38,7 @@ impl ProgressionApp {
             h_flex()
                 .gap_2()
                 .p_3()
-                .rounded(px(8.))
+                .round(Round::BUTTON)
                 .bg(p.danger.opacity(0.12))
                 .border_1()
                 .border_color(p.danger.opacity(0.35))
@@ -97,11 +97,14 @@ impl ProgressionApp {
             .flex_1()
             .min_h_0()
             .max_h(px(190.))
-            .rounded(px(8.))
+            .round(Round::BUTTON)
             .border_1()
             .border_color(p.border_subtle)
             .bg(p.surface)
             .overflow_hidden()
+            // Rows and their separators scroll under the corners: keep the
+            // viewport clear of the curves.
+            .p(Round::BUTTON.clearance())
             .child(self.popup_scroll.viewport("confirm-delete-list", list_items, None));
 
         let body = v_flex()

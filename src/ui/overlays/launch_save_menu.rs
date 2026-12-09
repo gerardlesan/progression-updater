@@ -3,7 +3,7 @@
 
 use crate::safety::{SaveFileInfo, SaveSelection};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{icon, metal, palette};
+use crate::ui::theme::{Round, Shape, icon, metal, palette};
 use chrono::{DateTime, Datelike, Local, Utc};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -120,7 +120,7 @@ impl ProgressionApp {
                 .px_2()
                 .gap_2()
                 .items_center()
-                .rounded(px(6.))
+                .round(Round::ITEM)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.wash_selected))
                 .when(entry.is_primary, |el| el.bg(p.wash_hover))
@@ -172,7 +172,7 @@ impl ProgressionApp {
             .bottom(px(MENU_BOTTOM_PX))
             .w(px(MENU_WIDTH))
             .p_1()
-            .rounded(px(10.))
+            .round(Round::CARD)
             .bg(p.surface_raised)
             .border_1()
             .border_color(p.border_strong)

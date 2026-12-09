@@ -2,7 +2,7 @@
 //! vertical scroll viewport with an auto-hiding themed scrollbar.
 
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{flat, icon, metal, metal_fill, metal_fill_hover, palette};
+use crate::ui::theme::{Round, Shape, Sides, flat, icon, metal, metal_fill, metal_fill_hover, palette};
 use crate::ui::widgets::icon_button;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{h_flex, v_flex};
@@ -300,7 +300,7 @@ pub(crate) fn popup_ghost_button(
         .px_3p5()
         .flex()
         .items_center()
-        .rounded(px(8.))
+        .round(Round::BUTTON)
         .text_sm()
         .text_color(p.text_muted)
         .cursor_pointer()
@@ -322,7 +322,7 @@ pub(crate) fn popup_primary_button(
         .px_4()
         .gap_2()
         .items_center()
-        .rounded(px(8.))
+        .round(Round::BUTTON)
         .border_1()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
@@ -357,7 +357,7 @@ pub(crate) fn popup_danger_button(
         .px_3p5()
         .gap_1p5()
         .items_center()
-        .rounded(px(8.))
+        .round(Round::BUTTON)
         .border_1()
         .border_color(p.danger.opacity(0.6))
         .bg(p.danger.opacity(0.18))
@@ -380,6 +380,7 @@ impl ProgressionApp {
 
         let header = h_flex()
             .flex_none()
+            .flush(Round::PANEL, Sides::TOP)
             .px_4()
             .py_3()
             .gap_3()
@@ -420,11 +421,28 @@ impl ProgressionApp {
             } => scroll.viewport((id, 3usize), content, overlay),
             PopupBody::Custom(el) => el,
         };
+        // Without a footer the body meets the panel's bottom corners. Its
+        // content is arbitrary (and may scroll), so it cannot be shaped:
+        // keep it one inner radius above that edge instead.
+        let body = if popup.footer.is_none() {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pb(Round::PANEL.inner())
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
 
         let footer = popup.footer.map(|f| {
             let has_note = f.note.is_some();
             h_flex()
                 .flex_none()
+                .flush(Round::PANEL, Sides::BOTTOM)
                 .px_4()
                 .py(px(12.))
                 .gap_3()
@@ -453,7 +471,7 @@ impl ProgressionApp {
             .h(popup.height)
             .max_w(relative(0.94))
             .max_h(relative(0.9))
-            .rounded(px(12.))
+            .round(Round::PANEL)
             .bg(p.canvas)
             .border_1()
             .border_color(p.border)

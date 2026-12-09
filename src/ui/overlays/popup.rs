@@ -13,12 +13,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Exponential approach rate (1/s) for mouse-wheel smooth scrolling.
-/// 18/s settles 95% of a notch in ~165 ms: crisp, responsive, no sluggish tail.
-const SMOOTH_SCROLL_RATE: f32 = 18.0;
+/// 52/s settles a wheel notch in ~3–4 frames (~55–65 ms): just enough motion
+/// to show scroll direction without dragging or blurring on slower panels.
+const SMOOTH_SCROLL_RATE: f32 = 52.0;
 /// Pixels scrolled per mouse-wheel line (3-line notch ≈ 84 px).
 const WHEEL_LINE_PX: f32 = 28.0;
 /// Threshold below which a smooth scroll snaps cleanly to its target and stops.
-const SETTLE_EPSILON_PX: f32 = 0.5;
+const SETTLE_EPSILON_PX: f32 = 2.0;
 /// Delta above which an external offset change (e.g. scrollbar thumb drag) cancels gliding.
 const EXTERNAL_CHANGE_EPSILON_PX: f32 = 2.0;
 
@@ -514,12 +515,15 @@ mod tests {
             assert!(frames < 120, "smooth scroll should settle within 2 seconds");
         }
         assert_eq!(y, target);
-        assert!(frames >= 5, "should glide smoothly over multiple frames, not jump in 1");
+        assert!(
+            (2..=8).contains(&frames),
+            "should glide briefly over a few frames (not teleport or drag), got {frames}"
+        );
     }
 
     #[::core::prelude::v1::test]
     fn smooth_scroll_snaps_immediately_within_epsilon() {
-        let (next, running) = step_smooth_scroll(-99.7, -100.0, 1.0 / 60.0);
+        let (next, running) = step_smooth_scroll(-98.5, -100.0, 1.0 / 60.0);
         assert_eq!(next, -100.0);
         assert!(!running);
     }

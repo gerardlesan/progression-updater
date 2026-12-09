@@ -38,13 +38,15 @@ pub const CARD_GAP_Y: f32 = 24.0;
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
 
 /// Duration of a one-card step, per row; rows differ so they never sync up.
-const STEP_S: [f64; MAX_ROWS] = [1.48, 1.80, 1.32, 1.64];
+/// Kept brisk enough that whole-pixel snapping advances multiple pixels per
+/// frame through most of the glide instead of crawling at sub-pixel speed.
+const STEP_S: [f64; MAX_ROWS] = [1.05, 1.28, 0.94, 1.16];
 
 /// Column offset of each row, as a fraction of a card stride.
 const ROW_PHASE: [f32; MAX_ROWS] = [0.0, 0.31, 0.12, 0.45];
 
 /// Longest breath between two steps of a row (random, from zero).
-const STEP_GAP_MAX_S: f64 = 1.92;
+const STEP_GAP_MAX_S: f64 = 1.55;
 
 /// Chance that a step moves two cards instead of one.
 const DOUBLE_STEP_CHANCE: f64 = 0.22;
@@ -89,8 +91,9 @@ pub const SELECTED_SCALE: f32 = 1.10;
 /// Cards kept ready beyond the entering edge, so thumbnails load in time.
 const PREFETCH_SLOTS: i32 = 3;
 
-/// Step timing curve: a quick wind-up, a fast middle and a soft landing.
-const STEP_CURVE: CubicBezier = CubicBezier::new(0.6, 0.0, 0.22, 1.0);
+/// Step timing curve: gentle ease-in and ease-out without a long flat
+/// dead-zone that causes 1-pixel stepping on whole-pixel displays.
+const STEP_CURVE: CubicBezier = CubicBezier::new(0.28, 0.0, 0.22, 1.0);
 
 /// Well-known invisible libraries / plumbing mods deprioritized in discovery so
 /// the carousel favors curious, visual content mods.
@@ -119,6 +122,8 @@ pub struct DiscoveryCandidate {
     pub source_image_path: Option<PathBuf>,
     /// Compressed carousel thumbnail, once generated.
     pub thumb: Option<Arc<Path>>,
+    /// Precomputed cache key for `thumb` (`0` when `thumb` is `None`).
+    pub thumb_key: u64,
     thumb_requested: bool,
     thumb_failed: bool,
 }
@@ -136,6 +141,7 @@ impl DiscoveryCandidate {
             author,
             source_image_path,
             thumb: None,
+            thumb_key: 0,
             thumb_requested: false,
             thumb_failed: false,
         }
@@ -432,6 +438,7 @@ pub struct TileRect {
     pub focus: f32,
     pub select: f32,
     pub selected: bool,
+    pub image_ready_at: Option<f64>,
 }
 
 impl TileRect {
@@ -629,7 +636,10 @@ impl DiscoveryState {
     /// Replaces the candidate pool unconditionally (also used by unit tests).
     pub fn set_candidates(&mut self, mut candidates: Vec<DiscoveryCandidate>, t: f64) {
         for cand in &mut candidates {
-            cand.thumb = self.known_thumbs.get(&cand.preview_key).cloned();
+            if let Some(p) = self.known_thumbs.get(&cand.preview_key).cloned() {
+                cand.thumb_key = super::thumbs::path_cache_key(&p);
+                cand.thumb = Some(p);
+            }
             cand.thumb_failed = self.failed_thumbs.contains(&cand.preview_key);
         }
         self.key_index = candidates
@@ -657,8 +667,10 @@ impl DiscoveryState {
         match path {
             Some(p) => {
                 let p: Arc<Path> = Arc::from(p.as_path());
+                let key = super::thumbs::path_cache_key(&p);
                 self.known_thumbs.insert(preview_key.to_string(), p.clone());
                 if let Some(i) = idx {
+                    self.candidates[i].thumb_key = key;
                     self.candidates[i].thumb = Some(p);
                 }
             }
@@ -1245,6 +1257,7 @@ impl DiscoveryState {
                     focus,
                     select: sel,
                     selected,
+                    image_ready_at: tile.image_ready_at,
                 });
             }
         }
@@ -1280,13 +1293,15 @@ impl DiscoveryState {
         out.extend(scored.into_iter().map(|(_, id, cand)| (id, cand)));
     }
 
-    pub fn image_alpha(&self, tile: &TileRect, t: f64) -> f32 {
-        self.find_tile(tile.id)
-            .and_then(|(_, tile)| tile.image_ready_at)
-            .map_or(0.0, |at| {
-                let p = ((t - at) / IMAGE_FADE_S).clamp(0.0, 1.0) as f32;
-                p * p * (3.0 - 2.0 * p)
-            })
+    pub fn image_alpha_at(ready_at: Option<f64>, t: f64) -> f32 {
+        ready_at.map_or(0.0, |at| {
+            let elapsed = t - at;
+            if elapsed >= IMAGE_FADE_S {
+                return 1.0;
+            }
+            let p = (elapsed / IMAGE_FADE_S).clamp(0.0, 1.0) as f32;
+            p * p * (3.0 - 2.0 * p)
+        })
     }
 
     // ─── Spotlight ───

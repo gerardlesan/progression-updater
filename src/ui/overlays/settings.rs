@@ -1,10 +1,12 @@
 //! Settings: collection IDs and path overrides.
 
-use super::ModalFrame;
+use super::{
+    PopupBody, PopupFooter, PopupWindow, popup_ghost_button, popup_primary_button,
+};
 use crate::autoload_mod;
 use crate::config::{Config, EmptyDeltaView, ResolvedPaths};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{icon, metal, metal_fill, metal_fill_hover, palette};
+use crate::ui::theme::{icon, metal, palette};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -330,11 +332,13 @@ impl ProgressionApp {
         });
 
         // Two-column layout fits all settings without needing a scrollbar while
-        // keeping `overflow_y_scroll()` ready if more settings are added later.
-        let body = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
+        // the popup viewport automatically enables smooth scrolling + scrollbar
+        // whenever the window is too short or more settings are added.
+        let content = v_flex()
+            .w_full()
+            .flex_none()
+            .p_4()
+            .gap_3()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -344,96 +348,56 @@ impl ProgressionApp {
                     }
                 }),
             )
-            .child(
-                v_flex()
-                    .id("settings-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .gap_3()
-                    .child(field(
-                        "Workshop collections",
-                        "Sub-collections are included",
-                        &f.collections,
-                    ))
-                    .child(dropdown_field)
-                    .child(self.render_auto_update_setting(cx))
-                    .child(row(
-                        field("ModsConfig.xml", "Blank detects it", &f.mods_config),
-                        field("Workshop content folder", "Blank detects it", &f.workshop),
-                    ))
-                    .child(row(
-                        field("Local Mods folder", "Optional", &f.local_mods),
-                        field("RimWorld folder", "Optional", &f.rimworld),
-                    ))
-                    .child(row(
-                        field(steam_api_label(), "Optional", &f.steam_so),
-                        field("Steam command", "Blank detects it", &f.steam_bin),
-                    ))
-                    .child(self.render_autoload_mod_setting(cx)),
-            )
-            .children(dropdown_menu)
+            .child(field(
+                "Workshop collections",
+                "Sub-collections are included",
+                &f.collections,
+            ))
+            .child(dropdown_field)
+            .child(self.render_auto_update_setting(cx))
+            .child(row(
+                field("ModsConfig.xml", "Blank detects it", &f.mods_config),
+                field("Workshop content folder", "Blank detects it", &f.workshop),
+            ))
+            .child(row(
+                field("Local Mods folder", "Optional", &f.local_mods),
+                field("RimWorld folder", "Optional", &f.rimworld),
+            ))
+            .child(row(
+                field(steam_api_label(), "Optional", &f.steam_so),
+                field("Steam command", "Blank detects it", &f.steam_bin),
+            ))
+            .child(self.render_autoload_mod_setting(cx))
             .into_any_element();
 
-        let footer = h_flex()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .items_center()
-            .justify_end()
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface)
-            .child(
-                div()
-                    .id("settings-reset")
-                    .h(px(34.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .text_sm()
-                    .text_color(p.text_muted)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.wash_selected).text_color(p.text))
-                    .child("Reset to defaults")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.settings.reset(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("settings-save")
-                    .h(px(34.))
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(p.silver)
-                    .bg(metal_fill())
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.on_silver)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(metal_fill_hover()))
-                    .child("Save")
-                    .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
-            )
+        let reset_btn = popup_ghost_button("settings-reset", "Reset to defaults")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.settings.reset(window, cx);
+                cx.notify();
+            }))
+            .into_any_element();
+        let save_btn = popup_primary_button("settings-save", None, "Save", true)
+            .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx)))
             .into_any_element();
 
-        self.modal_shell(
-            ModalFrame {
+        self.render_popup(
+            PopupWindow {
                 id: "settings",
                 width: px(740.).into(),
-                height: px(556.).into(),
+                height: px(695.).into(),
                 glyph: icon::SETTINGS,
                 title: "Settings",
                 subtitle: self.dirs.config_file().display().to_string(),
+                body: PopupBody::Scrollable {
+                    scroll: self.popup_scroll.clone(),
+                    content,
+                    overlay: dropdown_menu.map(|m| m.into_any_element()),
+                },
+                footer: Some(PopupFooter {
+                    note: None,
+                    actions: vec![reset_btn, save_btn],
+                }),
             },
-            body,
-            Some(footer),
             cx,
         )
     }

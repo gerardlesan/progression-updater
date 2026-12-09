@@ -248,6 +248,7 @@ pub struct ProgressionApp {
     // Overlays
     pub(crate) modal: Modal,
     pub(crate) modal_generation: u64,
+    pub(crate) popup_scroll: crate::ui::overlays::SmoothScroll,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) entire_search_input: Entity<InputState>,
     pub(crate) entire_query: String,
@@ -409,6 +410,7 @@ impl ProgressionApp {
             carousel_thumb_tx,
             modal: Modal::None,
             modal_generation: 0,
+            popup_scroll: crate::ui::overlays::SmoothScroll::new(),
             context_menu: None,
             entire_search_input,
             entire_query: String::new(),

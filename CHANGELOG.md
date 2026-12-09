@@ -6,7 +6,7 @@ All notable user-facing changes to Progression Updater are documented here.
 
 ### Fixed
 - Applying multiple additions no longer times out queued downloads when Steam spends longer than three minutes downloading or validating an earlier mod, no longer preempts an active Steam download with repeated high-priority retrigger calls, waits briefly after Steam initialization so Steam's initial subscription-list sync cannot revert or collide with early subscribe/unsubscribe calls, and defers cleaning up leftover unsubscribed mod folders until after the Steam session finishes so Steam's delta chunk reader never hits missing files mid-download.
-- **Recent Additions/Removals** (the rollback panel) no longer squishes or clips update blocks and their mod lists, and now gives blocks, headers, rows, and the footer proper padding and spacing while scrolling cleanly through all items.
+- **Recent Additions/Removals**, **Settings**, and **Delete permanently** now share one popup window shell with smooth mouse-wheel scrolling and a vertical scrollbar that only appears when content overflows, and **Recent Additions/Removals** no longer squishes or clips update blocks and their mod lists.
 
 ## 1.10 - 2026-12-07
 

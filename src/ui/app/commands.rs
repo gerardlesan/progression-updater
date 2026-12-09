@@ -458,6 +458,7 @@ impl ProgressionApp {
             .update(cx, |carousel, cx| carousel.cancel_drag(cx));
         self.modal = modal;
         self.modal_generation += 1;
+        self.popup_scroll.reset();
         if modal == Modal::EntireList {
             self.refilter_entire();
             self.entire_search_input
@@ -501,6 +502,7 @@ impl ProgressionApp {
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.modal = Modal::None;
+        self.popup_scroll.reset();
         self.settings.empty_delta_menu_open = false;
         self.pending_delete.clear();
         self.end_drag_paint();

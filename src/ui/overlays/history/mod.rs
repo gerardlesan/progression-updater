@@ -6,12 +6,10 @@ mod plan;
 
 pub use plan::build_rollback_plan;
 
-use super::ModalFrame;
+use super::{PopupBody, PopupFooter, PopupWindow, popup_primary_button};
 use crate::state_store::{BlockKind, ChangeKind, UpdateBlock};
 use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{
-    change_glow, change_icon, flat, icon, metal, metal_fill, metal_fill_hover, palette,
-};
+use crate::ui::theme::{change_glow, change_icon, icon, metal, palette};
 use crate::ui::widgets::{CheckState, check_box};
 use chrono::Local;
 use gpui_kit::component::tooltip::Tooltip;
@@ -25,107 +23,68 @@ impl ProgressionApp {
         let blocks = &self.history_store.blocks;
 
         let body = if blocks.is_empty() {
-            v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(metal(icon::RECENT, px(30.)).opacity(0.8))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .child("No updates yet"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Each Apply and rollback shows up here as a block you can undo"),
-                )
-                .into_any_element()
+            PopupBody::Custom(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(metal(icon::RECENT, px(30.)).opacity(0.8))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("No updates yet"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("Each Apply and rollback shows up here as a block you can undo"),
+                    )
+                    .into_any_element(),
+            )
         } else {
-            div()
-                .id("history-scroll")
-                .flex_1()
-                .min_h_0()
+            let content = v_flex()
                 .w_full()
-                .overflow_y_scroll()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .p_4()
-                        .gap_4()
-                        .children({
-                            let mut cards = Vec::with_capacity(blocks.len());
-                            for (i, block) in blocks.iter().enumerate() {
-                                cards.push(self.render_history_block(i, block, cx).into_any_element());
-                            }
-                            cards
-                        }),
-                )
-                .into_any_element()
+                .flex_none()
+                .p_4()
+                .gap_4()
+                .children({
+                    let mut cards = Vec::with_capacity(blocks.len());
+                    for (i, block) in blocks.iter().enumerate() {
+                        cards.push(self.render_history_block(i, block, cx).into_any_element());
+                    }
+                    cards
+                })
+                .into_any_element();
+            PopupBody::Scrollable {
+                scroll: self.popup_scroll.clone(),
+                content,
+                overlay: None,
+            }
         };
 
         let selected = self.history_selected.len();
         let can_rollback = selected > 0 && self.guard_status.can_sync_steam() && !self.is_syncing();
-        let footer = h_flex()
-            .flex_none()
-            .px_4()
-            .py(px(14.))
-            .gap_4()
-            .items_center()
-            .justify_between()
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Rolling back runs the opposite Steam change and re-downloads deleted mods"),
-            )
-            .child(
-                h_flex()
-                    .id("rollback")
-                    .h(px(34.))
-                    .px_3p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .map(|el| {
-                        if can_rollback {
-                            el.bg(metal_fill())
-                                .border_color(p.silver)
-                                .text_color(p.on_silver)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(metal_fill_hover()))
-                                .child(flat(icon::ROLLBACK, px(15.), p.on_silver))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.rollback_selected(window, cx)
-                                }))
-                        } else {
-                            el.bg(p.surface_raised)
-                                .border_color(p.border)
-                                .text_color(p.text_subtle)
-                                .child(metal(icon::ROLLBACK, px(15.)).opacity(0.3))
-                        }
-                    })
-                    .child(if selected > 0 {
-                        format!("Roll back {selected}")
-                    } else {
-                        "Roll back".to_string()
-                    }),
-            )
-            .into_any_element();
+        let rollback_btn = popup_primary_button(
+            "rollback",
+            Some(icon::ROLLBACK),
+            if selected > 0 {
+                format!("Roll back {selected}")
+            } else {
+                "Roll back".to_string()
+            },
+            can_rollback,
+        )
+        .when(can_rollback, |el| {
+            el.on_click(cx.listener(|this, _, window, cx| this.rollback_selected(window, cx)))
+        })
+        .into_any_element();
 
-        self.modal_shell(
-            ModalFrame {
+        self.render_popup(
+            PopupWindow {
                 id: "history",
                 width: px(760.).into(),
                 height: relative(0.8).into(),
@@ -136,9 +95,15 @@ impl ProgressionApp {
                     blocks.len(),
                     if blocks.len() == 1 { "block" } else { "blocks" }
                 ),
+                body,
+                footer: Some(PopupFooter {
+                    note: Some(
+                        "Rolling back runs the opposite Steam change and re-downloads deleted mods"
+                            .into(),
+                    ),
+                    actions: vec![rollback_btn],
+                }),
             },
-            body,
-            Some(footer),
             cx,
         )
     }

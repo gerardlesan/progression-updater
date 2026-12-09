@@ -2,7 +2,7 @@
 //! Distinguishes Workshop mods (rollbackable via Recent) from Local mods
 //! (permanently removed from `RimWorld/Mods/` with no rollback).
 
-use super::ModalFrame;
+use super::{PopupBody, PopupFooter, PopupWindow, popup_danger_button, popup_ghost_button};
 use crate::ui::app::ProgressionApp;
 use crate::ui::theme::{flat, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
@@ -58,17 +58,13 @@ impl ProgressionApp {
                 )
         });
 
-        let list = v_flex()
-            .id("confirm-delete-list")
-            .max_h(px(190.))
-            .overflow_y_scroll()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface)
+        let list_items = v_flex()
+            .w_full()
+            .flex_none()
             .children(targets.iter().enumerate().map(|(i, target)| {
                 let is_local = target.workshop_id.is_none();
                 h_flex()
+                    .flex_none()
                     .px_3()
                     .py_2()
                     .gap_2()
@@ -94,7 +90,19 @@ impl ProgressionApp {
                             .text_color(if is_local { p.danger } else { p.text_subtle })
                             .child(if is_local { "Local · permanent" } else { "Workshop" }),
                     )
-            }));
+            }))
+            .into_any_element();
+
+        let list = v_flex()
+            .flex_1()
+            .min_h_0()
+            .max_h(px(190.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.surface)
+            .overflow_hidden()
+            .child(self.popup_scroll.viewport("confirm-delete-list", list_items, None));
 
         let body = v_flex()
             .flex_1()
@@ -103,6 +111,7 @@ impl ProgressionApp {
             .gap_3()
             .child(
                 div()
+                    .flex_none()
                     .text_sm()
                     .text_color(p.text_muted)
                     .line_height(relative(1.45))
@@ -112,61 +121,24 @@ impl ProgressionApp {
             .child(list)
             .into_any_element();
 
-        let footer = h_flex()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .items_center()
-            .justify_end()
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface)
-            .child(
-                div()
-                    .id("confirm-delete-cancel")
-                    .h(px(34.))
-                    .px_3p5()
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .text_sm()
-                    .text_color(p.text_muted)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.wash_selected).text_color(p.text))
-                    .child("Cancel")
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-            )
-            .child(
-                h_flex()
-                    .id("confirm-delete-ok")
-                    .h(px(34.))
-                    .px_3p5()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(p.danger.opacity(0.6))
-                    .bg(p.danger.opacity(0.18))
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.danger)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.danger.opacity(0.28)))
-                    .child(flat(icon::DELETE, px(14.), p.danger))
-                    .child(if total == 1 {
-                        "Delete permanently".to_string()
-                    } else {
-                        format!("Delete {total} permanently")
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_permanent_delete(window, cx)
-                    })),
-            )
+        let cancel_btn = popup_ghost_button("confirm-delete-cancel", "Cancel")
+            .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
             .into_any_element();
+        let delete_btn = popup_danger_button(
+            "confirm-delete-ok",
+            icon::DELETE,
+            if total == 1 {
+                "Delete permanently".to_string()
+            } else {
+                format!("Delete {total} permanently")
+            },
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.confirm_permanent_delete(window, cx)))
+        .into_any_element();
 
         let height = if local_count > 0 { 410. } else { 355. };
-        self.modal_shell(
-            ModalFrame {
+        self.render_popup(
+            PopupWindow {
                 id: "confirm-delete",
                 width: px(500.).into(),
                 height: px(height).into(),
@@ -176,9 +148,12 @@ impl ProgressionApp {
                     "{total} disabled {} selected",
                     if total == 1 { "mod" } else { "mods" }
                 ),
+                body: PopupBody::Custom(body),
+                footer: Some(PopupFooter {
+                    note: None,
+                    actions: vec![cancel_btn, delete_btn],
+                }),
             },
-            body,
-            Some(footer),
             cx,
         )
     }

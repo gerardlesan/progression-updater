@@ -5,7 +5,7 @@ mod fuzzy;
 
 pub use fuzzy::fuzzy_filter_active_mods;
 
-use super::ModalFrame;
+use super::{PopupBody, PopupWindow};
 use crate::local_mods::ModSource;
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::state::GridKind;
@@ -85,17 +85,17 @@ impl ProgressionApp {
             format!("{total} active mods in load order")
         };
 
-        self.modal_shell(
-            ModalFrame {
+        self.render_popup(
+            PopupWindow {
                 id: "entire-list",
                 width: relative(0.92).into(),
                 height: relative(0.88).into(),
                 glyph: icon::LIST,
                 title: "Entire List",
                 subtitle,
+                body: PopupBody::Custom(body),
+                footer: None,
             },
-            body,
-            None,
             cx,
         )
     }

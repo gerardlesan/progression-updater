@@ -2,13 +2,17 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.11 - 2026-12-09
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.11-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.11-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Fixed
 - Applying multiple additions no longer times out queued downloads when Steam spends longer than three minutes downloading or validating an earlier mod, no longer preempts an active Steam download with repeated high-priority retrigger calls, waits briefly after Steam initialization so Steam's initial subscription-list sync cannot revert or collide with early subscribe/unsubscribe calls, and defers cleaning up leftover unsubscribed mod folders until after the Steam session finishes so Steam's delta chunk reader never hits missing files mid-download.
 - **Recent Additions/Removals**, **Settings**, and **Delete permanently** now share one popup window shell with crisp minimal mouse-wheel smoothing and a vertical scrollbar that only appears when content overflows, and **Recent Additions/Removals** no longer squishes or clips update blocks and their mod lists.
 - Rounded corners are smooth everywhere: the green and red change washes in **Recent Additions/Removals**, popup headers and footers, the **Launch RimWorld** split button's hover halves, the **Apply** progress fill and sheens, and the loading bar no longer show a square corner poking past the rounded border.
 - The **Mod Discovery** carousel now caches shaped card text lines, batches per-frame thumbnail cache lookups with precomputed keys, warms one off-screen texture per frame, and uses a smoother non-creeping step curve so cards glide evenly without 1-pixel stepping or frame hitches.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.10...v1.11
 
 ## 1.10 - 2026-12-07
 

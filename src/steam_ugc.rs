@@ -211,6 +211,12 @@ struct SteamUtilsFfi {
     get_result_fn: GetApiCallResultFn,
 }
 
+/// Steam starts an asynchronous paginated `Requesting updated subscription list`
+/// refresh right after `SteamAPI_InitFlat`. Mutating subscriptions before that
+/// refresh finishes races with Steam's pagination, which can revert our first
+/// RPCs or even shift page offsets and drop unrelated subscribed mods.
+const POST_INIT_SUBSCRIPTION_SETTLE: Duration = Duration::from_millis(2500);
+
 /// The in-process Steamworks connection. It lives only inside the helper child
 /// process (`run_host`): Steam counts whichever process calls `SteamAPI_InitFlat`
 /// as RimWorld until that process exits, `SteamAPI_Shutdown` notwithstanding, so
@@ -358,7 +364,7 @@ impl SteamworksHost {
         });
 
         shutdown_guard.disarm();
-        Ok(Self {
+        let host = Self {
             ugc_ptr,
             utils,
             subscribe_fn,
@@ -368,7 +374,9 @@ impl SteamworksHost {
             get_download_info_fn,
             run_callbacks_fn,
             shutdown_fn,
-        })
+        };
+        host.pump_callbacks(POST_INIT_SUBSCRIPTION_SETTLE);
+        Ok(host)
     }
 
     fn pump_callbacks(&self, total: Duration) {
@@ -772,6 +780,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONFIRMED_UNSUB_SETTLE: Duration = Duration::from_millis(300);
 const FALLBACK_UNSUB_SETTLE: Duration = Duration::from_millis(1500);
+const INSTALL_RETRIGGER_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Event delivered by [`SteamUgcSession::sync_batch`] as items finish.
 pub enum SyncBatchEvent {
@@ -1372,6 +1381,28 @@ fn sync_batch_with_ops<O, P, C>(
     ops: &O,
     spec: &SyncBatchSpec<'_>,
     poll_interval: Duration,
+    on_progress: P,
+    on_event: C,
+) where
+    O: UgcOps,
+    P: FnMut(f32, String),
+    C: FnMut(SyncBatchEvent),
+{
+    sync_batch_core(
+        ops,
+        spec,
+        poll_interval,
+        INSTALL_RETRIGGER_INTERVAL,
+        on_progress,
+        on_event,
+    );
+}
+
+fn sync_batch_core<O, P, C>(
+    ops: &O,
+    spec: &SyncBatchSpec<'_>,
+    poll_interval: Duration,
+    retrigger_interval: Duration,
     mut on_progress: P,
     mut on_event: C,
 ) where
@@ -1424,6 +1455,11 @@ fn sync_batch_with_ops<O, P, C>(
     let mut finished = 0usize;
     let mut utils_available = true;
     let mut next_fallback_dispatch = start;
+    // Steam downloads Workshop items serially (one active job/validation at a time).
+    // Track queue-wide download progress so items waiting in DOWNLOAD_PENDING do not
+    // time out while another item in the batch is actively downloading or validating.
+    let mut batch_dl_progress_at = start;
+    let mut last_retrigger_at = start;
 
     while !pending_removals.is_empty() || !pending_installs.is_empty() || !pending_updates.is_empty()
     {
@@ -1585,14 +1621,48 @@ fn sync_batch_with_ops<O, P, C>(
             on_event(SyncBatchEvent::RemovalDone(done_item.workshop_id, res));
         }
 
-        // 3b. Evaluate downloading installs.
+        // Pre-scan download/update polls so queue-wide progress and active-download
+        // state are known before checking any individual item's timeout or retrigger.
         let ins_poll_offset = poll_rem_indices.len();
+        let mut any_download_active = false;
+        let mut any_byte_progress = false;
+        for (pos, &idx) in poll_ins_indices.iter().enumerate() {
+            let poll = polls.get(ins_poll_offset + pos).copied().unwrap_or_default();
+            if (poll.state & ITEM_STATE_DOWNLOADING) != 0 {
+                any_download_active = true;
+            }
+            if let (Some((got, _)), InstallPhase::Downloading { last_bytes, .. }) =
+                (poll.download, &pending_installs[idx].phase)
+                && got > *last_bytes
+            {
+                any_byte_progress = true;
+            }
+        }
+        for (pos, u) in pending_updates.iter().enumerate() {
+            let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
+            if (poll.state & ITEM_STATE_DOWNLOADING) != 0 {
+                any_download_active = true;
+            }
+            if let Some((got, _)) = poll.download
+                && got > u.watch.last_bytes
+            {
+                any_byte_progress = true;
+            }
+        }
+        if any_byte_progress {
+            batch_dl_progress_at = now;
+        }
+
+        // 3b. Evaluate downloading installs.
         let mut ins_done: Vec<(usize, Result<()>)> = Vec::new();
+        let mut active_dl_timed_out = false;
+        let mut retrigger_candidate: Option<(usize, Instant)> = None;
         for (pos, &idx) in poll_ins_indices.iter().enumerate() {
             let poll = polls.get(ins_poll_offset + pos).copied().unwrap_or_default();
             let wid = pending_installs[idx].workshop_id;
             let state = poll.state;
             let dl = poll.download;
+            let is_actively_downloading = (state & ITEM_STATE_DOWNLOADING) != 0;
             let is_downloading =
                 (state & (ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING)) != 0;
             let is_installed = (state & ITEM_STATE_INSTALLED) != 0
@@ -1604,6 +1674,7 @@ fn sync_batch_with_ops<O, P, C>(
                 .is_some_and(|d| find_about_xml(&d.join(wid.to_string())).is_some())
                 && !is_downloading
             {
+                batch_dl_progress_at = now;
                 ins_done.push((idx, Ok(())));
                 continue;
             }
@@ -1623,6 +1694,7 @@ fn sync_batch_with_ops<O, P, C>(
                     if got > *last_bytes {
                         *last_bytes = got;
                         *last_progress_at = now;
+                        batch_dl_progress_at = now;
                     }
                     *fraction = (got as f32 / tot.max(1) as f32).clamp(0.12, 0.99);
                     active_frac_sum += *fraction;
@@ -1646,29 +1718,80 @@ fn sync_batch_with_ops<O, P, C>(
                     && (state & ITEM_STATE_SUBSCRIBED) == 0
                 {
                     resub = true;
-                } else if now.duration_since(*queued_at) > Duration::from_secs(4)
+                } else if !any_download_active
+                    && now.duration_since(*queued_at) > retrigger_interval
                     && !is_downloading
                     && (state & ITEM_STATE_INSTALLED) == 0
-                    && now.duration_since(*last_trigger_at) >= Duration::from_secs(4)
+                    && now.duration_since(*last_trigger_at) >= retrigger_interval
+                    && now.duration_since(last_retrigger_at) >= retrigger_interval
                 {
-                    retrigger_dls.push(wid);
-                    *last_trigger_at = now;
+                    let pick = match retrigger_candidate {
+                        Some((_, prev_at)) => *last_trigger_at < prev_at,
+                        None => true,
+                    };
+                    if pick {
+                        retrigger_candidate = Some((idx, *last_trigger_at));
+                    }
                 }
 
-                if now.duration_since(*last_progress_at) > spec.install_timeout {
-                    ins_done.push((
-                        idx,
-                        Err(anyhow!(
-                            "timed out waiting for Steam to download Workshop item {wid} (state=0x{state:x})"
-                        )),
-                    ));
-                    continue;
+                // Active downloads time out on their own progress clock; queued items
+                // stay anchored to queue-wide progress so they get a full timeout
+                // window once they actually receive the active download slot.
+                if is_actively_downloading {
+                    if now.duration_since(*last_progress_at) > spec.install_timeout {
+                        active_dl_timed_out = true;
+                        batch_dl_progress_at = now;
+                        ins_done.push((
+                            idx,
+                            Err(anyhow!(
+                                "timed out waiting for Steam to download Workshop item {wid} (state=0x{state:x})"
+                            )),
+                        ));
+                        continue;
+                    }
+                } else {
+                    *last_progress_at = (*last_progress_at).max(batch_dl_progress_at);
+                    if !any_download_active
+                        && !active_dl_timed_out
+                        && now.duration_since(*last_progress_at) > spec.install_timeout
+                    {
+                        ins_done.push((
+                            idx,
+                            Err(anyhow!(
+                                "timed out waiting for Steam to download Workshop item {wid} (state=0x{state:x})"
+                            )),
+                        ));
+                        continue;
+                    }
                 }
             }
             if resub {
                 pending_installs[idx].retried_subscribe = true;
                 pending_installs[idx].phase = InstallPhase::Queued { ready_at: now, attempts: 1 };
             }
+        }
+        if active_dl_timed_out {
+            // Give queued siblings a fresh timeout window now that the stuck front
+            // item is being dropped.
+            for item in &mut pending_installs {
+                if let InstallPhase::Downloading { last_progress_at, .. } = &mut item.phase {
+                    *last_progress_at = (*last_progress_at).max(batch_dl_progress_at);
+                }
+            }
+            for u in &mut pending_updates {
+                u.watch.last_progress_at = u.watch.last_progress_at.max(batch_dl_progress_at);
+            }
+        }
+        if let Some((idx, _)) = retrigger_candidate
+            && !ins_done.iter().any(|(done_idx, _)| *done_idx == idx)
+        {
+            if let InstallPhase::Downloading { last_trigger_at, .. } =
+                &mut pending_installs[idx].phase
+            {
+                *last_trigger_at = now;
+            }
+            last_retrigger_at = now;
+            retrigger_dls.push(pending_installs[idx].workshop_id);
         }
         for (idx, res) in ins_done.into_iter().rev() {
             let done_item = pending_installs.remove(idx);
@@ -1679,11 +1802,25 @@ fn sync_batch_with_ops<O, P, C>(
 
         // 3c. Evaluate updates.
         let mut upd_done: Vec<(usize, Result<bool>)> = Vec::new();
+        let mut update_active_timed_out = false;
         for (pos, u) in pending_updates.iter_mut().enumerate() {
             let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
-            match u.watch.observe(poll.state, poll.download, now, spec.update_timeout) {
+            let is_actively_downloading = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
+            match u.watch.observe_in_queue(
+                poll.state,
+                poll.download,
+                now,
+                spec.update_timeout,
+                batch_dl_progress_at,
+                any_download_active || active_dl_timed_out || update_active_timed_out,
+            ) {
                 UpdateVerdict::Waiting { retrigger } => {
-                    if retrigger {
+                    if retrigger
+                        && !any_download_active
+                        && retrigger_dls.is_empty()
+                        && now.duration_since(last_retrigger_at) >= retrigger_interval
+                    {
+                        last_retrigger_at = now;
                         retrigger_dls.push(u.workshop_id);
                     }
                     active_frac_sum += u.watch.fraction;
@@ -1694,15 +1831,36 @@ fn sync_batch_with_ops<O, P, C>(
                         }
                     }
                 }
-                UpdateVerdict::Done(downloaded) => upd_done.push((pos, Ok(downloaded))),
-                UpdateVerdict::Stalled => upd_done.push((
-                    pos,
-                    Err(anyhow!(
-                        "Steam did not download Workshop item {} (state=0x{:x})",
-                        u.workshop_id,
-                        poll.state
-                    )),
-                )),
+                UpdateVerdict::Done(downloaded) => {
+                    if downloaded {
+                        batch_dl_progress_at = now;
+                    }
+                    upd_done.push((pos, Ok(downloaded)));
+                }
+                UpdateVerdict::Stalled => {
+                    if is_actively_downloading {
+                        update_active_timed_out = true;
+                        batch_dl_progress_at = now;
+                    }
+                    upd_done.push((
+                        pos,
+                        Err(anyhow!(
+                            "Steam did not download Workshop item {} (state=0x{:x})",
+                            u.workshop_id,
+                            poll.state
+                        )),
+                    ));
+                }
+            }
+        }
+        if update_active_timed_out {
+            for item in &mut pending_installs {
+                if let InstallPhase::Downloading { last_progress_at, .. } = &mut item.phase {
+                    *last_progress_at = (*last_progress_at).max(batch_dl_progress_at);
+                }
+            }
+            for u in &mut pending_updates {
+                u.watch.last_progress_at = u.watch.last_progress_at.max(batch_dl_progress_at);
             }
         }
         for (idx, res) in upd_done.into_iter().rev() {
@@ -1791,6 +1949,7 @@ impl UpdateWatch {
         }
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         state: u32,
@@ -1798,6 +1957,19 @@ impl UpdateWatch {
         now: Instant,
         timeout: Duration,
     ) -> UpdateVerdict {
+        self.observe_in_queue(state, dl, now, timeout, self.last_progress_at, false)
+    }
+
+    fn observe_in_queue(
+        &mut self,
+        state: u32,
+        dl: Option<(u64, u64)>,
+        now: Instant,
+        timeout: Duration,
+        queue_progress_at: Instant,
+        any_download_active: bool,
+    ) -> UpdateVerdict {
+        let is_actively_downloading = (state & ITEM_STATE_DOWNLOADING) != 0;
         let busy = state & (ITEM_STATE_NEEDS_UPDATE | ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING) != 0;
         if busy {
             self.saw_busy = true;
@@ -1811,16 +1983,33 @@ impl UpdateWatch {
             self.fraction = (got as f32 / tot.max(1) as f32).clamp(0.0, 0.99);
         }
         if !busy && state & ITEM_STATE_INSTALLED != 0 {
-            let since = *self.clean_since.get_or_insert(now);
-            let settled = now.duration_since(since);
-            if (self.saw_busy && settled >= UPDATE_SETTLE) || settled >= UPDATE_QUIET_GRACE {
-                return UpdateVerdict::Done(self.saw_busy);
+            if self.saw_busy {
+                let since = *self.clean_since.get_or_insert(now);
+                if now.duration_since(since) >= UPDATE_SETTLE {
+                    return UpdateVerdict::Done(true);
+                }
+                return UpdateVerdict::Waiting { retrigger: false };
+            } else if !any_download_active {
+                let since = *self.clean_since.get_or_insert(now);
+                if now.duration_since(since) >= UPDATE_QUIET_GRACE {
+                    return UpdateVerdict::Done(false);
+                }
+            } else {
+                self.clean_since = None;
             }
         }
-        if now.duration_since(self.last_progress_at) > timeout {
-            return UpdateVerdict::Stalled;
+        if is_actively_downloading {
+            if now.duration_since(self.last_progress_at) > timeout {
+                return UpdateVerdict::Stalled;
+            }
+        } else {
+            self.last_progress_at = self.last_progress_at.max(queue_progress_at);
+            if !any_download_active && now.duration_since(self.last_progress_at) > timeout {
+                return UpdateVerdict::Stalled;
+            }
         }
-        let retrigger = !self.saw_busy
+        let retrigger = !any_download_active
+            && !self.saw_busy
             && !self.retriggered
             && now.duration_since(self.started_at) >= UPDATE_RETRIGGER_AFTER;
         if retrigger {
@@ -2300,5 +2489,369 @@ mod tests {
         buf[104..108].copy_from_slice(&0u32.to_le_bytes()); // sh_link
         buf[120..128].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
         assert_eq!(parse_elf64_dynsym_for_ugc(&buf), None);
+    }
+
+    /// Models Steam's real serial Workshop downloader: only the active front-of-queue
+    /// item reports `ITEM_STATE_DOWNLOADING` and advancing byte counts while queued
+    /// siblings wait in `DOWNLOAD_PENDING` with `download: None`.
+    struct SerialDownloadOps {
+        workshop_dir: PathBuf,
+        queue: RefCell<Vec<u64>>,
+        progress: RefCell<HashMap<u64, u64>>,
+        /// Total steps required per item before its `About.xml` lands on disk.
+        steps_needed: HashMap<u64, u64>,
+        /// If set, this item stays stuck at byte 10 forever while active.
+        stuck_wid: Option<u64>,
+        /// Optional item that is an update (already installed on disk).
+        update_wids: std::collections::HashSet<u64>,
+        /// Track every `trigger_downloads` batch sent.
+        dl_batches: RefCell<Vec<Vec<u64>>>,
+        next_handle: RefCell<u64>,
+        /// When true, queued items report `ITEM_STATE_SUBSCRIBED` (no DOWNLOAD_PENDING)
+        /// to exercise retrigger logic while another item is actively downloading.
+        drop_pending_flag_when_queued: bool,
+        /// Optional time threshold for advancing progress (simulating slow download/validation).
+        step_interval: Duration,
+        last_step: RefCell<Instant>,
+    }
+
+    impl SerialDownloadOps {
+        fn new(
+            workshop_dir: PathBuf,
+            steps_needed: HashMap<u64, u64>,
+            step_interval: Duration,
+        ) -> Self {
+            Self {
+                workshop_dir,
+                queue: RefCell::new(Vec::new()),
+                progress: RefCell::new(HashMap::new()),
+                steps_needed,
+                stuck_wid: None,
+                update_wids: std::collections::HashSet::new(),
+                dl_batches: RefCell::new(Vec::new()),
+                next_handle: RefCell::new(500),
+                drop_pending_flag_when_queued: false,
+                step_interval,
+                last_step: RefCell::new(Instant::now()),
+            }
+        }
+    }
+
+    impl UgcOps for SerialDownloadOps {
+        fn is_broken(&self) -> bool {
+            false
+        }
+
+        fn subscribe_many(&self, wids: &[u64]) -> Vec<u64> {
+            wids.iter()
+                .map(|_| {
+                    let mut h = self.next_handle.borrow_mut();
+                    *h += 1;
+                    *h
+                })
+                .collect()
+        }
+
+        fn unsubscribe_many(&self, wids: &[u64]) -> Vec<u64> {
+            self.subscribe_many(wids)
+        }
+
+        fn poll_calls(&self, calls: &[(u64, ApiCallKind)]) -> Vec<ApiCallStatus> {
+            vec![ApiCallStatus::Ok; calls.len()]
+        }
+
+        fn trigger_downloads(&self, wids: &[u64]) {
+            self.dl_batches.borrow_mut().push(wids.to_vec());
+            let mut q = self.queue.borrow_mut();
+            for &wid in wids {
+                if !q.contains(&wid) {
+                    q.push(wid);
+                }
+            }
+        }
+
+        fn poll_items(&self, wids: &[u64]) -> Vec<ItemPoll> {
+            let now = Instant::now();
+            // Drop any stuck item from the front of the queue once the caller stopped polling it.
+            {
+                let mut q = self.queue.borrow_mut();
+                while let Some(&front) = q.first() {
+                    if !wids.contains(&front) && self.stuck_wid == Some(front) {
+                        q.remove(0);
+                        *self.last_step.borrow_mut() = now;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let active = self.queue.borrow().first().copied();
+            if let Some(front) = active {
+                let mut last = self.last_step.borrow_mut();
+                if now.duration_since(*last) >= self.step_interval {
+                    *last = now;
+                    if self.stuck_wid == Some(front) {
+                        self.progress.borrow_mut().entry(front).or_insert(10);
+                    } else {
+                        let need = self.steps_needed.get(&front).copied().unwrap_or(2);
+                        let mut prog = self.progress.borrow_mut();
+                        let cur = prog.entry(front).or_insert(0);
+                        *cur += 1;
+                        if *cur >= need {
+                            if !self.update_wids.contains(&front) {
+                                let about_dir =
+                                    self.workshop_dir.join(front.to_string()).join("About");
+                                let _ = fs::create_dir_all(&about_dir);
+                                let _ = fs::write(about_dir.join("About.xml"), "<ModMetaData/>");
+                            }
+                            self.queue.borrow_mut().remove(0);
+                        }
+                    }
+                }
+            }
+
+            let q = self.queue.borrow();
+            let active_now = q.first().copied();
+            let prog = self.progress.borrow();
+            wids.iter()
+                .map(|&wid| {
+                    let is_update = self.update_wids.contains(&wid);
+                    if active_now == Some(wid) {
+                        let need = self.steps_needed.get(&wid).copied().unwrap_or(2).max(1);
+                        let got = prog.get(&wid).copied().unwrap_or(0).min(need);
+                        let base = if is_update {
+                            ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED | ITEM_STATE_NEEDS_UPDATE
+                        } else {
+                            ITEM_STATE_SUBSCRIBED
+                        };
+                        ItemPoll {
+                            state: base | ITEM_STATE_DOWNLOADING,
+                            download: Some((got * 100, need * 100)),
+                        }
+                    } else if q.contains(&wid) {
+                        let base = if is_update {
+                            ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED | ITEM_STATE_NEEDS_UPDATE
+                        } else {
+                            ITEM_STATE_SUBSCRIBED
+                        };
+                        let state = if self.drop_pending_flag_when_queued {
+                            base
+                        } else {
+                            base | ITEM_STATE_DOWNLOAD_PENDING
+                        };
+                        ItemPoll { state, download: None }
+                    } else {
+                        ItemPoll {
+                            state: ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED,
+                            download: None,
+                        }
+                    }
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn sync_batch_does_not_timeout_queued_installs_while_another_item_progresses() {
+        let dir = std::env::temp_dir().join(format!(
+            "progressionupdt-ugc-serial-queue-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Item 101 takes 12 steps * 15ms = 180ms (> 90ms install_timeout) while making steady progress.
+        // Queued items 102 and 103 sit in DOWNLOAD_PENDING with 0 bytes until 101 finishes.
+        let steps = HashMap::from([(101, 12), (102, 2), (103, 2)]);
+        let ops = SerialDownloadOps::new(dir.clone(), steps, Duration::from_millis(15));
+
+        let installs = vec![
+            (101, "Slow Mod".into()),
+            (102, "Queued Mod A".into()),
+            (103, "Queued Mod B".into()),
+        ];
+        let mut ok_ids = Vec::new();
+        let mut failed_ids = Vec::new();
+
+        sync_batch_with_ops(
+            &ops,
+            &test_spec(&[], &installs, &dir, Duration::from_millis(90)),
+            Duration::from_millis(5),
+            |_, _| {},
+            |ev| {
+                if let SyncBatchEvent::InstallDone(wid, res) = ev {
+                    match res {
+                        Ok(()) => ok_ids.push(wid),
+                        Err(e) => failed_ids.push((wid, e.to_string())),
+                    }
+                }
+            },
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            failed_ids.is_empty(),
+            "queued installs should not time out while another item is actively progressing: {failed_ids:?}"
+        );
+        assert_eq!(ok_ids, vec![101, 102, 103]);
+    }
+
+    #[test]
+    fn sync_batch_stalled_active_download_fails_without_killing_queued_siblings() {
+        let dir = std::env::temp_dir().join(format!(
+            "progressionupdt-ugc-stuck-front-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let steps = HashMap::from([(101, 10), (102, 2)]);
+        let mut ops = SerialDownloadOps::new(dir.clone(), steps, Duration::from_millis(15));
+        ops.stuck_wid = Some(101);
+
+        let installs = vec![(101, "Stuck Mod".into()), (102, "Healthy Queued Mod".into())];
+        let mut ok_ids = Vec::new();
+        let mut failed_ids = Vec::new();
+
+        sync_batch_with_ops(
+            &ops,
+            &test_spec(&[], &installs, &dir, Duration::from_millis(80)),
+            Duration::from_millis(5),
+            |_, _| {},
+            |ev| {
+                if let SyncBatchEvent::InstallDone(wid, res) = ev {
+                    match res {
+                        Ok(()) => ok_ids.push(wid),
+                        Err(_) => failed_ids.push(wid),
+                    }
+                }
+            },
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(failed_ids, vec![101], "stuck active download must time out");
+        assert_eq!(
+            ok_ids,
+            vec![102],
+            "queued sibling should get a fresh window and succeed after stuck item fails"
+        );
+    }
+
+    #[test]
+    fn sync_batch_all_stalled_items_still_time_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "progressionupdt-ugc-all-stalled-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let steps = HashMap::from([(101, 100), (102, 100)]);
+        // Step interval far larger than timeout -> zero progress anywhere.
+        let ops = SerialDownloadOps::new(dir.clone(), steps, Duration::from_secs(10));
+
+        let installs = vec![(101, "Stalled A".into()), (102, "Stalled B".into())];
+        let mut failed_ids = Vec::new();
+
+        sync_batch_with_ops(
+            &ops,
+            &test_spec(&[], &installs, &dir, Duration::from_millis(60)),
+            Duration::from_millis(5),
+            |_, _| {},
+            |ev| {
+                if let SyncBatchEvent::InstallDone(wid, Err(_)) = ev {
+                    failed_ids.push(wid);
+                }
+            },
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        failed_ids.sort();
+        assert_eq!(failed_ids, vec![101, 102]);
+    }
+
+    #[test]
+    fn sync_batch_does_not_preempt_active_download_with_queued_retriggers() {
+        let dir = std::env::temp_dir().join(format!(
+            "progressionupdt-ugc-no-preempt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let steps = HashMap::from([(101, 6), (102, 2), (103, 2)]);
+        let mut ops = SerialDownloadOps::new(dir.clone(), steps, Duration::from_millis(15));
+        // Queued items do not advertise DOWNLOAD_PENDING, which previously caused
+        // a retrigger storm of `DownloadItem(..., high_priority=true)` every interval.
+        ops.drop_pending_flag_when_queued = true;
+
+        let installs = vec![
+            (101, "Active Mod".into()),
+            (102, "Queued A".into()),
+            (103, "Queued B".into()),
+        ];
+        let mut ok_ids = Vec::new();
+
+        sync_batch_core(
+            &ops,
+            &test_spec(&[], &installs, &dir, Duration::from_millis(200)),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            |_, _| {},
+            |ev| {
+                if let SyncBatchEvent::InstallDone(wid, Ok(())) = ev {
+                    ok_ids.push(wid);
+                }
+            },
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(ok_ids, vec![101, 102, 103]);
+        // Only the initial subscribe-completion trigger batch should have fired;
+        // no high-priority retriggers should have preempted 101 while it was downloading.
+        assert_eq!(
+            ops.dl_batches.borrow().len(),
+            1,
+            "unexpected retrigger batches while an item was actively downloading: {:?}",
+            *ops.dl_batches.borrow()
+        );
+    }
+
+    #[test]
+    fn sync_batch_does_not_timeout_queued_updates_while_install_progresses() {
+        let dir = std::env::temp_dir().join(format!(
+            "progressionupdt-ugc-queued-update-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let steps = HashMap::from([(101, 10), (201, 2)]);
+        let mut ops = SerialDownloadOps::new(dir.clone(), steps, Duration::from_millis(15));
+        ops.update_wids.insert(201);
+
+        let installs = vec![(101, "Slow New Mod".into())];
+        let updates = vec![(201, "Queued Update".into())];
+        let spec = SyncBatchSpec {
+            removals: &[],
+            installs: &installs,
+            updates: &updates,
+            workshop_content_dir: Some(&dir),
+            uninstall_timeout: Duration::from_millis(80),
+            install_timeout: Duration::from_millis(80),
+            update_timeout: Duration::from_millis(80),
+        };
+        let mut install_ok = false;
+        let mut update_ok = None;
+
+        sync_batch_core(
+            &ops,
+            &spec,
+            Duration::from_millis(5),
+            Duration::from_secs(4),
+            |_, _| {},
+            |ev| match ev {
+                SyncBatchEvent::InstallDone(101, Ok(())) => install_ok = true,
+                SyncBatchEvent::UpdateDone(201, res) => update_ok = Some(res),
+                _ => {}
+            },
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(install_ok);
+        assert!(
+            matches!(update_ok, Some(Ok(true))),
+            "queued update should succeed after slow install finishes, got: {update_ok:?}"
+        );
     }
 }

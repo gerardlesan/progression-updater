@@ -55,6 +55,7 @@ impl ProgressionApp {
         let p = palette();
         let generation = self.modal_generation as usize;
         let header = h_flex()
+            .flex_none()
             .px_4()
             .py_3()
             .gap_3()

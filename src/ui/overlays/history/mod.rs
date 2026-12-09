@@ -46,29 +46,36 @@ impl ProgressionApp {
                 )
                 .into_any_element()
         } else {
-            v_flex()
+            div()
                 .id("history-scroll")
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .overflow_y_scroll()
-                .p_3()
-                .gap_3()
-                .children({
-                    let mut cards = Vec::with_capacity(blocks.len());
-                    for (i, block) in blocks.iter().enumerate() {
-                        cards.push(self.render_history_block(i, block, cx).into_any_element());
-                    }
-                    cards
-                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .flex_none()
+                        .p_4()
+                        .gap_4()
+                        .children({
+                            let mut cards = Vec::with_capacity(blocks.len());
+                            for (i, block) in blocks.iter().enumerate() {
+                                cards.push(self.render_history_block(i, block, cx).into_any_element());
+                            }
+                            cards
+                        }),
+                )
                 .into_any_element()
         };
 
         let selected = self.history_selected.len();
         let can_rollback = selected > 0 && self.guard_status.can_sync_steam() && !self.is_syncing();
         let footer = h_flex()
+            .flex_none()
             .px_4()
-            .py_3()
-            .gap_3()
+            .py(px(14.))
+            .gap_4()
             .items_center()
             .justify_between()
             .border_t_1()
@@ -171,9 +178,12 @@ impl ProgressionApp {
         };
 
         let header = h_flex()
-            .h(px(40.))
-            .px_3()
-            .gap_2()
+            .flex_none()
+            .w_full()
+            .min_h(px(44.))
+            .px_4()
+            .py(px(10.))
+            .gap_3()
             .items_center()
             .bg(p.surface)
             .border_b_1()
@@ -181,33 +191,53 @@ impl ProgressionApp {
             .child(metal(glyph, px(15.)))
             .child(
                 div()
+                    .flex_none()
                     .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
                     .child(kind_label),
             )
-            .child(div().text_xs().text_color(p.text_muted).child(when))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(when),
+            )
             .child(div().flex_1())
             .child(
                 h_flex()
-                    .gap_1()
+                    .flex_none()
+                    .gap_3()
+                    .pr_1()
                     .items_center()
                     .text_xs()
                     .text_color(p.text_muted)
                     .when(adds > 0, |el| {
-                        el.child(change_icon(ChangeKind::Add, px(13.))).child(adds.to_string())
+                        el.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(change_icon(ChangeKind::Add, px(13.)))
+                                .child(adds.to_string()),
+                        )
                     })
                     .when(removes > 0, |el| {
-                        el.child(div().w(px(4.)))
-                            .child(change_icon(ChangeKind::Remove, px(13.)))
-                            .child(removes.to_string())
+                        el.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(change_icon(ChangeKind::Remove, px(13.)))
+                                .child(removes.to_string()),
+                        )
                     }),
             )
             .child({
                 let cell = div()
                     .id(("history-block-check", index))
+                    .flex_none()
                     .w(px(36.))
-                    .h_full()
+                    .h(px(28.))
                     .flex()
                     .items_center()
                     .justify_center();
@@ -239,68 +269,83 @@ impl ProgressionApp {
             });
 
         v_flex()
+            .w_full()
+            .flex_none()
             .rounded(px(10.))
             .border_1()
             .border_color(p.border)
+            .bg(p.canvas)
             .overflow_hidden()
             .child(header)
-            .children(block.items.iter().enumerate().map(|(i, item)| {
-                let key = (block_id.clone(), item.workshop_id);
-                let checked = self.history_selected.contains(&key);
-                h_flex()
-                    .id(ElementId::Name(format!("history-item-{}-{i}", block.id).into()))
-                    .relative()
-                    .h(px(34.))
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
-                    .when(checked, |el| el.bg(p.wash_selected))
-                    .child(change_glow(item.action, if item.rolled_back { 0.35 } else { 1.0 }))
-                    .child(
-                        change_icon(item.action, px(15.))
-                            .opacity(if item.rolled_back { 0.35 } else { 1.0 }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(if item.rolled_back { p.text_subtle } else { p.text })
-                            .when(item.rolled_back, |el| el.line_through())
-                            .child(item.title.clone()),
-                    )
-                    .map(|el| {
-                        if item.rolled_back {
-                            el.child(
-                                div()
-                                    .w(px(36.))
-                                    .flex()
-                                    .justify_center()
-                                    .child(metal(icon::ROLLBACK, px(13.)).opacity(0.45)),
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_none()
+                    .children(block.items.iter().enumerate().map(|(i, item)| {
+                        let key = (block_id.clone(), item.workshop_id);
+                        let checked = self.history_selected.contains(&key);
+                        h_flex()
+                            .id(ElementId::Name(format!("history-item-{}-{i}", block.id).into()))
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .min_h(px(38.))
+                            .px_4()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
+                            .when(checked, |el| el.bg(p.wash_selected))
+                            .child(change_glow(item.action, if item.rolled_back { 0.35 } else { 1.0 }))
+                            .child(
+                                change_icon(item.action, px(15.))
+                                    .opacity(if item.rolled_back { 0.35 } else { 1.0 }),
                             )
-                        } else {
-                            el.hover(|s| s.bg(p.wash_hover))
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .w(px(36.))
-                                        .flex()
-                                        .justify_center()
-                                        .child(check_box(
-                                            if checked { CheckState::On } else { CheckState::Off },
-                                            None,
-                                        )),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.history_selected.remove(&key) {
-                                        this.history_selected.insert(key.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                        }
-                    })
-            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(if item.rolled_back { p.text_subtle } else { p.text })
+                                    .when(item.rolled_back, |el| el.line_through())
+                                    .child(item.title.clone()),
+                            )
+                            .map(|el| {
+                                if item.rolled_back {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(36.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(metal(icon::ROLLBACK, px(13.)).opacity(0.45)),
+                                    )
+                                } else {
+                                    el.hover(|s| s.bg(p.wash_hover))
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(36.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(check_box(
+                                                    if checked { CheckState::On } else { CheckState::Off },
+                                                    None,
+                                                )),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.history_selected.remove(&key) {
+                                                this.history_selected.insert(key.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                }
+                            })
+                    })),
+            )
     }
 }

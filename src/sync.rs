@@ -162,8 +162,10 @@ fn record_sync_history(
 /// 1. Checks process guards (Steam running, RimWorld & RimSort closed).
 /// 2. Reads `About.xml` for every Removal *before* unsubscribing so we know its `packageId`.
 /// 3. Runs removals, installations, and updates simultaneously in one `sync_batch`.
-/// 4. Offloads folder deletions to a background pool and flushes `ModsConfig.xml`
-///    + `history.json` once per poll tick for crash-safe checkpoints.
+/// 4. Flushes `ModsConfig.xml` + `history.json` once per poll tick for crash-safe
+///    checkpoints, then cleans up any leftover unsubscribed folders after the
+///    Steamworks session closes so Steam's active download/delta-chunk jobs never
+///    lose files mid-run.
 pub fn execute_sync<F>(
     paths: &ResolvedPaths,
     dirs: &AppDirs,
@@ -295,143 +297,138 @@ where
         }
     };
 
-    std::thread::scope(|scope| {
-        let del_tx = spawn_scoped_pool(scope, remove_batch.len(), |dir: PathBuf| {
-            if dir.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        });
-
-        let spec = SyncBatchSpec {
-            removals: &remove_batch,
-            installs: &add_batch,
-            updates: &update_batch,
-            workshop_content_dir: Some(&paths.workshop_content_dir),
-            uninstall_timeout: Duration::from_secs(45),
-            install_timeout: Duration::from_secs(180),
-            update_timeout: Duration::from_secs(120),
-        };
-        session.sync_batch(
-            &spec,
-            |batch_frac, label| {
-                let frac = (0.05 + batch_frac * 0.88).clamp(0.05, 0.93);
-                on_progress(SyncProgress { fraction: frac, label });
-            },
-            |ev| match ev {
-                SyncBatchEvent::RemovalDone(wid, res) => {
-                    removals_remaining = removals_remaining.saturating_sub(1);
-                    let Some(item) = remove_by_wid.get(&wid) else {
-                        return;
-                    };
-                    match res {
-                        Ok(()) => {
-                            removed_wids.insert(wid);
-                            let _ = del_tx.send(paths.workshop_content_dir.join(wid.to_string()));
-                            let pkg = removal_pkg_ids.get(&wid).cloned();
-                            if let Some(pkg_id) = &pkg
-                                && !shared_pkg_ids.contains(pkg_id)
-                                && mods_cfg.remove_package(pkg_id).unwrap_or(false)
-                            {
-                                mods_cfg_dirty = true;
-                            }
-                            let (hist_item, dirty) = record_sync_history(
-                                &mut history,
-                                is_rollback,
-                                &run_block_id,
-                                item,
-                                pkg,
-                                ChangeKind::Remove,
-                            );
-                            history_dirty |= dirty;
-                            succeeded_history.push(hist_item);
+    let mut dirs_to_cleanup: Vec<PathBuf> = Vec::new();
+    let spec = SyncBatchSpec {
+        removals: &remove_batch,
+        installs: &add_batch,
+        updates: &update_batch,
+        workshop_content_dir: Some(&paths.workshop_content_dir),
+        uninstall_timeout: Duration::from_secs(45),
+        install_timeout: Duration::from_secs(180),
+        update_timeout: Duration::from_secs(120),
+    };
+    session.sync_batch(
+        &spec,
+        |batch_frac, label| {
+            let frac = (0.05 + batch_frac * 0.88).clamp(0.05, 0.93);
+            on_progress(SyncProgress { fraction: frac, label });
+        },
+        |ev| match ev {
+            SyncBatchEvent::RemovalDone(wid, res) => {
+                removals_remaining = removals_remaining.saturating_sub(1);
+                let Some(item) = remove_by_wid.get(&wid) else {
+                    return;
+                };
+                match res {
+                    Ok(()) => {
+                        removed_wids.insert(wid);
+                        // Defer filesystem cleanup until after Steam finishes all
+                        // downloads in this session; deleting an unsubscribed folder
+                        // mid-batch can cause Steam's delta chunk reader to fail
+                        // (File Not Found) and trigger a full workshop validation.
+                        dirs_to_cleanup.push(paths.workshop_content_dir.join(wid.to_string()));
+                        let pkg = removal_pkg_ids.get(&wid).cloned();
+                        if let Some(pkg_id) = &pkg
+                            && !shared_pkg_ids.contains(pkg_id)
+                            && mods_cfg.remove_package(pkg_id).unwrap_or(false)
+                        {
+                            mods_cfg_dirty = true;
                         }
-                        Err(e) => {
-                            failed.insert(wid, e.to_string());
-                        }
-                    }
-                    if removals_remaining == 0 {
-                        apply_activations(
-                            &mut order_ctx,
-                            &mut deferred_activations,
-                            &mut mods_cfg,
-                            &mut mods_cfg_dirty,
-                            &removed_wids,
+                        let (hist_item, dirty) = record_sync_history(
+                            &mut history,
+                            is_rollback,
+                            &run_block_id,
+                            item,
+                            pkg,
+                            ChangeKind::Remove,
                         );
+                        history_dirty |= dirty;
+                        succeeded_history.push(hist_item);
+                    }
+                    Err(e) => {
+                        failed.insert(wid, e.to_string());
                     }
                 }
-                SyncBatchEvent::InstallDone(wid, res) => {
-                    let Some(item) = add_by_wid.get(&wid) else {
-                        return;
-                    };
-                    match res {
-                        Ok(()) => {
-                            let mod_dir = paths.workshop_content_dir.join(wid.to_string());
-                            let parsed = parse_mod_folder_for_version(
-                                &mod_dir,
-                                ModSource::Workshop,
-                                Some(wid),
-                                target_ver.as_deref(),
-                            );
-                            let pkg = parsed.as_ref().map(|p| p.package_id.clone());
-                            if item.activate_on_add
-                                && let Some(info) = &parsed
-                            {
-                                deferred_activations.push(info.order_hints());
-                                if removals_remaining == 0 {
-                                    apply_activations(
-                                        &mut order_ctx,
-                                        &mut deferred_activations,
-                                        &mut mods_cfg,
-                                        &mut mods_cfg_dirty,
-                                        &removed_wids,
-                                    );
-                                }
+                if removals_remaining == 0 {
+                    apply_activations(
+                        &mut order_ctx,
+                        &mut deferred_activations,
+                        &mut mods_cfg,
+                        &mut mods_cfg_dirty,
+                        &removed_wids,
+                    );
+                }
+            }
+            SyncBatchEvent::InstallDone(wid, res) => {
+                let Some(item) = add_by_wid.get(&wid) else {
+                    return;
+                };
+                match res {
+                    Ok(()) => {
+                        let mod_dir = paths.workshop_content_dir.join(wid.to_string());
+                        let parsed = parse_mod_folder_for_version(
+                            &mod_dir,
+                            ModSource::Workshop,
+                            Some(wid),
+                            target_ver.as_deref(),
+                        );
+                        let pkg = parsed.as_ref().map(|p| p.package_id.clone());
+                        if item.activate_on_add
+                            && let Some(info) = &parsed
+                        {
+                            deferred_activations.push(info.order_hints());
+                            if removals_remaining == 0 {
+                                apply_activations(
+                                    &mut order_ctx,
+                                    &mut deferred_activations,
+                                    &mut mods_cfg,
+                                    &mut mods_cfg_dirty,
+                                    &removed_wids,
+                                );
                             }
-                            let (hist_item, dirty) = record_sync_history(
-                                &mut history,
-                                is_rollback,
-                                &run_block_id,
-                                item,
-                                pkg,
-                                ChangeKind::Add,
-                            );
-                            history_dirty |= dirty;
-                            succeeded_history.push(hist_item);
                         }
-                        Err(e) => {
-                            failed.insert(wid, e.to_string());
-                        }
+                        let (hist_item, dirty) = record_sync_history(
+                            &mut history,
+                            is_rollback,
+                            &run_block_id,
+                            item,
+                            pkg,
+                            ChangeKind::Add,
+                        );
+                        history_dirty |= dirty;
+                        succeeded_history.push(hist_item);
+                    }
+                    Err(e) => {
+                        failed.insert(wid, e.to_string());
                     }
                 }
-                SyncBatchEvent::UpdateDone(wid, res) => {
-                    let title = update_titles
-                        .get(&wid)
-                        .cloned()
-                        .unwrap_or_else(|| wid.to_string());
-                    match res {
-                        Ok(true) => updated_mods.push((wid, title)),
-                        Ok(false) => already_current_updates.push(wid),
-                        Err(e) => failed_updates.push((wid, title, format!("{e:#}"))),
-                    }
+            }
+            SyncBatchEvent::UpdateDone(wid, res) => {
+                let title = update_titles
+                    .get(&wid)
+                    .cloned()
+                    .unwrap_or_else(|| wid.to_string());
+                match res {
+                    Ok(true) => updated_mods.push((wid, title)),
+                    Ok(false) => already_current_updates.push(wid),
+                    Err(e) => failed_updates.push((wid, title, format!("{e:#}"))),
                 }
-                SyncBatchEvent::TickFlush => {
-                    if fatal_io_error.is_none()
-                        && let Err(e) = flush_pending_state(
-                            &mut mods_cfg,
-                            &history,
-                            &mut mods_cfg_dirty,
-                            &mut history_dirty,
-                            &mut backup_path,
-                        )
-                    {
-                        fatal_io_error = Some(e);
-                    }
+            }
+            SyncBatchEvent::TickFlush => {
+                if fatal_io_error.is_none()
+                    && let Err(e) = flush_pending_state(
+                        &mut mods_cfg,
+                        &history,
+                        &mut mods_cfg_dirty,
+                        &mut history_dirty,
+                        &mut backup_path,
+                    )
+                {
+                    fatal_io_error = Some(e);
                 }
-            },
-        );
-
-        drop(del_tx);
-    });
+            }
+        },
+    );
 
     // Apply any activations still buffered and perform a guaranteed final flush.
     apply_activations(
@@ -462,6 +459,20 @@ where
         label: "Flushing Steam callbacks…".into(),
     });
     drop(session);
+
+    if !dirs_to_cleanup.is_empty() {
+        std::thread::scope(|scope| {
+            let del_tx = spawn_scoped_pool(scope, dirs_to_cleanup.len(), |dir: PathBuf| {
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            });
+            for dir in dirs_to_cleanup {
+                let _ = del_tx.send(dir);
+            }
+            drop(del_tx);
+        });
+    }
 
     on_progress(SyncProgress {
         fraction: 1.0,

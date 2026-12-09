@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Fixed
+- Applying multiple additions no longer times out queued downloads when Steam spends longer than three minutes downloading or validating an earlier mod, no longer preempts an active Steam download with repeated high-priority retrigger calls, waits briefly after Steam initialization so Steam's initial subscription-list sync cannot revert or collide with early subscribe/unsubscribe calls, and defers cleaning up leftover unsubscribed mod folders until after the Steam session finishes so Steam's delta chunk reader never hits missing files mid-download.
+- **Recent Additions/Removals** (the rollback panel) no longer squishes or clips update blocks and their mod lists, and now gives blocks, headers, rows, and the footer proper padding and spacing while scrolling cleanly through all items.
+
 ## 1.10 - 2026-12-07
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.10-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.10-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

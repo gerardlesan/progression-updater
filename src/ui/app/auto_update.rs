@@ -7,7 +7,7 @@ use super::workers::WorkerEvent;
 use super::{ApplyState, ProgressionApp};
 use crate::autoload_mod;
 use crate::mod_updates::{self, UpdateOutcome};
-use crate::process_guard::{RuntimeGuardStatus, launch_rimworld};
+use crate::process_guard::{RuntimeGuardStatus, launch_rimworld, start_steam_silently};
 use crate::sync::SyncProgress;
 use crate::ui::state::Tone;
 use gpui_kit::*;
@@ -23,6 +23,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 const HELPER_EXIT_GRACE: Duration = Duration::from_millis(1500);
 /// Reuse a recent clean update check on Launch if Steam hasn't touched `appworkshop_*.acf`.
 const CLEAN_CHECK_TTL: Duration = Duration::from_secs(45);
+/// A launch whose game never shows up within this long failed in Steam or in a
+/// launch-options wrapper, and the user hears about it.
+const LAUNCH_WATCH: Duration = Duration::from_secs(90);
+/// A launch queued behind a Steam that never came up is dropped after this, so
+/// a much later Steam start never opens the game by surprise.
+const STEAM_START_WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchTarget {
@@ -50,6 +56,10 @@ pub(crate) struct AutoUpdate {
     confirmed_current: HashMap<u64, i64>,
     /// Timestamp + `appworkshop_*.acf` mtime of the last clean update check.
     last_clean_check: Option<(Instant, Option<SystemTime>)>,
+    /// When a launch was queued behind a Steam this app started.
+    waiting_for_steam_since: Option<Instant>,
+    /// When the last launch was handed to Steam, until RimWorld shows up.
+    launched_at: Option<Instant>,
 }
 
 impl AutoUpdate {
@@ -61,6 +71,8 @@ impl AutoUpdate {
             steam_ready_at: steam_running.then(Instant::now),
             confirmed_current: HashMap::new(),
             last_clean_check: None,
+            waiting_for_steam_since: None,
+            launched_at: None,
         }
     }
 
@@ -112,6 +124,9 @@ impl AutoUpdate {
 impl ProgressionApp {
     /// Called by the guard poller whenever the process status changes.
     pub(super) fn on_guard_change(&mut self, old: &RuntimeGuardStatus) {
+        if self.guard_status.rimworld_running {
+            self.auto_update.launched_at = None;
+        }
         if self.guard_status.steam_running && !old.steam_running {
             self.auto_update.steam_ready_at = Some(Instant::now() + STEAM_SETTLE);
             if self.config.auto_update_mods && self.auto_update.pending.is_none() {
@@ -134,6 +149,22 @@ impl ProgressionApp {
 
     /// Starts a queued update once Steam is ready and nothing else is running.
     pub(super) fn maybe_start_auto_update(&mut self, cx: &mut Context<Self>) {
+        self.check_launch_watch(cx);
+        if let Some(since) = self.auto_update.waiting_for_steam_since
+            && !self.guard_status.steam_running
+            && since.elapsed() > STEAM_START_WAIT
+        {
+            self.auto_update.waiting_for_steam_since = None;
+            if matches!(self.auto_update.pending, Some(UpdateTrigger::Launch(_))) {
+                self.auto_update.pending = None;
+            }
+            self.show_toast_and_wake(
+                "Steam did not start, so RimWorld was not launched",
+                Tone::Error,
+                false,
+                cx,
+            );
+        }
         if self.auto_update.pending.is_none() {
             return;
         }
@@ -150,7 +181,23 @@ impl ProgressionApp {
             return;
         }
         if let Some(trigger) = self.auto_update.pending.take() {
+            self.auto_update.waiting_for_steam_since = None;
             self.spawn_mod_update(trigger, cx);
+        }
+    }
+
+    /// Warns once when a launch never turned into a running RimWorld.
+    fn check_launch_watch(&mut self, cx: &mut Context<Self>) {
+        if let Some(at) = self.auto_update.launched_at
+            && at.elapsed() > LAUNCH_WATCH
+        {
+            self.auto_update.launched_at = None;
+            self.show_toast_and_wake(
+                "RimWorld did not start. Check its Steam launch options; Steam's console log says why",
+                Tone::Error,
+                false,
+                cx,
+            );
         }
     }
 
@@ -161,8 +208,27 @@ impl ProgressionApp {
             cx.notify();
             return;
         }
+        if self.auto_update.waiting_for_steam_since.is_some() {
+            return;
+        }
+        if self.config.auto_update_mods && !self.guard_status.steam_running {
+            // Bring Steam up in the tray, update mods through it, then launch.
+            if let Err(e) = start_steam_silently(&self.paths.steam_bin) {
+                self.show_toast_and_wake(format!("Could not start Steam: {e}"), Tone::Error, false, cx);
+                return;
+            }
+            self.auto_update.waiting_for_steam_since = Some(Instant::now());
+            self.auto_update.pending = Some(UpdateTrigger::Launch(target));
+            self.show_toast_and_wake(
+                "Starting Steam; mods update before RimWorld launches",
+                Tone::Info,
+                false,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let update_first = self.config.auto_update_mods
-            && self.guard_status.steam_running
             && !self.auto_update.has_fresh_clean_check(&self.paths);
         if update_first {
             self.auto_update.pending = None;
@@ -306,13 +372,14 @@ impl ProgressionApp {
         } else {
             autoload_mod::clear_launch_save(&self.paths);
         }
-        if let Err(e) = launch_rimworld(&self.paths.steam_bin) {
+        if let Err(e) = launch_rimworld(&self.paths.steam_bin, self.guard_status.steam_running) {
             if matches!(target, LaunchTarget::Save(_)) {
                 autoload_mod::clear_launch_save(&self.paths);
             }
             self.show_toast_and_wake(format!("Could not launch RimWorld: {e}"), Tone::Error, false, cx);
             return;
         }
+        self.auto_update.launched_at = Some(Instant::now());
         let mut text = match &target {
             LaunchTarget::MainMenu => "Launching RimWorld through Steam".to_string(),
             LaunchTarget::Save(name) => format!("Launching RimWorld into {name}"),

@@ -158,18 +158,36 @@ const OPENER: &str = "xdg-open";
 #[cfg(windows)]
 const OPENER: &str = "explorer";
 
-pub fn launch_rimworld(steam_bin: &str) -> Result<()> {
+/// Launches RimWorld through Steam. A Steam that is not running yet starts with
+/// `-silent`, straight to the tray, instead of opening its main window.
+pub fn launch_rimworld(steam_bin: &str, steam_running: bool) -> Result<()> {
     let uri = format!("steam://rungameid/{RIMWORLD_APP_ID}");
+    let mut args = steam_args(steam_running);
+    args.push(uri.clone());
+    run_steam(steam_bin, &args)
+        .with_context(|| format!("failed launching RimWorld via `{steam_bin} {}`", args.join(" ")))
+}
+
+/// Starts Steam in the tray, without its main window.
+pub fn start_steam_silently(steam_bin: &str) -> Result<()> {
+    run_steam(steam_bin, &steam_args(false))
+        .with_context(|| format!("failed starting Steam via `{steam_bin} -silent`"))
+}
+
+fn steam_args(steam_running: bool) -> Vec<String> {
+    if steam_running { Vec::new() } else { vec!["-silent".into()] }
+}
+
+fn run_steam(steam_bin: &str, args: &[String]) -> std::io::Result<()> {
     hidden_command(steam_bin)
-        .arg(&uri)
+        .args(args)
         .env_remove("SteamAppId")
         .env_remove("SteamGameId")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("failed launching RimWorld via `{steam_bin} {uri}`"))?;
-    Ok(())
+        .map(drop)
 }
 
 pub fn open_steam_uri(steam_bin: &str, uri: &str) -> Result<()> {
@@ -227,4 +245,15 @@ pub fn open_local_folder(path: &std::path::Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("failed opening folder `{}` via {OPENER}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_steam_starts_silently() {
+        assert_eq!(steam_args(false), vec!["-silent".to_string()]);
+        assert!(steam_args(true).is_empty(), "a running Steam takes the URI as is");
+    }
 }

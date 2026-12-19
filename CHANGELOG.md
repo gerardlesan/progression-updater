@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Changed
+- **Launch RimWorld** starts a closed Steam silently in the tray instead of opening its window, and with automatic mod updates on it updates the mods through Steam first, then opens the game.
+
+### Fixed
+- A launch that never turns into a running RimWorld (a broken launch-options wrapper, say) now shows an error after 90 seconds instead of silently doing nothing.
+
 ## 1.11 - 2026-12-09
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.11-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.11-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

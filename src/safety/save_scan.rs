@@ -29,6 +29,11 @@ pub struct SaveScanOutput {
     pub meta_mod_ids: HashSet<String>,
     /// Counts of matched `defName` hits inside `<game>`.
     pub def_hits: HashMap<String, usize>,
+    /// The part of `def_hits` that sits inside a `<components>` block
+    /// (game, world or map components) as anything but a `<def>` element:
+    /// other mods' bookkeeping, such as a trade-price table keyed by every
+    /// tradeable `ThingDef`, rather than a thing, pawn or hediff in the world.
+    pub component_def_hits: HashMap<String, usize>,
     /// Counts of matched `Class="..."` hits inside `<game>`.
     pub class_hits: HashMap<String, usize>,
 }
@@ -146,10 +151,20 @@ pub fn scan_save_bytes(
     let game = &bytes[game_start..];
     let len = game.len();
     let mut i = 0usize;
+    // Depth of open `<components>` elements around the cursor.
+    let mut components_depth = 0usize;
 
     while i < len {
         let b = game[i];
-        if b == b'>' {
+        if b == b'<' {
+            let rest = &game[i + 1..];
+            if rest.starts_with(b"components>") {
+                components_depth += 1;
+            } else if rest.starts_with(b"/components>") {
+                components_depth = components_depth.saturating_sub(1);
+            }
+            i += 1;
+        } else if b == b'>' {
             // Fast path for `>defName<`: skip whitespace/newlines immediately.
             let start = i + 1;
             if max_def_len > 0 && start < len {
@@ -166,6 +181,9 @@ pub fn scan_save_bytes(
                             && let Ok(s) = std::str::from_utf8(token)
                         {
                             *out.def_hits.entry(s.to_string()).or_insert(0) += 1;
+                            if components_depth > 0 && open_tag_name(&game[..i]) != b"def" {
+                                *out.component_def_hits.entry(s.to_string()).or_insert(0) += 1;
+                            }
                         }
                         i = j + 1;
                         continue;
@@ -209,6 +227,9 @@ pub fn scan_save_bytes(
                         && let Ok(s) = std::str::from_utf8(token)
                     {
                         *out.def_hits.entry(s.to_string()).or_insert(0) += 1;
+                        if components_depth > 0 {
+                            *out.component_def_hits.entry(s.to_string()).or_insert(0) += 1;
+                        }
                     }
                     i = j + 1;
                     continue;
@@ -221,6 +242,20 @@ pub fn scan_save_bytes(
     }
 
     out
+}
+
+/// Name of the element whose start tag ends `before` (which ends just before
+/// its closing `>`), e.g. `def` for `...<def`.
+fn open_tag_name(before: &[u8]) -> &[u8] {
+    let Some(lt) = before.iter().rposition(|&c| c == b'<') else {
+        return b"";
+    };
+    let tag = &before[lt + 1..];
+    let end = tag
+        .iter()
+        .position(|c| c.is_ascii_whitespace() || *c == b'/')
+        .unwrap_or(tag.len());
+    &tag[..end]
 }
 
 fn extract_meta_mod_ids(meta: &[u8]) -> HashSet<String> {
@@ -308,6 +343,43 @@ mod tests {
         assert_eq!(out.def_hits.get("HaulingUrgent"), Some(&1));
         assert_eq!(out.def_hits.get("UnusedDef"), None);
         assert_eq!(out.class_hits.get("AllowTool.Settings.WorldSettings"), Some(&1));
+    }
+
+    #[test]
+    fn tells_component_tables_from_things_in_the_world() {
+        let rws = br#"<savegame><meta><modIds><li>drilled.head</li></modIds></meta>
+  <game>
+    <components>
+      <li Class="VanillaTradingExpanded.TradingManager">
+        <priceModifiers><keys><li>Cathouse_A</li></keys></priceModifiers>
+        <priceHistoryRecorders><values><li><thingDef>Cathouse_A</thingDef></li></values></priceHistoryRecorders>
+        <storedThings><li Class="Building"><def>Doghouse_A</def></li></storedThings>
+      </li>
+      <components />
+    </components>
+    <maps><li>
+      <components><li Class="SomeMap.Component"><wanted>Doghouse_A</wanted></li></components>
+      <things><thing Class="Building"><def>Doghouse_A</def></thing></things>
+    </li></maps>
+  </game>
+</savegame>"#;
+        let defs: HashSet<String> = ["Cathouse_A", "Doghouse_A"].into_iter().map(String::from).collect();
+        let out = scan_save_bytes("T.rws", rws, &defs, &HashSet::new());
+        assert_eq!(out.def_hits.get("Cathouse_A"), Some(&2));
+        assert_eq!(out.component_def_hits.get("Cathouse_A"), Some(&2));
+        // One deep-saved inside a component, one on the map: both real; the
+        // map component's `<wanted>` entry is bookkeeping.
+        assert_eq!(out.def_hits.get("Doghouse_A"), Some(&3));
+        assert_eq!(out.component_def_hits.get("Doghouse_A"), Some(&1));
+    }
+
+    #[test]
+    #[ignore = "reads a local save: PU_SAVE=<path.rws> PU_DEFS=a,b cargo test -- --ignored"]
+    fn scan_local_save() {
+        let path = std::env::var("PU_SAVE").unwrap();
+        let defs: HashSet<String> = std::env::var("PU_DEFS").unwrap().split(',').map(String::from).collect();
+        let out = scan_save_file(Path::new(&path), &defs, &HashSet::new()).unwrap();
+        eprintln!("all: {:?}\nin components: {:?}", out.def_hits, out.component_def_hits);
     }
 
     #[test]

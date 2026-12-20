@@ -9,6 +9,7 @@ All notable user-facing changes to Progression Updater are documented here.
 
 ### Fixed
 - A launch that never turns into a running RimWorld (a broken launch-options wrapper, say) now shows an error after 90 seconds instead of silently doing nothing.
+- A mod whose items only show up in another mod's records in your save (Vanilla Trading Expanded's price tables list every tradeable item) is no longer rated Unsafe for "active entities"; only things that actually exist in the world count.
 
 ## 1.11 - 2026-12-09
 

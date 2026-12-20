@@ -865,6 +865,7 @@ fn score_candidate(
             let mut structural_hits: Vec<(String, usize)> = Vec::new();
             let mut persistent_hits: Vec<(String, usize)> = Vec::new();
             let mut transient_hits: Vec<(String, usize)> = Vec::new();
+            let mut bookkeeping_hits: Vec<(String, usize)> = Vec::new();
             let mut entity_class_hits: Vec<(String, usize)> = Vec::new();
             let mut onetime_class_hits: Vec<(String, usize)> = Vec::new();
 
@@ -874,7 +875,17 @@ fn score_candidate(
                 {
                     match risk {
                         DefRisk::Structural => structural_hits.push((def_name.clone(), cnt)),
-                        DefRisk::Persistent => persistent_hits.push((def_name.clone(), cnt)),
+                        DefRisk::Persistent => {
+                            // Other mods' component tables (trade prices and the
+                            // like) name defs without anything existing in the world.
+                            let in_components =
+                                save.component_def_hits.get(def_name).copied().unwrap_or(0);
+                            if cnt > in_components {
+                                persistent_hits.push((def_name.clone(), cnt - in_components));
+                            } else {
+                                bookkeeping_hits.push((def_name.clone(), cnt));
+                            }
+                        }
                         DefRisk::Transient => transient_hits.push((def_name.clone(), cnt)),
                         DefRisk::NeverSaved => {}
                     }
@@ -898,6 +909,7 @@ fn score_candidate(
             structural_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             persistent_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             transient_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            bookkeeping_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             entity_class_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             onetime_class_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -953,6 +965,16 @@ fn score_candidate(
                         "One-time load warning in {} (auto-cleaned on re-save): {}",
                         save.save_name,
                         format_hit_sample(&onetime_class_hits, 3)
+                    ),
+                });
+            }
+            if !bookkeeping_hits.is_empty() {
+                evidence.push(EvidenceItem {
+                    tone: EvidenceTone::Note,
+                    text: format!(
+                        "Only named in other mods' records in {} (e.g. trade price tables; one load error, then dropped): {}",
+                        save.save_name,
+                        format_hit_sample(&bookkeeping_hits, 3)
                     ),
                 });
             }
@@ -1015,7 +1037,7 @@ fn score_candidate(
                 raise(
                     SafetyTier::LikelySafe,
                     format!(
-                        "defines saveable content/classes, though 0 references were found in {}",
+                        "defines saveable content/classes, though none of it exists in the world of {}",
                         save.save_name
                     ),
                 );
@@ -1037,7 +1059,7 @@ fn score_candidate(
                 evidence.push(EvidenceItem {
                     tone: EvidenceTone::Note,
                     text: format!(
-                        "Defines {}, but 0 references found in {}",
+                        "Defines {}, but none of it exists in the world of {}",
                         parts.join(" and "),
                         save.save_name
                     ),

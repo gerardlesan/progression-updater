@@ -2,7 +2,9 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.12 - 2026-12-20
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.12-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.12-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Changed
 - The **Apply** button's progress bar (Apply, Rollback, Delete permanently and automatic mod updates) and the loading bar now show real progress: big downloads count for more than small ones, the bar keeps moving smoothly while Steam works instead of jumping and freezing, it never runs ahead of what is under way or goes backwards, and it only reaches 100% once the job is done. Estimates improve as the app learns how long each step takes on your PC.
@@ -16,6 +18,8 @@ All notable user-facing changes to Progression Updater are documented here.
 - A mod that ships its own copy of a shared library such as Harmony no longer looks required by every mod using that library.
 - Compatibility content that only loads alongside a mod no longer makes that mod look required by the mod carrying it.
 - Ratings now catch what they missed: ideoligion icons in use; floors, natural stone, ore, biomes, roofs and deep-drill resources in use (read from the save's compressed map and world grids); Humanoid Alien Races races; buildings and other things saved under a mod's own subclasses; mods whose defs inherit from or use another mod's defs and code without declaring it; and mods that add parts to existing bodies.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.11...v1.12
 
 ## 1.11 - 2026-12-09
 

@@ -16,7 +16,7 @@ use crate::diff::{DiffSnapshot, ModPreviewData};
 use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
-use crate::safety::{SafetyReport, SaveFileInfo, StayingAssemblyCache};
+use crate::safety::{SafetyReport, SaveFileInfo, ActiveIndex};
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
 use crate::steam_web::SteamWebClient;
 use crate::progress::Progress;
@@ -203,7 +203,8 @@ pub struct ProgressionApp {
     pub(crate) safety_reports: HashMap<u64, Arc<SafetyReport>>,
     pub(crate) safety_saves: Vec<SaveFileInfo>,
     pub(crate) safety_scanned_save: Option<String>,
-    pub(crate) safety_asm_cache: Option<StayingAssemblyCache>,
+    /// What active mods provide and require, reused while they and their files are unchanged.
+    pub(crate) safety_index: Option<std::sync::Arc<ActiveIndex>>,
     pub(crate) safety_scanning: bool,
     pub(crate) safety_generation: u64,
     pub(crate) save_picker_pos: Option<Point<Pixels>>,
@@ -380,7 +381,7 @@ impl ProgressionApp {
             safety_reports: HashMap::new(),
             safety_saves: Vec::new(),
             safety_scanned_save: None,
-            safety_asm_cache: None,
+            safety_index: None,
             safety_scanning: false,
             safety_generation: 0,
             save_picker_pos: None,

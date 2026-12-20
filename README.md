@@ -39,14 +39,14 @@ A mod counts as outdated when Steam's own records or the Steam Workshop say a ne
 
 ## Is it safe to remove mid-save?
 
-Each pending removal is checked against the save you're playing. Pick a `.rws` file in the toolbar, or choose **Static only** if you're starting a new colony. The check looks at which active mods depend on it, its XML and code, what your save actually contains, and any notes from the mod author.
+Each pending removal is checked against the save you're playing. Pick a `.rws` file in the toolbar, or choose **Static only** if you're starting a new colony. The check looks at which active mods depend on it (declared, or built on its defs and code), what your save actually contains and where, and any notes from the mod author. Only what nothing else provides counts: a def that another active mod or the base game also ships stays loaded. Floors, stone, ore, biomes and roofs are read from the save's compressed map and world grids too.
 
 Every removal gets one of four ratings:
 
-- **Safe**: only Harmony patches or mod settings. Nothing in your save depends on it.
-- **Likely safe**: you may see a one-time cleanup or a few warnings on the first load.
-- **Risky**: your save references some of its defs, or it adds world or map components. Expect side effects.
-- **Unsafe**: another active mod needs it, or your save contains its items, buildings, hediffs or classes. Removing it will probably break the save.
+- **Safe**: nothing in your save depends on it and no active mod needs it. At most a one-time warning on the first load.
+- **Likely safe**: it could leave things in a save, but yours has none of them. At most your policies, stockpile filters or another mod's records name its items, and those entries are dropped on load.
+- **Risky**: your pawns would lose its traits, hediffs, genes or abilities, or only far-away world pawns and quests hold its things. Also when the save can't settle it, as for a mod that adds parts to existing bodies.
+- **Unsafe**: another active mod needs it, or your world contains its items, buildings, floors, biomes, races or pieces of an ideoligion. Removing it will probably break the save.
 
 The preview pane shows what each rating is based on.
 

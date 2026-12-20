@@ -8,6 +8,8 @@ description = "RimWorld Progression Steam Workshop modpack updater"
 [dependencies]
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "bdf3987dc049b4350616a61ff94f8905d7fed22a" }
 anyhow = "1"
+# Decodes the compressed map and world grids inside saves.
+base64 = "0.22"
 async-channel = "2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"

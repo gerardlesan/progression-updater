@@ -24,6 +24,8 @@ pub struct AssemblyHeaderInfo {
     pub hard_referenced_names: Vec<String>,
     /// External assembly names referenced only in method bodies / optional compat code.
     pub soft_referenced_names: Vec<String>,
+    /// Top-level types this DLL defines, spelled as saves spell them.
+    pub defined_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,36 @@ pub struct DllInspection {
     pub injects_vanilla_comps: bool,
     /// True if parsing failed (e.g. native DLL, corrupted, or obfuscated).
     pub unreadable: bool,
+    /// Every top-level, non-compiler-generated, non-config type, named the way
+    /// RimWorld writes it into a save's `Class="..."` attribute
+    /// (`scribe_class_name`). A save naming one of them holds an object that
+    /// cannot load once the assembly is gone, whatever its base type.
+    pub scribe_types: Vec<String>,
+}
+
+/// Namespaces RimWorld drops when it writes a type into a save
+/// (`GenTypes.IgnoredNamespaceNames`).
+const IGNORED_SCRIBE_NAMESPACES: &[&str] = &[
+    "RimWorld",
+    "Verse",
+    "Verse.AI",
+    "Verse.Sound",
+    "Verse.Grammar",
+    "RimWorld.Planet",
+    "RimWorld.BaseGen",
+    "RimWorld.QuestGen",
+    "RimWorld.SketchGen",
+    "Verse.AI.Group",
+];
+
+/// The name RimWorld writes for a type in `Class="..."`: the bare name for the
+/// ignored namespaces, `Namespace.Name` otherwise.
+pub fn scribe_class_name(ns: &str, name: &str) -> String {
+    if ns.is_empty() || IGNORED_SCRIBE_NAMESPACES.contains(&ns) {
+        name.to_string()
+    } else {
+        format!("{ns}.{name}")
+    }
 }
 
 /// Fast path for staying active mods: reads `Assembly`, `AssemblyRef`, `TypeRef`,
@@ -76,15 +108,21 @@ pub fn read_assembly_header(path: &Path) -> Option<AssemblyHeaderInfo> {
     let data = fs::read(path).ok()?;
     let cli = CliImage::parse(&data)?;
     let asm_refs = cli.read_assembly_refs();
+    let type_defs = cli.read_type_defs();
+    let defined_types: Vec<String> = type_defs
+        .iter()
+        .filter(|td| is_top_level_named(td))
+        .map(|td| scribe_class_name(&td.namespace, &td.name))
+        .collect();
     if asm_refs.is_empty() {
         return Some(AssemblyHeaderInfo {
             defined_name: cli.read_assembly_name(),
             hard_referenced_names: Vec::new(),
             soft_referenced_names: Vec::new(),
+            defined_types,
         });
     }
     let type_refs = cli.read_type_refs();
-    let type_defs = cli.read_type_defs();
     let iface_impls = cli.read_interface_impls();
 
     let mut hard_indices: HashSet<usize> = HashSet::new();
@@ -125,6 +163,7 @@ pub fn read_assembly_header(path: &Path) -> Option<AssemblyHeaderInfo> {
         defined_name: cli.read_assembly_name(),
         hard_referenced_names,
         soft_referenced_names,
+        defined_types,
     })
 }
 
@@ -181,7 +220,10 @@ pub fn inspect_dll_bytes(data: &[u8]) -> DllInspection {
             classify_type_def(row, &type_defs, &type_refs, &impl_map);
         kinds.push(kind);
 
-        let full_name = format_full_name(&td.namespace, &td.name);
+        let full_name = scribe_class_name(&td.namespace, &td.name);
+        if kind != TypeSafetyKind::ConfigOnly && is_top_level_named(td) {
+            out.scribe_types.push(full_name.clone());
+        }
         match kind {
             TypeSafetyKind::ConfigOnly => out.config_types += 1,
             TypeSafetyKind::OneTimeComponent => {
@@ -281,6 +323,13 @@ pub fn inspect_dll_bytes(data: &[u8]) -> DllInspection {
     out
 }
 
+/// A type a save could name: not compiler-generated (`<Module>`, closures)
+/// and not nested. Nested types (visibility 2..=7) are written `Outer+Inner`,
+/// which the flat `TypeDef` table cannot spell; they are rare in saves.
+fn is_top_level_named(td: &TypeDefRow) -> bool {
+    !td.name.starts_with('<') && td.flags & 0x7 < 2
+}
+
 fn format_full_name(ns: &str, name: &str) -> String {
     if ns.is_empty() {
         name.to_string()
@@ -351,84 +400,51 @@ fn classify_type_def(
     (TypeSafetyKind::RuntimeOnly, String::new())
 }
 
+/// What a type is, judged by the RimWorld base type it derives from. Saved
+/// object kinds are recognised by family, not exact name, because mods mostly
+/// derive from vanilla subclasses (`Building_Casket`, `Hediff_High`,
+/// `CompPowerTrader`, `Verb_LaunchProjectile`) rather than the roots.
 fn classify_base_name(raw_name: &str) -> Option<(TypeSafetyKind, String)> {
     // Strip generic arity suffix like `` `1 ``
     let name = raw_name.split('`').next().unwrap_or(raw_name);
+    let found = |kind| Some((kind, name.to_string()));
+    // Def-side and helper types are never written into a save.
+    if name.ends_with("Def")
+        || name.contains("Def_")
+        || name.starts_with("CompProperties")
+        || name.ends_with("Properties")
+        || name.ends_with("Extension")
+        || name.ends_with("Worker")
+        || name.ends_with("Utility")
+    {
+        return None;
+    }
     match name {
         "Mod" | "ModSettings" | "ModBase" | "ModSettingsHolder" => {
-            Some((TypeSafetyKind::ConfigOnly, name.to_string()))
+            return found(TypeSafetyKind::ConfigOnly);
         }
         "MapComponent" | "GameComponent" | "WorldComponent" => {
-            Some((TypeSafetyKind::OneTimeComponent, name.to_string()))
+            return found(TypeSafetyKind::OneTimeComponent);
         }
-        // Entity-level saveable RimWorld types
-        "ThingComp"
-        | "CompUseEffect"
-        | "CompUsable"
-        | "CompAbilityEffect"
-        | "CompTargetEffect"
-        | "CompProperties" // Wait: CompProperties is Def-side, NOT saved in .rws! Keep out of EntitySaveable!
-            if name != "CompProperties" =>
-        {
-            Some((TypeSafetyKind::EntitySaveable, name.to_string()))
-        }
-        "HediffComp"
-        | "WorldObjectComp"
-        | "AbilityComp"
-        | "Thing"
-        | "ThingWithComps"
-        | "Building"
-        | "Building_WorkTable"
-        | "Building_Turret"
-        | "Building_TurretGun"
-        | "Building_Bed"
-        | "Building_Door"
-        | "Building_Storage"
-        | "Building_PlantGrower"
-        | "Building_PowerSwitch"
-        | "Plant"
-        | "Pawn"
-        | "Apparel"
-        | "Projectile"
-        | "Filth"
-        | "Corpse"
-        | "Hediff"
-        | "HediffWithComps"
-        | "Hediff_AddedPart"
-        | "Hediff_Implant"
-        | "Hediff_Injury"
-        | "WorldObject"
-        | "MapParent"
-        | "Settlement"
-        | "Site"
-        | "Caravan"
-        | "QuestPart"
-        | "QuestPartActivable"
-        | "LordJob"
-        | "LordToil"
-        | "Gene"
-        | "Gene_Resource"
-        | "Precept"
-        | "Precept_Role"
-        | "Precept_Ritual"
-        | "Precept_Building"
-        | "Precept_Relic"
-        | "RitualObligation"
-        | "Ability"
-        | "Need"
-        | "Need_Seeker"
-        | "Thought_Memory"
-        | "Thought_MemorySocial"
-        | "Bill"
-        | "Bill_Production"
-        | "Zone"
-        | "Area"
-        | "Faction"
-        | "GameCondition"
-        | "Skyfaller"
-        | "Verb_Shoot" => Some((TypeSafetyKind::EntitySaveable, name.to_string())),
-        _ => None,
+        _ => {}
     }
+    // Objects saved in lists whose declared type RimWorld cannot fall back to
+    // when the class is gone (abstract `Thing`, `WorldObject`, `Precept`, …):
+    // the object is lost, not rebuilt. Hediffs, genes, abilities and needs do
+    // fall back to their vanilla base and are left to the save evidence.
+    // `Family_Variant` names derive from `Family`; `Pawn` is matched whole,
+    // since `Pawn_*` are the pawn's trackers (`Pawn_Thinker`), not pawns.
+    const UNREBUILDABLE_FAMILIES: &[&str] = &[
+        "Thing", "ThingWithComps", "Building", "Plant", "Apparel", "Projectile", "Bullet",
+        "Filth", "Corpse", "Skyfaller", "WorldObject", "MapParent", "Settlement", "Site",
+        "Caravan", "Precept", "QuestPart", "LordJob", "Lord", "Zone", "Area", "Bill",
+        "Faction",
+    ];
+    let family_root = name.split('_').next().unwrap_or(name);
+    if name == "Pawn" || UNREBUILDABLE_FAMILIES.contains(&family_root) {
+        return found(TypeSafetyKind::EntitySaveable);
+    }
+    None
 }
 
 fn resolve_typedef_or_ref(
@@ -469,6 +485,7 @@ struct TypeRefRow {
 }
 
 struct TypeDefRow {
+    flags: u32,
     name: String,
     namespace: String,
     extends_coded: u32,
@@ -723,6 +740,7 @@ impl<'a> CliImage<'a> {
         for i in 0..count {
             let row = &rows[i * row_sz..(i + 1) * row_sz];
             // Flags(4) + TypeName(str) + TypeNamespace(str) + Extends(coded) + FieldList + MethodList
+            let flags = read_u32(row, 0).unwrap_or(0);
             let mut off = 4;
             let name_idx = self.read_idx(row, &mut off, self.string_idx_size) as usize;
             let ns_idx = self.read_idx(row, &mut off, self.string_idx_size) as usize;
@@ -730,6 +748,7 @@ impl<'a> CliImage<'a> {
             off += field_sz;
             let method_list = self.read_idx(row, &mut off, method_sz);
             out.push(TypeDefRow {
+                flags,
                 name: self.read_string(name_idx),
                 namespace: self.read_string(ns_idx),
                 extends_coded,
@@ -1056,4 +1075,38 @@ mod tests {
         let call_il = [0x00, 0x28, 0x42, 0x00, 0x00, 0x0A, 0x2A];
         assert!(il_calls_any_member_ref(&call_il, &targets));
     }
+
+    /// Flips random bytes of real assemblies and requires the reader never to
+    /// panic or hang on them.
+    #[test]
+    #[ignore = "mutates local DLLs: PU_DLLS=a.dll,b.dll cargo test --release mutated_real -- --ignored"]
+    fn mutated_real_assemblies_never_panic() {
+        let paths = std::env::var("PU_DLLS").unwrap();
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for path in paths.split(',') {
+            let original = fs::read(path).unwrap();
+            for round in 0..400 {
+                let mut bytes = original.clone();
+                for _ in 0..(1 + round % 16) {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    bytes[at] = next() as u8;
+                }
+                if round % 50 == 0 {
+                    bytes.truncate((next() % bytes.len() as u64) as usize);
+                }
+                let _ = inspect_dll_bytes(&bytes);
+                let tmp = std::env::temp_dir().join(format!("pu-fuzz-{}.dll", std::process::id()));
+                fs::write(&tmp, &bytes).unwrap();
+                let _ = read_assembly_header(&tmp);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
 }

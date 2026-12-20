@@ -1,45 +1,57 @@
-//! 4-Layer Removal Safety Evidence Engine for RimWorld mods.
+//! Removal Safety Evidence Engine for RimWorld mods.
 //!
-//! Evaluates removal candidates (Delta pending removals + still-active Hidden
-//! removals) using:
-//! 1. Reverse dependency graph (`About.xml` `modDependencies` + `.NET` `AssemblyRef`s
-//!    from staying active mods' DLLs).
-//! 2. Active-version static inspection (`LoadFolders.xml`, concrete XML `Defs/`,
-//!    XML `Patches/`, pure-Rust ECMA-335 `.NET` metadata & CIL `Scribe_*` scan).
-//! 3. Fast single-pass `.rws` save-file cross-referencing (enabled by default
-//!    against the newest save in `../Saves/*.rws`, with user save picker / static mode).
-//! 4. Author intent parsing (`About.xml` / Steam Workshop description safety floor).
+//! Rates what removing a mod from the current game would break, from four
+//! kinds of evidence:
+//! 1. **Dependents** — remaining mods that declare it (`About.xml`), inherit
+//!    from its assemblies, or build their defs on its parents and classes
+//!    ([`active::ActiveIndex`]).
+//! 2. **Static content** — its active defs, patches and assemblies, used when
+//!    no save is checked and to explain what a save hit means.
+//! 3. **The save** — every reference to a def or C# type only this mod
+//!    provides, weighed by where it sits ([`save_scan::Place`]).
+//! 4. **Author intent** — removal notes in `About.xml` or on the Workshop.
+//!
+//! Only what no remaining mod still provides counts: a def or assembly that a
+//! remaining mod (or Core) also ships stays loaded after the removal. Every
+//! question is asked for one scenario: all pending removals plus the
+//! candidate leave ([`active::Leaving`]).
 
+pub mod active;
 pub mod author_intent;
 pub mod dotnet;
 pub mod load_folders;
 pub mod save_scan;
+mod score;
 pub mod xml_inspect;
 
 pub use save_scan::{SaveFileInfo, discover_saves};
+pub use active::ActiveIndex;
 
 use crate::local_mods::{LocalModIndex, LocalModInfo, read_about_description};
 use crate::mods_config::ModsConfig;
 use crate::state_store::WorkshopItemMeta;
 use author_intent::{AuthorRemovalNote, detect_author_removal_note};
-use dotnet::{DllInspection, inspect_dll, read_assembly_header};
+use active::Leaving;
+use dotnet::{DllInspection, inspect_dll};
 use load_folders::resolve_active_load_folders;
 use save_scan::{SaveScanOutput, scan_save_file};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use xml_inspect::{DefRisk, XmlInspection, collect_active_dlls, inspect_active_folders};
+use xml_inspect::{DefRisk, XmlInspection, inspect_active_folders};
 
 /// Four-tier removal safety rating, ordered safest (0) to unsafest (3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SafetyTier {
     /// 1/4 dots — green. Clean removal (or at most a harmless one-time load warning).
     Safe = 0,
-    /// 2/4 dots — yellowish green. Unused content in the active save or minor vanilla patches.
+    /// 2/4 dots — yellowish green. Could leave things in a save, but this one holds none
+    /// of them (at most settings and records name them).
     LikelySafe = 1,
-    /// 3/4 dots — light orange. Unverified persistent state, Harmony Scribe hooks, or author warning.
+    /// 3/4 dots — light orange. Pawns lose traits/hediffs/abilities, off-map world pawns lose
+    /// items, staying defs lose entries, the save cannot settle it, or the author warns.
     Risky = 2,
-    /// 4/4 dots — metallic red. Active save entity references or staying mod dependencies.
+    /// 4/4 dots — metallic red. Things in the world would be lost, or remaining mods need it.
     Unsafe = 3,
 }
 
@@ -130,56 +142,57 @@ pub struct SafetyBatchResult {
     pub scanned_save: Option<String>,
 }
 
-/// Cached `.NET` assembly dependency graph across all staying active mods, so
-/// switching saves does not re-read 1,000+ DLL headers.
-#[derive(Debug, Clone, Default)]
-pub struct StayingAssemblyCache {
-    /// Fingerprint of `(active_mods, candidate_wids)` this cache was built for.
-    pub fingerprint: u64,
-    /// Lowercased assembly names provided by staying active mods (used to ignore vendored duplicates).
-    pub staying_provided: HashSet<String>,
-    /// Lowercased assembly name -> staying mod names inheriting types/interfaces from it (boot crash if missing).
-    pub staying_hard_refs: HashMap<String, Vec<String>>,
-    /// Lowercased assembly name -> staying mod names referencing it only inside method bodies (optional compat).
-    pub staying_soft_refs: HashMap<String, Vec<String>>,
-}
-
 /// Inputs for a single removal candidate to be analyzed.
 #[derive(Debug, Clone)]
 pub struct RemovalCandidate {
     pub workshop_id: u64,
     pub package_id: String,
-    pub mod_name: String,
     pub folder_path: PathBuf,
     /// True if this mod is a Delta pending removal (vs a Hidden removal the user plans to keep).
     pub is_pending_removal: bool,
     pub workshop_description: Option<String>,
 }
 
+/// A def a save can reference that only this candidate provides.
+#[derive(Debug, Clone, Copy)]
+struct SearchableDef {
+    risk: DefRisk,
+    /// A race or pawn kind: pawns of it cannot load without it.
+    is_race: bool,
+}
+
+/// Everything known about one candidate before its save is checked.
 struct CandidateStatic {
     cand: RemovalCandidate,
     xml: XmlInspection,
     dlls: Vec<DllInspection>,
     author_note: Option<AuthorRemovalNote>,
-    /// All concrete defNames + implicit defNames worth searching in `.rws` (`risk != NeverSaved`).
-    searchable_defs: HashMap<String, DefRisk>,
-    /// One-time component class names (`MapComponent` / `GameComponent` / `WorldComponent`).
+    /// Defs only this mod provides that a save can reference.
+    searchable_defs: HashMap<String, SearchableDef>,
+    /// Defs a remaining mod also provides, so they stay loaded.
+    shared_defs: Vec<String>,
+    /// Its game/map/world component types (one-time load warning when gone).
     onetime_classes: HashSet<String>,
-    /// Entity-level saveable class names (`ThingComp`, `HediffComp`, `Thing`, `IExposable`, ...).
+    /// Its types for objects RimWorld cannot rebuild without them (things,
+    /// world objects, precepts, …).
     entity_classes: HashSet<String>,
-    /// Lowercased assembly names defined by this candidate's DLLs.
-    defined_assemblies: Vec<(String, String)>, // (lower, original)
+    /// Its other types a save could name, which load as their vanilla base.
+    other_classes: HashSet<String>,
+    /// Lowercased and original names of the assemblies it ships.
+    defined_assemblies: Vec<(String, String)>,
 }
 
-/// Runs the full 4-layer safety analysis for `candidates`.
+/// Runs the full safety analysis for `candidates`. `index` is reused when it
+/// was built from the same active mods and files, and the index used is
+/// returned so the caller can keep it for the next run.
 pub fn analyze_removals(
     candidates: &[RemovalCandidate],
     mods_config: &ModsConfig,
     local_index: &LocalModIndex,
     saves_dir: &Path,
     save_selection: &SaveSelection,
-    asm_cache: Option<&StayingAssemblyCache>,
-) -> (SafetyBatchResult, StayingAssemblyCache) {
+    index: Option<Arc<ActiveIndex>>,
+) -> (SafetyBatchResult, Arc<ActiveIndex>) {
     let available_saves = discover_saves(saves_dir);
     let chosen_save: Option<&SaveFileInfo> = match save_selection {
         SaveSelection::StaticOnly => None,
@@ -197,7 +210,7 @@ pub fn analyze_removals(
         .filter(|c| c.is_pending_removal)
         .map(|c| c.workshop_id)
         .collect();
-    let mut duplicate_reports: HashMap<u64, Arc<SafetyReport>> = HashMap::new();
+    let mut reports: HashMap<u64, Arc<SafetyReport>> = HashMap::new();
     let candidates: Vec<RemovalCandidate> = candidates
         .iter()
         .filter(|c| {
@@ -208,7 +221,7 @@ pub fn analyze_removals(
             match kept {
                 Some(kept) => {
                     let report = duplicate_report(c.workshop_id, &kept.name, chosen_save);
-                    duplicate_reports.insert(c.workshop_id, Arc::new(report));
+                    reports.insert(c.workshop_id, Arc::new(report));
                     false
                 }
                 None => true,
@@ -216,105 +229,180 @@ pub fn analyze_removals(
         })
         .cloned()
         .collect();
-    let candidates = candidates.as_slice();
-
-    if candidates.is_empty() {
-        return (
-            SafetyBatchResult {
-                reports: duplicate_reports,
-                available_saves: available_saves.clone(),
-                scanned_save: chosen_save.map(|s| s.file_name.clone()),
-            },
-            asm_cache.cloned().unwrap_or_default(),
-        );
-    }
 
     let target_ver = mods_config.major_minor();
-    let active_pkg_set: HashSet<String> = mods_config
-        .active_mods
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let pending_removal_pkgs: HashSet<String> = candidates
+    let pending: HashSet<String> = candidates
         .iter()
         .filter(|c| c.is_pending_removal)
         .map(|c| c.package_id.to_ascii_lowercase())
         .collect();
+    let fingerprint = active_fingerprint(mods_config, local_index);
+    let index = match index {
+        Some(index) if index.fingerprint == fingerprint => index,
+        _ => Arc::new(ActiveIndex::build(fingerprint, mods_config, local_index, target_ver.as_deref())),
+    };
 
-    // Layer 1a: Reverse dependency map from About.xml (`modDependencies`) among active mods.
-    let mut about_rev_deps: HashMap<String, Vec<(String, String)>> = HashMap::new(); // dep_pkg -> [(dependent_pkg, dependent_name)]
+    if candidates.is_empty() {
+        let result = SafetyBatchResult {
+            reports,
+            available_saves: available_saves.clone(),
+            scanned_save: chosen_save.map(|s| s.file_name.clone()),
+        };
+        return (result, index);
+    }
+
+    let active_pkgs: HashSet<String> = mods_config
+        .active_mods
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let declared_dependents = declared_dependents(mods_config, local_index);
+    let statics = inspect_candidates_parallel(&candidates, target_ver.as_deref(), &active_pkgs, &index, &pending);
+
+    // One pass over the save for every candidate's defs and types.
+    let mut wanted_defs: HashSet<String> = HashSet::new();
+    let mut wanted_classes: HashSet<String> = HashSet::new();
+    for st in &statics {
+        wanted_defs.extend(st.searchable_defs.keys().cloned());
+        wanted_classes.extend(st.onetime_classes.iter().cloned());
+        wanted_classes.extend(st.entity_classes.iter().cloned());
+        wanted_classes.extend(st.other_classes.iter().cloned());
+    }
+    let save_scan: Option<SaveScanOutput> =
+        chosen_save.and_then(|s| scan_save_file(&s.path, &wanted_defs, &wanted_classes));
+    let scanned_save = save_scan.as_ref().map(|s| s.save_name.clone());
+    let grids = save_scan
+        .as_ref()
+        .map(|save| grid_sightings(&statics, &index, save))
+        .unwrap_or_default();
+
+    let context = score::Context {
+        declared_dependents: &declared_dependents,
+        pending: &pending,
+        index: &index,
+        save: save_scan.as_ref(),
+        grids: &grids,
+    };
+    for st in &statics {
+        reports.insert(st.cand.workshop_id, Arc::new(score::score_candidate(st, &context)));
+    }
+
+    let result = SafetyBatchResult {
+        reports,
+        available_saves,
+        scanned_save,
+    };
+    (result, index)
+}
+
+/// What a save's grids show about one grid-stored def.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridSighting {
+    /// Its short hash fills this many cells.
+    Cells(usize),
+    /// Its hash depends on how RimWorld broke a tie with another def, and a
+    /// hash it could hold is in use: the grid cannot say whose cells they are.
+    Ambiguous,
+}
+
+/// Short hashes as RimWorld assigns them within one def family
+/// (`ShortHashGiver`): defs in defName order each take their natural hash or,
+/// when that is taken (or 0, which means "empty"), the next free one.
+struct ShortHashes {
+    assigned: HashMap<String, u16>,
+    /// How many defs of the family share each natural hash.
+    natural_count: HashMap<u16, usize>,
+}
+
+impl ShortHashes {
+    fn assign(names: &HashSet<String>) -> Self {
+        let mut sorted: Vec<&String> = names.iter().collect();
+        // RimWorld sorts with .NET's culture-aware comparer; ordinal order can
+        // differ only between tied names, which `sighting` treats as ambiguous.
+        sorted.sort();
+        let mut taken: HashSet<u16> = HashSet::new();
+        let mut assigned = HashMap::new();
+        let mut natural_count: HashMap<u16, usize> = HashMap::new();
+        for name in sorted {
+            let natural = save_scan::short_hash(name);
+            *natural_count.entry(natural).or_insert(0) += 1;
+            let mut hash = natural;
+            while hash == 0 || taken.contains(&hash) {
+                hash = hash.wrapping_add(1);
+            }
+            taken.insert(hash);
+            assigned.insert(name.clone(), hash);
+        }
+        ShortHashes { assigned, natural_count }
+    }
+
+    /// What `cells` say about `name`: certain when it kept its own, unshared
+    /// natural hash; otherwise ambiguous if any hash from its natural one to
+    /// its assigned one is in use.
+    fn sighting(&self, name: &str, cells: &HashMap<u16, usize>) -> Option<GridSighting> {
+        let natural = save_scan::short_hash(name);
+        let assigned = *self.assigned.get(name)?;
+        let tied = self.natural_count.get(&natural).copied().unwrap_or(0) > 1;
+        if assigned == natural && !tied {
+            return cells.get(&natural).map(|&n| GridSighting::Cells(n));
+        }
+        let mut hash = natural;
+        loop {
+            if hash != 0 && cells.contains_key(&hash) {
+                return Some(GridSighting::Ambiguous);
+            }
+            if hash == assigned {
+                return None;
+            }
+            hash = hash.wrapping_add(1);
+        }
+    }
+}
+
+/// Grid evidence for every grid-stored def the candidates would take away,
+/// against every def of its family loaded now: the set RimWorld hashed when
+/// the save was written.
+fn grid_sightings(statics: &[CandidateStatic], index: &ActiveIndex, save: &SaveScanOutput) -> HashMap<String, GridSighting> {
+    let mut hashes: HashMap<&str, ShortHashes> = HashMap::new();
+    let mut out = HashMap::new();
+    for d in statics.iter().flat_map(|st| &st.xml.defs) {
+        let compressed = (xml_inspect::def_family(&d.def_type) == "ThingDef" && index.save_compressible(d))
+            .then_some(save_scan::Grid::CompressedThings);
+        for grid in d.grids.iter().chain(compressed.as_ref()) {
+            let Some(cells) = save.grid_cells.get(grid) else { continue };
+            let family = grid.def_family();
+            let hashes = hashes.entry(family).or_insert_with(|| {
+                let empty = HashSet::new();
+                ShortHashes::assign(index.grid_family_defs.get(family).unwrap_or(&empty))
+            });
+            let Some(sighting) = hashes.sighting(&d.def_name, cells) else { continue };
+            // A def in several grids (rock and deep resource) adds up; any
+            // ambiguity makes the whole sighting ambiguous.
+            let merged = match (out.get(&d.def_name), sighting) {
+                (Some(GridSighting::Cells(a)), GridSighting::Cells(b)) => GridSighting::Cells(a + b),
+                (Some(GridSighting::Ambiguous), _) | (_, GridSighting::Ambiguous) => GridSighting::Ambiguous,
+                (None, s) => s,
+            };
+            out.insert(d.def_name.clone(), merged);
+        }
+    }
+    out
+}
+
+/// `packageId` -> active mods declaring it in `modDependencies` (lowercased
+/// package, name).
+fn declared_dependents(mods_config: &ModsConfig, local_index: &LocalModIndex) -> HashMap<String, Vec<(String, String)>> {
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for pkg in &mods_config.active_mods {
         if let Some(info) = local_index.by_package_id.get(pkg) {
             for dep in &info.dependencies {
-                about_rev_deps
-                    .entry(dep.package_id.to_ascii_lowercase())
+                out.entry(dep.package_id.to_ascii_lowercase())
                     .or_default()
                     .push((info.package_id.to_ascii_lowercase(), info.name.clone()));
             }
         }
     }
-
-    // Layer 1b: Build or reuse `.NET` AssemblyRef graph across staying active mods.
-    let fingerprint = compute_staying_fingerprint(mods_config, &pending_removal_pkgs);
-    let next_asm_cache = match asm_cache {
-        Some(c) if c.fingerprint == fingerprint => c.clone(),
-        _ => build_staying_assembly_cache(
-            fingerprint,
-            mods_config,
-            local_index,
-            &pending_removal_pkgs,
-            target_ver.as_deref(),
-            &active_pkg_set,
-        ),
-    };
-
-    // Layer 2 & 4: Static inspection of all removal candidates (parallel across cores).
-    let static_results: Vec<CandidateStatic> = inspect_candidates_parallel(
-        candidates,
-        target_ver.as_deref(),
-        &active_pkg_set,
-    );
-
-    // Layer 3: Single-pass save scan across all candidates combined.
-    let mut wanted_defs: HashSet<String> = HashSet::new();
-    let mut wanted_classes: HashSet<String> = HashSet::new();
-    for st in &static_results {
-        for def_name in st.searchable_defs.keys() {
-            wanted_defs.insert(def_name.clone());
-        }
-        for cls in &st.onetime_classes {
-            wanted_classes.insert(cls.clone());
-        }
-        for cls in &st.entity_classes {
-            wanted_classes.insert(cls.clone());
-        }
-    }
-
-    let save_scan: Option<SaveScanOutput> = chosen_save
-        .and_then(|s| scan_save_file(&s.path, &wanted_defs, &wanted_classes));
-    let scanned_save = save_scan.as_ref().map(|s| s.save_name.clone());
-
-    // Combine all 4 layers into one SafetyReport per candidate.
-    let mut reports = duplicate_reports;
-    for st in &static_results {
-        let report = score_candidate(
-            st,
-            &about_rev_deps,
-            &pending_removal_pkgs,
-            &next_asm_cache,
-            save_scan.as_ref(),
-        );
-        reports.insert(st.cand.workshop_id, Arc::new(report));
-    }
-
-    (
-        SafetyBatchResult {
-            reports,
-            available_saves,
-            scanned_save,
-        },
-        next_asm_cache,
-    )
+    out
 }
 
 fn duplicate_report(
@@ -395,7 +483,6 @@ fn candidate_from_local(
     RemovalCandidate {
         workshop_id: wid,
         package_id: local.package_id.clone(),
-        mod_name: local.name.clone(),
         folder_path: local.folder_path.clone(),
         is_pending_removal,
         workshop_description,
@@ -406,47 +493,42 @@ fn inspect_candidates_parallel(
     candidates: &[RemovalCandidate],
     target_version: Option<&str>,
     active_packages: &HashSet<String>,
+    index: &ActiveIndex,
+    pending: &HashSet<String>,
 ) -> Vec<CandidateStatic> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 6)
-        .min(candidates.len().max(1));
-    if workers <= 1 || candidates.len() <= 2 {
-        return candidates
-            .iter()
-            .map(|c| inspect_one_candidate(c, target_version, active_packages))
-            .collect();
-    }
-    let chunk_size = candidates.len().div_ceil(workers);
-    let mut results = Vec::with_capacity(candidates.len());
+        .clamp(1, 6);
+    let chunk_size = candidates.len().div_ceil(workers).max(1);
     std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in candidates.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|c| inspect_one_candidate(c, target_version, active_packages))
-                    .collect::<Vec<_>>()
-            }));
-        }
-        for h in handles {
-            if let Ok(part) = h.join() {
-                results.extend(part);
-            }
-        }
-    });
-    results
+        let handles: Vec<_> = candidates
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|c| inspect_one_candidate(c, target_version, active_packages, index, pending))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+    })
 }
 
 fn inspect_one_candidate(
     cand: &RemovalCandidate,
     target_version: Option<&str>,
     active_packages: &HashSet<String>,
+    index: &ActiveIndex,
+    pending: &HashSet<String>,
 ) -> CandidateStatic {
     let folders = resolve_active_load_folders(&cand.folder_path, target_version, active_packages);
-    let xml = inspect_active_folders(&folders);
-    let dlls: Vec<DllInspection> = xml.dll_paths.iter().map(|p| inspect_dll(p)).collect();
+    let xml = inspect_active_folders(&folders, active_packages);
+    let dlls: Vec<DllInspection> = xml.dlls.iter().map(|d| inspect_dll(&d.value)).collect();
+    let me = cand.package_id.to_ascii_lowercase();
+    let leaving = Leaving { pending, candidate: &me };
 
     let about_desc = read_about_description(&cand.folder_path);
     let author_note = detect_author_removal_note(
@@ -454,34 +536,28 @@ fn inspect_one_candidate(
         (!about_desc.trim().is_empty()).then_some(about_desc.as_str()),
     );
 
-    let mut searchable_defs: HashMap<String, DefRisk> = HashMap::new();
-    for d in &xml.defs {
-        if d.risk != DefRisk::NeverSaved && d.def_name.len() >= 3 {
-            searchable_defs
-                .entry(d.def_name.clone())
-                .and_modify(|r| {
-                    if d.risk > *r {
-                        *r = d.risk;
-                    }
-                })
-                .or_insert(d.risk);
+    // Defs the removal would take away, keeping each name's worst risk.
+    let mut searchable_defs: HashMap<String, SearchableDef> = HashMap::new();
+    let mut shared_defs: HashSet<String> = HashSet::new();
+    let explicit = xml.defs.iter().map(|d| (xml_inspect::def_family(&d.def_type), &d.def_name, d.risk, d.is_race));
+    let implicit = xml.implicit_defs.iter().map(|d| ("ThingDef", &d.def_name, d.risk, false));
+    for (family, name, risk, is_race) in explicit.chain(implicit) {
+        // Very short names match unrelated text too often to be evidence.
+        if risk == DefRisk::NeverSaved || name.len() < 3 {
+            continue;
         }
-    }
-    for (name, risk) in &xml.implicit_def_names {
-        if name.len() >= 3 {
-            searchable_defs
-                .entry(name.clone())
-                .and_modify(|r| {
-                    if *risk > *r {
-                        *r = *risk;
-                    }
-                })
-                .or_insert(*risk);
+        if ActiveIndex::still_provided(&index.defs, &xml_inspect::def_key(family, name), &leaving) {
+            shared_defs.insert(name.clone());
+            continue;
         }
+        let entry = searchable_defs.entry(name.clone()).or_insert(SearchableDef { risk, is_race });
+        entry.risk = entry.risk.max(risk);
+        entry.is_race |= is_race;
     }
 
     let mut onetime_classes = HashSet::new();
     let mut entity_classes = HashSet::new();
+    let mut other_classes = HashSet::new();
     let mut defined_assemblies = Vec::new();
     let mut seen_asm = HashSet::new();
     for dll in &dlls {
@@ -491,902 +567,44 @@ fn inspect_one_candidate(
                 defined_assemblies.push((lower, asm.clone()));
             }
         }
-        for c in &dll.one_time_components {
-            onetime_classes.insert(c.full_name.clone());
-        }
-        for c in &dll.entity_saveables {
-            entity_classes.insert(c.full_name.clone());
-        }
+        let exclusive = |t: &&String| !ActiveIndex::still_provided(&index.types, t, &leaving);
+        onetime_classes.extend(dll.one_time_components.iter().map(|c| &c.full_name).filter(exclusive).cloned());
+        entity_classes.extend(dll.entity_saveables.iter().map(|c| &c.full_name).filter(exclusive).cloned());
+        other_classes.extend(dll.scribe_types.iter().filter(exclusive).cloned());
     }
+    other_classes.retain(|t| !onetime_classes.contains(t) && !entity_classes.contains(t));
 
+    let mut shared_defs: Vec<String> = shared_defs.into_iter().collect();
+    shared_defs.sort();
     CandidateStatic {
         cand: cand.clone(),
         xml,
         dlls,
         author_note,
         searchable_defs,
+        shared_defs,
         onetime_classes,
         entity_classes,
+        other_classes,
         defined_assemblies,
     }
 }
 
-fn build_staying_assembly_cache(
-    fingerprint: u64,
-    mods_config: &ModsConfig,
-    local_index: &LocalModIndex,
-    pending_removal_pkgs: &HashSet<String>,
-    target_version: Option<&str>,
-    active_packages: &HashSet<String>,
-) -> StayingAssemblyCache {
-    // Collect active staying mods (everything in ModsConfig except pending Delta removals).
-    let staying_mods: Vec<&LocalModInfo> = mods_config
-        .active_mods
-        .iter()
-        .filter(|pkg| !pending_removal_pkgs.contains(&pkg.to_ascii_lowercase()))
-        .filter_map(|pkg| local_index.by_package_id.get(pkg).map(Arc::as_ref))
-        .collect();
-
-    if staying_mods.is_empty() {
-        return StayingAssemblyCache {
-            fingerprint,
-            ..Default::default()
-        };
-    }
-
-    // Evaluate staying mods' LoadFolders.xml WITHOUT pending_removal_pkgs so conditional
-    // `IfModActive="RemovedMod"` compat folders are not falsely treated as hard dependencies.
-    let staying_active_pkgs: HashSet<String> = active_packages
-        .iter()
-        .filter(|p| !pending_removal_pkgs.contains(*p))
-        .cloned()
-        .collect();
-
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8)
-        .min(staying_mods.len().max(1));
-    let chunk_size = staying_mods.len().div_ceil(workers);
-
-    let mut staying_provided: HashSet<String> = HashSet::new();
-    let mut staying_hard_refs: HashMap<String, Vec<String>> = HashMap::new();
-    let mut staying_soft_refs: HashMap<String, Vec<String>> = HashMap::new();
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let staying_pkgs_ref = &staying_active_pkgs;
-        for chunk in staying_mods.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut local_provided = Vec::new();
-                let mut local_hard: Vec<(String, String)> = Vec::new();
-                let mut local_soft: Vec<(String, String)> = Vec::new();
-                for info in chunk {
-                    let folders = resolve_active_load_folders(
-                        &info.folder_path,
-                        target_version,
-                        staying_pkgs_ref,
-                    );
-                    let dlls = collect_active_dlls(&folders);
-                    if dlls.is_empty() {
-                        continue;
-                    }
-                    let mut own_defined: HashSet<String> = HashSet::new();
-                    let mut mod_hard: HashSet<String> = HashSet::new();
-                    let mut mod_soft: HashSet<String> = HashSet::new();
-                    for dll in dlls {
-                        if let Some(hdr) = read_assembly_header(&dll) {
-                            if let Some(def) = hdr.defined_name {
-                                let lower = def.to_ascii_lowercase();
-                                own_defined.insert(lower.clone());
-                                local_provided.push(lower);
-                            }
-                            for r in hdr.hard_referenced_names {
-                                let lower = r.to_ascii_lowercase();
-                                if !is_system_or_runtime_assembly(&lower) {
-                                    mod_hard.insert(lower);
-                                }
-                            }
-                            for r in hdr.soft_referenced_names {
-                                let lower = r.to_ascii_lowercase();
-                                if !is_system_or_runtime_assembly(&lower) {
-                                    mod_soft.insert(lower);
-                                }
-                            }
-                        }
-                    }
-                    for r in &mod_hard {
-                        if !own_defined.contains(r) {
-                            local_hard.push((r.clone(), info.name.clone()));
-                        }
-                    }
-                    for r in &mod_soft {
-                        if !own_defined.contains(r) && !mod_hard.contains(r) {
-                            local_soft.push((r.clone(), info.name.clone()));
-                        }
-                    }
-                }
-                (local_provided, local_hard, local_soft)
-            }));
-        }
-        for h in handles {
-            if let Ok((prov, hard, soft)) = h.join() {
-                for p in prov {
-                    staying_provided.insert(p);
-                }
-                for (r, mod_name) in hard {
-                    staying_hard_refs.entry(r).or_default().push(mod_name);
-                }
-                for (r, mod_name) in soft {
-                    staying_soft_refs.entry(r).or_default().push(mod_name);
-                }
-            }
-        }
-    });
-
-    for list in staying_hard_refs.values_mut() {
-        list.sort();
-        list.dedup();
-    }
-    for list in staying_soft_refs.values_mut() {
-        list.sort();
-        list.dedup();
-    }
-
-    StayingAssemblyCache {
-        fingerprint,
-        staying_provided,
-        staying_hard_refs,
-        staying_soft_refs,
-    }
-}
-
-fn is_system_or_runtime_assembly(lower: &str) -> bool {
-    matches!(
-        lower,
-        "mscorlib"
-            | "netstandard"
-            | "system"
-            | "assembly-csharp"
-            | "assembly-csharp-firstpass"
-            | "unityengine"
-            | "unity.textmeshpro"
-            | "microsoft.csharp"
-    ) || lower.starts_with("system.")
-        || lower.starts_with("unityengine.")
-        || lower.starts_with("unity.")
-        || lower.starts_with("mono.")
-        || lower.starts_with("microsoft.")
-}
-
-fn compute_staying_fingerprint(
-    mods_config: &ModsConfig,
-    pending_removal_pkgs: &HashSet<String>,
-) -> u64 {
+/// Identifies the active mods and their files: the index is rebuilt when a
+/// mod is enabled, disabled or updated on disk.
+fn active_fingerprint(mods_config: &ModsConfig, local_index: &LocalModIndex) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     mods_config.version.hash(&mut hasher);
-    mods_config.active_mods.len().hash(&mut hasher);
     for pkg in &mods_config.active_mods {
-        let lower = pkg.to_ascii_lowercase();
-        if !pending_removal_pkgs.contains(&lower) {
-            lower.hash(&mut hasher);
+        pkg.to_ascii_lowercase().hash(&mut hasher);
+        if let Some(info) = local_index.by_package_id.get(pkg) {
+            info.folder_path.hash(&mut hasher);
+            info.disk_time_updated.hash(&mut hasher);
+            info.disk_size.hash(&mut hasher);
         }
     }
     hasher.finish()
-}
-
-fn score_candidate(
-    st: &CandidateStatic,
-    about_rev_deps: &HashMap<String, Vec<(String, String)>>,
-    pending_removal_pkgs: &HashSet<String>,
-    asm_cache: &StayingAssemblyCache,
-    save_scan: Option<&SaveScanOutput>,
-) -> SafetyReport {
-    let pkg_lower = st.cand.package_id.to_ascii_lowercase();
-    let mut evidence: Vec<EvidenceItem> = Vec::new();
-    let mut tier = SafetyTier::Safe;
-    // Tracks the exact deciding reason(s) that pushed `tier` to its final level.
-    let mut tier_reasons: Vec<String> = Vec::new();
-
-    let mut raise = |next: SafetyTier, reason: String| {
-        if next > tier {
-            tier = next;
-            tier_reasons.clear();
-            tier_reasons.push(reason);
-        } else if next == tier && next != SafetyTier::Safe && !tier_reasons.contains(&reason) {
-            tier_reasons.push(reason);
-        }
-    };
-
-    // ─── Layer 1: Staying Dependents (About.xml + .NET AssemblyRef) ───
-    let mut staying_about_deps: Vec<String> = Vec::new();
-    let mut also_removing_deps: Vec<String> = Vec::new();
-    if let Some(list) = about_rev_deps.get(&pkg_lower) {
-        for (dep_pkg, dep_name) in list {
-            if dep_pkg == &pkg_lower {
-                continue;
-            }
-            if pending_removal_pkgs.contains(dep_pkg) {
-                also_removing_deps.push(dep_name.clone());
-            } else {
-                staying_about_deps.push(dep_name.clone());
-            }
-        }
-    }
-    staying_about_deps.sort();
-    staying_about_deps.dedup();
-    also_removing_deps.sort();
-    also_removing_deps.dedup();
-
-    if !staying_about_deps.is_empty() {
-        raise(
-            SafetyTier::Unsafe,
-            "required by staying active mod(s)".into(),
-        );
-        evidence.push(EvidenceItem {
-            tone: EvidenceTone::Danger,
-            text: format!(
-                "Required by staying active mod(s): {}",
-                format_name_sample(&staying_about_deps, 3)
-            ),
-        });
-    }
-
-    // Check undocumented `.NET` AssemblyRef dependencies from staying active mods:
-    // - Hard refs (TypeDef.Extends / InterfaceImpl) cause boot-time ReflectionTypeLoadException -> Unsafe.
-    // - Soft refs (method-body only) are typically guarded optional compat patches -> informational Note.
-    let mut hard_code_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut soft_code_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (asm_lower, asm_orig) in &st.defined_assemblies {
-        if is_system_or_runtime_assembly(asm_lower) {
-            continue;
-        }
-        if st.cand.is_pending_removal && asm_cache.staying_provided.contains(asm_lower) {
-            continue;
-        }
-        if let Some(ref_mods) = asm_cache.staying_hard_refs.get(asm_lower) {
-            let filtered: Vec<String> = ref_mods
-                .iter()
-                .filter(|m| {
-                    *m != &st.cand.mod_name && !staying_about_deps.iter().any(|a| a == *m)
-                })
-                .cloned()
-                .collect();
-            if !filtered.is_empty() {
-                hard_code_deps.insert(asm_orig.clone(), filtered);
-            }
-        }
-        if let Some(ref_mods) = asm_cache.staying_soft_refs.get(asm_lower) {
-            let filtered: Vec<String> = ref_mods
-                .iter()
-                .filter(|m| {
-                    *m != &st.cand.mod_name && !staying_about_deps.iter().any(|a| a == *m)
-                })
-                .cloned()
-                .collect();
-            if !filtered.is_empty() {
-                soft_code_deps.insert(asm_orig.clone(), filtered);
-            }
-        }
-    }
-    if !hard_code_deps.is_empty() {
-        raise(
-            SafetyTier::Unsafe,
-            "staying mod DLL(s) inherit types from this mod".into(),
-        );
-        for (asm, mods) in hard_code_deps.iter().take(2) {
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Danger,
-                text: format!(
-                    "Undocumented DLL dependency: {} inherits types from {asm}.dll",
-                    format_name_sample(mods, 3)
-                ),
-            });
-        }
-    }
-    if !soft_code_deps.is_empty() {
-        for (asm, mods) in soft_code_deps.iter().take(2) {
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Note,
-                text: format!(
-                    "Soft DLL compat reference: {} references {asm}.dll",
-                    format_name_sample(mods, 3)
-                ),
-            });
-        }
-    }
-
-    if !also_removing_deps.is_empty() {
-        raise(
-            SafetyTier::LikelySafe,
-            "dependent mod(s) are also pending removal and should be removed together".into(),
-        );
-        evidence.push(EvidenceItem {
-            tone: EvidenceTone::Note,
-            text: format!(
-                "Dependent mod(s) also pending removal (remove together): {}",
-                format_name_sample(&also_removing_deps, 3)
-            ),
-        });
-    }
-
-    // ─── Layer 2: Static Def / Patch / DLL Summary ───
-    let structural_defs: Vec<_> = st
-        .xml
-        .defs
-        .iter()
-        .filter(|d| d.risk == DefRisk::Structural)
-        .collect();
-    let persistent_defs: Vec<_> = st
-        .xml
-        .defs
-        .iter()
-        .filter(|d| d.risk == DefRisk::Persistent)
-        .collect();
-    let transient_defs: Vec<_> = st
-        .xml
-        .defs
-        .iter()
-        .filter(|d| d.risk == DefRisk::Transient)
-        .collect();
-    let onetime_comps: Vec<&str> = st
-        .dlls
-        .iter()
-        .flat_map(|d| d.one_time_components.iter().map(|c| c.full_name.as_str()))
-        .collect();
-    let entity_saveables: Vec<&str> = st
-        .dlls
-        .iter()
-        .flat_map(|d| d.entity_saveables.iter().map(|c| c.full_name.as_str()))
-        .collect();
-    let sneaky_scribe: Vec<&str> = st
-        .dlls
-        .iter()
-        .flat_map(|d| d.sneaky_scribe_methods.iter().map(String::as_str))
-        .collect();
-    let injects_vanilla_comps =
-        st.xml.vanilla_comp_patch_ops > 0 || st.dlls.iter().any(|d| d.injects_vanilla_comps);
-    let custom_structural_patches = st.xml.custom_structural_patch_ops > 0;
-    let unreadable_dlls = st.dlls.iter().filter(|d| d.unreadable).count();
-
-    // ─── Layer 3: Save-File Cross-Reference ───
-    let checked_save = save_scan.map(|s| s.save_name.clone());
-    let in_save = save_scan.map(|s| save_contains_package(&s.meta_mod_ids, &pkg_lower));
-
-    if let Some(save) = save_scan {
-        if in_save == Some(false) {
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Good,
-                text: format!("Not present in {} (0 save impact)", save.save_name),
-            });
-        } else {
-            // Collect exact hits in `<game>` for this mod.
-            let mut structural_hits: Vec<(String, usize)> = Vec::new();
-            let mut persistent_hits: Vec<(String, usize)> = Vec::new();
-            let mut transient_hits: Vec<(String, usize)> = Vec::new();
-            let mut bookkeeping_hits: Vec<(String, usize)> = Vec::new();
-            let mut entity_class_hits: Vec<(String, usize)> = Vec::new();
-            let mut onetime_class_hits: Vec<(String, usize)> = Vec::new();
-
-            for (def_name, risk) in &st.searchable_defs {
-                if let Some(&cnt) = save.def_hits.get(def_name)
-                    && cnt > 0
-                {
-                    match risk {
-                        DefRisk::Structural => structural_hits.push((def_name.clone(), cnt)),
-                        DefRisk::Persistent => {
-                            // Other mods' component tables (trade prices and the
-                            // like) name defs without anything existing in the world.
-                            let in_components =
-                                save.component_def_hits.get(def_name).copied().unwrap_or(0);
-                            if cnt > in_components {
-                                persistent_hits.push((def_name.clone(), cnt - in_components));
-                            } else {
-                                bookkeeping_hits.push((def_name.clone(), cnt));
-                            }
-                        }
-                        DefRisk::Transient => transient_hits.push((def_name.clone(), cnt)),
-                        DefRisk::NeverSaved => {}
-                    }
-                }
-            }
-            for cls in &st.entity_classes {
-                if let Some(&cnt) = save.class_hits.get(cls)
-                    && cnt > 0
-                {
-                    entity_class_hits.push((cls.clone(), cnt));
-                }
-            }
-            for cls in &st.onetime_classes {
-                if let Some(&cnt) = save.class_hits.get(cls)
-                    && cnt > 0
-                {
-                    onetime_class_hits.push((cls.clone(), cnt));
-                }
-            }
-
-            structural_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            persistent_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            transient_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            bookkeeping_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            entity_class_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            onetime_class_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-            if !structural_hits.is_empty() {
-                raise(
-                    SafetyTier::Unsafe,
-                    format!("structural Def references exist in {}", save.save_name),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Danger,
-                    text: format!(
-                        "Structural references in {}: {}",
-                        save.save_name,
-                        format_hit_sample(&structural_hits, 4)
-                    ),
-                });
-            }
-            if !persistent_hits.is_empty() {
-                raise(
-                    SafetyTier::Unsafe,
-                    format!("active entities from this mod exist in {}", save.save_name),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Danger,
-                    text: format!(
-                        "Active entities in {}: {}",
-                        save.save_name,
-                        format_hit_sample(&persistent_hits, 4)
-                    ),
-                });
-            }
-            if !entity_class_hits.is_empty() {
-                raise(
-                    SafetyTier::Unsafe,
-                    format!("saved C# entity classes exist in {}", save.save_name),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Danger,
-                    text: format!(
-                        "Saved C# entity classes in {}: {}",
-                        save.save_name,
-                        format_hit_sample(&entity_class_hits, 3)
-                    ),
-                });
-            }
-
-            // One-time load warnings (MapComponent/GameComponent/WorldComponent + Transient Defs)
-            // are treated as Safe per user preference, while still reported transparently.
-            if !onetime_class_hits.is_empty() {
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Note,
-                    text: format!(
-                        "One-time load warning in {} (auto-cleaned on re-save): {}",
-                        save.save_name,
-                        format_hit_sample(&onetime_class_hits, 3)
-                    ),
-                });
-            }
-            if !bookkeeping_hits.is_empty() {
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Note,
-                    text: format!(
-                        "Only named in other mods' records in {} (e.g. trade price tables; one load error, then dropped): {}",
-                        save.save_name,
-                        format_hit_sample(&bookkeeping_hits, 3)
-                    ),
-                });
-            }
-            if !transient_hits.is_empty() {
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Note,
-                    text: format!(
-                        "Transient references in {} (auto-cleaned on re-save): {}",
-                        save.save_name,
-                        format_hit_sample(&transient_hits, 3)
-                    ),
-                });
-            }
-
-            // Evaluate unhit static signals when the mod IS present in the save.
-            if !sneaky_scribe.is_empty() {
-                raise(
-                    SafetyTier::Risky,
-                    "custom Harmony Scribe_* save hooks can write opaque save fields".into(),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Warn,
-                    text: format!(
-                        "Custom Harmony Scribe_* save hook(s): {}",
-                        format_str_sample(&sneaky_scribe, 2)
-                    ),
-                });
-            }
-            if !structural_defs.is_empty() && structural_hits.is_empty() {
-                raise(
-                    SafetyTier::Risky,
-                    "defines structural world/anatomy/ideology Defs that may hold indirect references".into(),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Warn,
-                    text: format!(
-                        "Defines {} structural Def(s) ({}); 0 direct hits in {}, indirect world refs possible",
-                        structural_defs.len(),
-                        format_def_types(&structural_defs),
-                        save.save_name
-                    ),
-                });
-            }
-            if custom_structural_patches {
-                raise(
-                    SafetyTier::Risky,
-                    "XML patches inject custom components or structural fields into existing Defs".into(),
-                );
-                for note in &st.xml.structural_patch_notes {
-                    evidence.push(EvidenceItem {
-                        tone: EvidenceTone::Warn,
-                        text: note.clone(),
-                    });
-                }
-            }
-            if (!persistent_defs.is_empty() || !entity_saveables.is_empty())
-                && persistent_hits.is_empty()
-                && entity_class_hits.is_empty()
-            {
-                raise(
-                    SafetyTier::LikelySafe,
-                    format!(
-                        "defines saveable content/classes, though none of it exists in the world of {}",
-                        save.save_name
-                    ),
-                );
-                let mut parts = Vec::new();
-                if !persistent_defs.is_empty() {
-                    parts.push(format!(
-                        "{} persistent Def(s) ({})",
-                        persistent_defs.len(),
-                        format_def_types(&persistent_defs)
-                    ));
-                }
-                if !entity_saveables.is_empty() {
-                    parts.push(format!(
-                        "{} entity class(es) ({})",
-                        entity_saveables.len(),
-                        format_str_sample(&entity_saveables, 2)
-                    ));
-                }
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Note,
-                    text: format!(
-                        "Defines {}, but none of it exists in the world of {}",
-                        parts.join(" and "),
-                        save.save_name
-                    ),
-                });
-            }
-            if injects_vanilla_comps {
-                raise(
-                    SafetyTier::LikelySafe,
-                    "injects vanilla RimWorld component(s) onto existing Defs (no custom save classes)".into(),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Note,
-                    text: "Injects vanilla RimWorld component(s) onto existing Defs; no custom saveable classes".into(),
-                });
-            }
-            if unreadable_dlls > 0 {
-                raise(
-                    SafetyTier::Risky,
-                    "contains an assembly that could not be parsed statically".into(),
-                );
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Warn,
-                    text: format!(
-                        "{unreadable_dlls} assembly file(s) could not be parsed statically"
-                    ),
-                });
-            }
-        }
-    } else {
-        // ─── Static-Only Mode (no save selected or no saves found) ───
-        if !structural_defs.is_empty() {
-            if !entity_saveables.is_empty() || !persistent_defs.is_empty() {
-                raise(
-                    SafetyTier::Unsafe,
-                    "defines structural world/anatomy/ideology Defs alongside saveable content (static-only)".into(),
-                );
-            } else {
-                raise(
-                    SafetyTier::Risky,
-                    "defines structural world/anatomy/ideology Defs (no save checked)".into(),
-                );
-            }
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Danger,
-                text: format!(
-                    "Defines {} structural Def(s): {}",
-                    structural_defs.len(),
-                    format_def_types(&structural_defs)
-                ),
-            });
-        }
-        if !sneaky_scribe.is_empty() {
-            raise(
-                SafetyTier::Risky,
-                "custom Harmony Scribe_* save hooks can write opaque save fields".into(),
-            );
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Warn,
-                text: format!(
-                    "Custom Harmony Scribe_* save hook(s): {}",
-                    format_str_sample(&sneaky_scribe, 2)
-                ),
-            });
-        }
-        if !entity_saveables.is_empty() {
-            raise(
-                SafetyTier::Risky,
-                "defines saveable C# entity classes (no save checked to verify usage)".into(),
-            );
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Warn,
-                text: format!(
-                    "Defines {} saveable entity class(es): {}",
-                    entity_saveables.len(),
-                    format_str_sample(&entity_saveables, 3)
-                ),
-            });
-        }
-        if !persistent_defs.is_empty() {
-            raise(
-                SafetyTier::Risky,
-                "defines persistent content Defs (no save checked to verify usage)".into(),
-            );
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Warn,
-                text: format!(
-                    "Defines {} persistent Def(s): {}",
-                    persistent_defs.len(),
-                    format_def_types(&persistent_defs)
-                ),
-            });
-        }
-        if custom_structural_patches {
-            raise(
-                SafetyTier::Risky,
-                "XML patches inject custom components or structural fields into existing Defs".into(),
-            );
-            for note in &st.xml.structural_patch_notes {
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Warn,
-                    text: note.clone(),
-                });
-            }
-        }
-        if injects_vanilla_comps {
-            raise(
-                SafetyTier::LikelySafe,
-                "injects vanilla RimWorld component(s) onto existing Defs".into(),
-            );
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Note,
-                text: "Injects vanilla RimWorld component(s) onto existing Defs".into(),
-            });
-        }
-        if !onetime_comps.is_empty() {
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Note,
-                text: format!(
-                    "Defines {} global/map component(s) (one-time load error, auto-cleaned on re-save)",
-                    onetime_comps.len()
-                ),
-            });
-        }
-        if !transient_defs.is_empty() && persistent_defs.is_empty() && structural_defs.is_empty() {
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Note,
-                text: format!(
-                    "Defines {} transient Def(s) ({})",
-                    transient_defs.len(),
-                    format_def_types(&transient_defs)
-                ),
-            });
-        }
-        if unreadable_dlls > 0 {
-            raise(
-                SafetyTier::Risky,
-                "contains an assembly that could not be parsed statically".into(),
-            );
-            evidence.push(EvidenceItem {
-                tone: EvidenceTone::Warn,
-                text: format!(
-                    "{unreadable_dlls} assembly file(s) could not be parsed statically"
-                ),
-            });
-        }
-    }
-
-    // ─── Layer 4: Author Intent Safety Floor & Corroboration ───
-    let affects_selected_save = in_save != Some(false);
-    if let Some(note) = &st.author_note {
-        match note {
-            AuthorRemovalNote::ExplicitlyUnsafe { quote } => {
-                if affects_selected_save {
-                    raise(
-                        SafetyTier::Risky,
-                        "mod author explicitly warns against mid-save removal".into(),
-                    );
-                }
-                evidence.push(EvidenceItem {
-                    tone: if affects_selected_save {
-                        EvidenceTone::Warn
-                    } else {
-                        EvidenceTone::Note
-                    },
-                    text: format!("Author note: \"{quote}\""),
-                });
-            }
-            AuthorRemovalNote::Caution { quote } => {
-                if affects_selected_save {
-                    raise(
-                        SafetyTier::LikelySafe,
-                        "mod author notes removal caveats".into(),
-                    );
-                }
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Note,
-                    text: format!("Author note: \"{quote}\""),
-                });
-            }
-            AuthorRemovalNote::ExplicitlySafe { quote } => {
-                evidence.push(EvidenceItem {
-                    tone: EvidenceTone::Good,
-                    text: format!("Author states safe to remove: \"{quote}\""),
-                });
-            }
-        }
-    }
-
-    // Add positive clean-bill-of-health evidence when nothing risky was found.
-    if evidence.is_empty() || (tier == SafetyTier::Safe && !evidence.iter().any(|e| e.tone == EvidenceTone::Good)) {
-        if !st.xml.has_any_code_or_xml() && st.xml.has_assets {
-            evidence.insert(
-                0,
-                EvidenceItem {
-                    tone: EvidenceTone::Good,
-                    text: "Assets only (textures/audio/languages) · 0 DLLs · 0 Defs · 0 Patches".into(),
-                },
-            );
-        } else if st.dlls.is_empty()
-            && persistent_defs.is_empty()
-            && structural_defs.is_empty()
-            && !injects_vanilla_comps
-            && !custom_structural_patches
-        {
-            evidence.insert(
-                0,
-                EvidenceItem {
-                    tone: EvidenceTone::Good,
-                    text: format!(
-                        "No DLLs or persistent Defs ({} cosmetic/scalar XML patch{})",
-                        st.xml.scalar_patch_ops,
-                        if st.xml.scalar_patch_ops == 1 { "" } else { "es" }
-                    ),
-                },
-            );
-        } else if entity_saveables.is_empty()
-            && sneaky_scribe.is_empty()
-            && persistent_defs.is_empty()
-            && structural_defs.is_empty()
-            && !injects_vanilla_comps
-            && !custom_structural_patches
-        {
-            let config_only = st.dlls.iter().map(|d| d.config_types).sum::<usize>();
-            let detail = if config_only > 0 {
-                "Runtime/Harmony code + ModSettings config only (no save-breaking classes)"
-            } else {
-                "Runtime/Harmony code only (no save-breaking classes or persistent Defs)"
-            };
-            evidence.insert(
-                0,
-                EvidenceItem {
-                    tone: EvidenceTone::Good,
-                    text: detail.into(),
-                },
-            );
-        }
-    }
-
-    let why = if tier == SafetyTier::Safe {
-        if in_save == Some(false) {
-            format!(
-                "Safe because this mod is not present in {} and has no staying dependents.",
-                checked_save.as_deref().unwrap_or("the selected save")
-            )
-        } else if !onetime_comps.is_empty() || !transient_defs.is_empty() {
-            "Safe — no save-breaking entities or staying dependents (at most a one-time load warning auto-cleaned on re-save).".into()
-        } else {
-            "Safe — no save-bound classes, persistent Defs, or staying dependents found.".into()
-        }
-    } else {
-        format!("Rated {} because {}.", tier.label(), tier_reasons.join("; "))
-    };
-
-    let summary = evidence
-        .first()
-        .map(|e| e.text.clone())
-        .unwrap_or_else(|| why.clone());
-
-    SafetyReport {
-        workshop_id: st.cand.workshop_id,
-        tier,
-        checked_save,
-        why,
-        summary,
-        evidence,
-    }
-}
-
-fn save_contains_package(meta_mod_ids: &HashSet<String>, pkg_lower: &str) -> bool {
-    if meta_mod_ids.contains(pkg_lower) {
-        return true;
-    }
-    if let Some(base) = pkg_lower.strip_suffix("_steam") {
-        if meta_mod_ids.contains(base) {
-            return true;
-        }
-    } else if meta_mod_ids.contains(&format!("{pkg_lower}_steam")) {
-        return true;
-    }
-    false
-}
-
-fn format_name_sample(names: &[String], max: usize) -> String {
-    let shown: Vec<&str> = names.iter().take(max).map(String::as_str).collect();
-    if names.len() > max {
-        format!("{} +{} more", shown.join(", "), names.len() - max)
-    } else {
-        shown.join(", ")
-    }
-}
-
-fn format_str_sample(names: &[&str], max: usize) -> String {
-    let shown: Vec<&str> = names.iter().take(max).copied().collect();
-    if names.len() > max {
-        format!("{} +{} more", shown.join(", "), names.len() - max)
-    } else {
-        shown.join(", ")
-    }
-}
-
-fn format_hit_sample(hits: &[(String, usize)], max: usize) -> String {
-    let shown: Vec<String> = hits
-        .iter()
-        .take(max)
-        .map(|(n, c)| format!("{n} ({c}×)"))
-        .collect();
-    if hits.len() > max {
-        format!("{} +{} more", shown.join(", "), hits.len() - max)
-    } else {
-        shown.join(", ")
-    }
-}
-
-fn format_def_types(defs: &[&xml_inspect::FoundDef]) -> String {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for d in defs {
-        let short = d.def_type.rsplit('.').next().unwrap_or(&d.def_type);
-        *counts.entry(short).or_insert(0) += 1;
-    }
-    let mut items: Vec<(&str, usize)> = counts.into_iter().collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    items
-        .into_iter()
-        .take(3)
-        .map(|(t, n)| if n > 1 { format!("{t} ×{n}") } else { t.to_string() })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]
@@ -1421,6 +639,257 @@ mod tests {
             disk_size: None,
             disk_time_updated: None,
         }
+    }
+
+    /// Throwaway mods (folders of files, all active) and one save.
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        index: LocalModIndex,
+        active: Vec<String>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = tempdir().unwrap();
+            fs::create_dir_all(tmp.path().join("Saves")).unwrap();
+            Fixture { tmp, index: LocalModIndex::default(), active: Vec::new() }
+        }
+
+        /// Adds an active mod whose folder holds `files` (relative path, content).
+        fn add(&mut self, pkg: &str, wid: u64, deps: &[&str], files: &[(&str, &str)]) {
+            let dir = self.tmp.path().join("mods").join(pkg);
+            for (rel, content) in files {
+                let path = dir.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, content).unwrap();
+            }
+            self.index.insert(make_mod(&dir, pkg, pkg, wid, deps));
+            self.active.push(pkg.to_string());
+        }
+
+        /// Writes the save: `<modIds>` lists every active mod, `<game>` holds `game`.
+        fn save(&self, game: &str) {
+            let ids: String = self.active.iter().map(|p| format!("<li>{p}</li>")).collect();
+            let rws = format!("<savegame><meta><modIds>{ids}</modIds></meta><game>{game}</game></savegame>");
+            fs::write(self.tmp.path().join("Saves/Test.rws"), rws).unwrap();
+        }
+
+        /// Rates removing the mod `wid` alone, as a pending removal.
+        fn rate(&self, wid: u64) -> Arc<SafetyReport> {
+            let info = &self.index.by_workshop_id[&wid];
+            let cand = RemovalCandidate {
+                workshop_id: wid,
+                package_id: info.package_id.clone(),
+                folder_path: info.folder_path.clone(),
+                is_pending_removal: true,
+                workshop_description: None,
+            };
+            let mods_config = ModsConfig {
+                version: "1.6.0".into(),
+                active_mods: self.active.clone(),
+                known_expansions: vec![],
+            };
+            let saves = self.tmp.path().join("Saves");
+            let (batch, _) = analyze_removals(&[cand], &mods_config, &self.index, &saves, &SaveSelection::AutoLatest, None);
+            batch.reports[&wid].clone()
+        }
+    }
+
+    fn defs(body: &str) -> String {
+        format!("<Defs>{body}</Defs>")
+    }
+
+    #[test]
+    fn settings_and_records_are_not_entities() {
+        let mut fx = Fixture::new();
+        fx.add("test.dogs", 1, &[], &[("Defs/d.xml", &defs("<ThingDef><defName>Doghouse</defName></ThingDef>"))]);
+        fx.save(
+            "<components><li Class=\"VanillaTradingExpanded.TradingManager\"><priceModifiers><keys><li>Doghouse</li></keys></priceModifiers></li></components>
+             <foodRestrictionDatabase><foodRestrictions><li><filter><allowedDefs><li>Doghouse</li></allowedDefs></filter></li></foodRestrictions></foodRestrictionDatabase>",
+        );
+        let report = fx.rate(1);
+        assert_eq!(report.tier, SafetyTier::LikelySafe, "{report:#?}");
+    }
+
+    #[test]
+    fn things_on_a_map_are_unsafe_and_off_map_items_risky() {
+        let mut fx = Fixture::new();
+        let hat = defs("<ThingDef ParentName=\"ApparelBase\"><defName>Hat</defName></ThingDef>");
+        fx.add("test.hats", 1, &[], &[("Defs/d.xml", &hat)]);
+        fx.save("<world><worldPawns><pawnsMothballed><li><apparel><wornApparel><innerList><li><def>Hat</def></li></innerList></wornApparel></apparel></li></pawnsMothballed></worldPawns></world>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Risky);
+        fx.save("<maps><li><things><thing><def>Hat</def></thing></things></li></maps>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Unsafe);
+    }
+
+    #[test]
+    fn caravan_colonists_are_in_the_world() {
+        let mut fx = Fixture::new();
+        let hat = defs("<ThingDef ParentName=\"ApparelBase\"><defName>Hat</defName></ThingDef>");
+        fx.add("test.hats", 1, &[], &[("Defs/d.xml", &hat)]);
+        fx.save("<world><worldPawns><pawnsAlive><li><apparel><wornApparel><innerList><li><def>Hat</def></li></innerList></wornApparel></apparel></li></pawnsAlive></worldPawns></world>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Unsafe);
+    }
+
+    #[test]
+    fn a_lost_comp_entry_degrades_a_staying_def_but_a_lost_thing_class_breaks_it() {
+        // Without a real DLL to provide the classes, check the XML side alone.
+        let xml = |inner: &str| defs(&format!("<ThingDef><defName>Lamp</defName>{inner}</ThingDef>"));
+        let res = |inner: &str| {
+            let tmp = tempdir().unwrap();
+            fs::create_dir_all(tmp.path().join("Defs")).unwrap();
+            fs::write(tmp.path().join("Defs/d.xml"), xml(inner)).unwrap();
+            let folder = load_folders::LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() };
+            inspect_active_folders(&[folder], &HashSet::new())
+        };
+        let field = res("<thingClass>Lib.Building_Lamp</thingClass>");
+        assert_eq!(field.class_fields.len(), 1);
+        let entry = res("<comps><li><compClass>Lib.CompGlow</compClass></li></comps>");
+        assert!(entry.class_fields.is_empty());
+        assert_eq!(entry.class_items.len(), 1);
+    }
+
+    #[test]
+    fn short_hashes_resolve_ties_in_def_name_order_and_skip_zero() {
+        // Two names with the same natural hash: the first in order keeps it.
+        let natural = save_scan::short_hash;
+        let mut names: Vec<String> = Vec::new();
+        let mut by_hash: HashMap<u16, String> = HashMap::new();
+        for i in 0..200_000u32 {
+            let name = format!("Def{i}");
+            if let Some(prev) = by_hash.insert(natural(&name), name.clone()) {
+                names = vec![prev, name];
+                break;
+            }
+        }
+        assert_eq!(names.len(), 2, "found a natural-hash tie");
+        let set: HashSet<String> = names.iter().cloned().collect();
+        let hashes = ShortHashes::assign(&set);
+        let mut sorted = names.clone();
+        sorted.sort();
+        let h = natural(&sorted[0]);
+        assert_eq!(hashes.assigned[&sorted[0]], h);
+        assert_eq!(hashes.assigned[&sorted[1]], h.wrapping_add(1).max(1));
+        // A tie is ambiguous once either hash is in use, absent otherwise.
+        let used = HashMap::from([(h, 5usize)]);
+        assert_eq!(hashes.sighting(&sorted[1], &used), Some(GridSighting::Ambiguous));
+        assert_eq!(hashes.sighting(&sorted[0], &HashMap::new()), None);
+        // An untied def is certain.
+        let lone = ShortHashes::assign(&HashSet::from(["Soil".to_string()]));
+        let soil = HashMap::from([(natural("Soil"), 7usize)]);
+        assert_eq!(lone.sighting("Soil", &soil), Some(GridSighting::Cells(7)));
+    }
+
+    #[test]
+    fn world_pawns_of_a_removed_race_are_unsafe() {
+        let mut fx = Fixture::new();
+        let race = defs("<ThingDef ParentName=\"AnimalThingBase\"><defName>Hamster</defName><race/></ThingDef>");
+        fx.add("test.hamster", 1, &[], &[("Defs/d.xml", &race)]);
+        fx.save("<world><worldPawns><pawnsMothballed><li><def>Hamster</def></li></pawnsMothballed></worldPawns></world>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Unsafe);
+    }
+
+    #[test]
+    fn pawns_losing_a_trait_is_risky_not_unsafe() {
+        let mut fx = Fixture::new();
+        fx.add("test.traits", 1, &[], &[("Defs/d.xml", &defs("<TraitDef><defName>Brave</defName></TraitDef>"))]);
+        fx.save("<maps><li><things><thing><story><traits><allTraits><li><def>Brave</def></li></allTraits></traits></story></thing></things></li></maps>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Risky);
+    }
+
+    #[test]
+    fn defs_a_staying_mod_also_provides_stay_loaded() {
+        let mut fx = Fixture::new();
+        let steel = defs("<ThingDef><defName>SteelBar</defName></ThingDef>");
+        fx.add("test.overrider", 1, &[], &[("Defs/d.xml", &steel)]);
+        fx.add("test.original", 2, &[], &[("Defs/d.xml", &steel)]);
+        fx.save("<maps><li><things><thing><def>SteelBar</def></thing></things></li></maps>");
+        let report = fx.rate(1);
+        assert_eq!(report.tier, SafetyTier::Safe, "{report:#?}");
+    }
+
+    #[test]
+    fn undeclared_xml_parents_are_dependencies_unless_gated_on_the_removed_mod() {
+        let mut fx = Fixture::new();
+        let base = defs("<ThingDef Name=\"LampBase\" Abstract=\"True\"><category>Building</category></ThingDef>");
+        fx.add("test.lamps", 1, &[], &[("Defs/d.xml", &base)]);
+        // A compat def that only loads with the lamp mod is no dependency.
+        let gated = defs("<ThingDef ParentName=\"LampBase\" MayRequire=\"test.lamps\"><defName>CompatLamp</defName></ThingDef>");
+        fx.add("test.compat", 2, &[], &[("Defs/d.xml", &gated)]);
+        fx.save("");
+        assert_ne!(fx.rate(1).tier, SafetyTier::Unsafe);
+        // The same def without the gate breaks once the parent is gone.
+        let hard = defs("<ThingDef ParentName=\"LampBase\"><defName>MenuLamp</defName></ThingDef>");
+        fx.add("test.menu", 3, &[], &[("Defs/d.xml", &hard)]);
+        let report = fx.rate(1);
+        assert_eq!(report.tier, SafetyTier::Unsafe, "{report:#?}");
+        assert!(report.evidence.iter().any(|e| e.text.contains("test.menu")));
+    }
+
+    #[test]
+    fn floors_found_in_the_map_grid_are_unsafe() {
+        use base64::Engine as _;
+        use flate2::{Compression, write::DeflateEncoder};
+        use std::io::Write as _;
+        let mut fx = Fixture::new();
+        let floor = defs("<TerrainDef><defName>FancyFloor</defName></TerrainDef>");
+        fx.add("test.floors", 1, &[], &[("Defs/d.xml", &floor)]);
+        let grid = |hashes: &[u16]| {
+            let raw: Vec<u8> = hashes.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+        };
+        let soil = save_scan::short_hash("Soil");
+        let fancy = save_scan::short_hash("FancyFloor");
+        fx.save(&format!("<maps><li><terrainGrid><topGridDeflate>{}</topGridDeflate></terrainGrid></li></maps>", grid(&[soil, soil])));
+        assert_ne!(fx.rate(1).tier, SafetyTier::Unsafe);
+        fx.save(&format!("<maps><li><terrainGrid><topGridDeflate>{}</topGridDeflate></terrainGrid></li></maps>", grid(&[soil, fancy])));
+        assert_eq!(fx.rate(1).tier, SafetyTier::Unsafe);
+    }
+
+    #[test]
+    fn rock_in_the_compressed_thing_map_counts_only_for_compressible_defs() {
+        use base64::Engine as _;
+        use flate2::{Compression, write::DeflateEncoder};
+        use std::io::Write as _;
+        let mut fx = Fixture::new();
+        let base = defs("<ThingDef Name=\"RockBase\" Abstract=\"True\"><saveCompressible>true</saveCompressible></ThingDef>");
+        fx.add("test.core", 1, &[], &[("Defs/d.xml", &base)]);
+        let ore = defs(
+            "<ThingDef ParentName=\"RockBase\"><defName>MineableMythril</defName></ThingDef>
+             <ThingDef><defName>MythrilLamp</defName></ThingDef>",
+        );
+        fx.add("test.ore", 2, &[], &[("Defs/d.xml", &ore)]);
+        let map = |names: &[&str]| {
+            let raw: Vec<u8> = names.iter().flat_map(|n| save_scan::short_hash(n).to_le_bytes()).collect();
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw).unwrap();
+            let text = base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap());
+            format!("<maps><li><compressedThingMapDeflate>{text}</compressedThingMapDeflate></li></maps>")
+        };
+        // The lamp is never compressed, so its hash in the map is not its own.
+        fx.save(&map(&["MythrilLamp"]));
+        assert_ne!(fx.rate(2).tier, SafetyTier::Unsafe);
+        fx.save(&map(&["MineableMythril"]));
+        assert_eq!(fx.rate(2).tier, SafetyTier::Unsafe);
+    }
+
+    #[test]
+    fn ideoligion_icons_are_structural() {
+        let mut fx = Fixture::new();
+        fx.add("test.icons", 1, &[], &[("Defs/d.xml", &defs("<IdeoIconDef><defName>Icon_Star</defName></IdeoIconDef>"))]);
+        fx.save("<world><ideoManager><ideos><li><iconDef>Icon_Star</iconDef></li></ideos></ideoManager></world>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Unsafe);
+    }
+
+    #[test]
+    fn alien_race_def_subclasses_count_as_things() {
+        let mut fx = Fixture::new();
+        let race = defs("<AlienRace.ThingDef_AlienRace><defName>Elf</defName><race/></AlienRace.ThingDef_AlienRace>");
+        fx.add("test.elves", 1, &[], &[("Defs/d.xml", &race)]);
+        fx.save("<maps><li><things><thing><def>Elf</def></thing></things></li></maps>");
+        assert_eq!(fx.rate(1).tier, SafetyTier::Unsafe);
     }
 
     #[test]
@@ -1504,7 +973,6 @@ mod tests {
                 RemovalCandidate {
                     workshop_id: wid,
                     package_id: l.package_id.clone(),
-                    mod_name: l.name.clone(),
                     folder_path: l.folder_path.clone(),
                     is_pending_removal: true,
                     workshop_description: None,
@@ -1582,7 +1050,6 @@ mod tests {
             RemovalCandidate {
                 workshop_id: 10,
                 package_id: "test.author_warn".into(),
-                mod_name: "Warned Mod".into(),
                 folder_path: mod_a_dir,
                 is_pending_removal: true,
                 workshop_description: Some("Safe to add, NOT safe to remove mid-save.".into()),
@@ -1590,7 +1057,6 @@ mod tests {
             RemovalCandidate {
                 workshop_id: 11,
                 package_id: "test.not_in_save".into(),
-                mod_name: "Not In Save".into(),
                 folder_path: mod_b_dir,
                 is_pending_removal: true,
                 workshop_description: Some("NOT safe to remove.".into()),
@@ -1611,36 +1077,28 @@ mod tests {
         assert_eq!(batch.reports[&11].tier, SafetyTier::Safe);
     }
 
+    /// Rates every active mod as if it alone were removed (`is_pending_removal:
+    /// false`, so every other mod counts as staying) and writes one block per
+    /// mod to `PU_AUDIT_OUT`, for auditing ratings by hand.
     #[test]
-    #[ignore = "Manual diagnostic against local RimWorld installation and saves"]
-    fn diagnostic_on_local_rimworld_sample_mods() {
+    #[ignore = "Manual audit: PU_AUDIT_OUT=<file> cargo test --release audit_all_active -- --ignored"]
+    fn audit_all_active_mods() {
+        use std::fmt::Write as _;
         let cfg = crate::config::Config::default();
         let paths = cfg.resolve_paths();
         let mods_cfg = ModsConfig::load(&paths.mods_config_path).unwrap();
         let target_ver = mods_cfg.major_minor();
         let index = LocalModIndex::scan_for_version(&paths, target_ver.as_deref());
-        let sample_wids: &[u64] = &[
-            761421485,  // Allow Tool
-            2920418046, // Alpha Animals Retexture
-            2413156320, // Apparel Tainted Only When Corpse Rots
-            3798550391, // Better Vomit - Continued
-            2164584341, // Bodyparts Rot
-            3788718474, // Colony Epitaph
-            3611982780, // Configurable Dynamic Weapon Cooldown
-            3798549519, // Skunks - Continued
-            3798550797, // StarFix - Continued
-            3015087560, // Vehicle Framework - All Vehicles Renamable
-            2009463077, // Harmony (test AssemblyRef!)
-        ];
-        let candidates: Vec<RemovalCandidate> = sample_wids
+        let candidates: Vec<RemovalCandidate> = mods_cfg
+            .active_mods
             .iter()
-            .filter_map(|wid| index.by_workshop_id.get(wid))
+            .filter_map(|p| index.by_package_id.get(p))
+            .filter(|l| l.workshop_id.is_some())
             .map(|l| RemovalCandidate {
                 workshop_id: l.workshop_id.unwrap(),
                 package_id: l.package_id.clone(),
-                mod_name: l.name.clone(),
                 folder_path: l.folder_path.clone(),
-                is_pending_removal: true,
+                is_pending_removal: false,
                 workshop_description: None,
             })
             .collect();
@@ -1653,19 +1111,16 @@ mod tests {
             &SaveSelection::AutoLatest,
             None,
         );
-        let elapsed = t0.elapsed();
-        println!(
-            "Analyzed {} mods against {:?} in {:.2?}:",
-            candidates.len(),
-            batch.scanned_save,
-            elapsed
-        );
+        let mut out = String::new();
+        let _ = writeln!(out, "# {} mods vs {:?} in {:.1?}", candidates.len(), batch.scanned_save, t0.elapsed());
         for c in &candidates {
             let rep = &batch.reports[&c.workshop_id];
-            println!("  {:44} => {:11} | {}", c.mod_name, rep.tier.label(), rep.summary);
+            let _ = writeln!(out, "== {} | {} | {} | {}", rep.tier.label(), c.workshop_id, index.by_workshop_id[&c.workshop_id].name, rep.why);
             for ev in &rep.evidence {
-                println!("      [{:?}] {}", ev.tone, ev.text);
+                let _ = writeln!(out, "    [{:?}] {}", ev.tone, ev.text);
             }
         }
+        fs::write(std::env::var("PU_AUDIT_OUT").unwrap(), out).unwrap();
     }
+
 }

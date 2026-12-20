@@ -8,7 +8,7 @@ use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
 use crate::process_guard::RuntimeGuardStatus;
 use crate::safety::{
-    SafetyBatchResult, SaveSelection, StayingAssemblyCache, analyze_removals,
+    SafetyBatchResult, SaveSelection, ActiveIndex, analyze_removals,
     collect_removal_candidates,
 };
 use crate::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
@@ -165,7 +165,7 @@ pub(crate) enum WorkerEvent {
     SafetyComplete {
         generation: u64,
         batch: SafetyBatchResult,
-        asm_cache: StayingAssemblyCache,
+        index: std::sync::Arc<ActiveIndex>,
     },
     ModUpdateFinished {
         trigger: super::auto_update::UpdateTrigger,
@@ -421,7 +421,7 @@ impl ProgressionApp {
             WorkerEvent::SafetyComplete {
                 generation,
                 batch,
-                asm_cache,
+                index,
             } => {
                 if generation != self.safety_generation {
                     return;
@@ -430,7 +430,7 @@ impl ProgressionApp {
                 self.safety_reports = batch.reports;
                 self.safety_saves = batch.available_saves;
                 self.safety_scanned_save = batch.scanned_save;
-                self.safety_asm_cache = Some(asm_cache);
+                self.safety_index = Some(index);
                 self.rebuild_grids_only();
                 self.refresh_previews_in_place();
             }
@@ -725,22 +725,22 @@ impl ProgressionApp {
         let local_index = self.local_index.clone();
         let saves_dir = self.paths.saves_dir.clone();
         let save_sel = SaveSelection::from_config_value(self.config.safety_save.as_deref());
-        let asm_cache = self.safety_asm_cache.clone();
+        let index = self.safety_index.clone();
         let tx = self.event_tx.clone();
 
         thread::spawn(move || {
-            let (batch, next_cache) = analyze_removals(
+            let (batch, index) = analyze_removals(
                 &candidates,
                 &mods_cfg,
                 &local_index,
                 &saves_dir,
                 &save_sel,
-                asm_cache.as_ref(),
+                index,
             );
             let _ = tx.send_blocking(WorkerEvent::SafetyComplete {
                 generation,
                 batch,
-                asm_cache: next_cache,
+                index,
             });
         });
         cx.notify();

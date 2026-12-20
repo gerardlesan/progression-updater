@@ -5281,6 +5281,7 @@ version = "1.11.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
  "flate2",

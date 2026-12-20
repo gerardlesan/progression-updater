@@ -8,6 +8,40 @@ use quick_xml::events::Event;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A load condition met while any of these packages is active. Only members
+/// active when it was resolved are kept, so whether content would still load
+/// once some mods are gone is [`gates_hold`].
+pub type Gate = Arc<[String]>;
+
+/// A content folder RimWorld loads, and the conditions it loads under.
+#[derive(Debug, Clone)]
+pub struct LoadFolder {
+    pub path: PathBuf,
+    pub gates: Vec<Gate>,
+}
+
+/// Whether content under `gates` still loads once the packages for which
+/// `gone` is true are removed.
+pub fn gates_hold(gates: &[Gate], gone: impl Fn(&str) -> bool) -> bool {
+    gates.iter().all(|gate| gate.iter().any(|p| !gone(p)))
+}
+
+/// The active spelling of `pkg` (lowercased), honouring RimWorld's `_steam`
+/// suffix matching, or `None` when it is not active.
+pub(crate) fn active_spelling(pkg: &str, active_packages: &HashSet<String>) -> Option<String> {
+    let base = pkg.strip_suffix("_steam").unwrap_or(pkg);
+    [pkg.to_string(), base.to_string(), format!("{base}_steam")]
+        .into_iter()
+        .find(|p| active_packages.contains(p))
+}
+
+/// The gate for "any of `pkgs` active", or `None` when none is.
+pub(crate) fn any_of_gate(pkgs: &[String], active_packages: &HashSet<String>) -> Option<Gate> {
+    let active: Vec<String> = pkgs.iter().filter_map(|p| active_spelling(p, active_packages)).collect();
+    (!active.is_empty()).then(|| Gate::from(active))
+}
 
 #[derive(Debug, Clone)]
 struct FolderRule {
@@ -19,12 +53,12 @@ struct FolderRule {
 
 /// Returns the ordered list of existing content directories RimWorld loads for
 /// `mod_dir` under `target_version` (e.g. `Some("1.6")`) and `active_packages`
-/// (lowercased package IDs).
+/// (lowercased package IDs), each with the conditions it loads under.
 pub fn resolve_active_load_folders(
     mod_dir: &Path,
     target_version: Option<&str>,
     active_packages: &HashSet<String>,
-) -> Vec<PathBuf> {
+) -> Vec<LoadFolder> {
     if let Some(lf_path) = find_child_ci(mod_dir, "loadfolders.xml")
         && lf_path.is_file()
         && let Ok(raw) = fs::read_to_string(&lf_path)
@@ -36,6 +70,9 @@ pub fn resolve_active_load_folders(
         }
     }
     default_load_folders(mod_dir, target_version)
+        .into_iter()
+        .map(|path| LoadFolder { path, gates: Vec::new() })
+        .collect()
 }
 
 fn parse_load_folders_xml(
@@ -43,7 +80,7 @@ fn parse_load_folders_xml(
     mod_dir: &Path,
     target_version: Option<&str>,
     active_packages: &HashSet<String>,
-) -> Vec<PathBuf> {
+) -> Vec<LoadFolder> {
     let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
@@ -118,10 +155,26 @@ fn parse_load_folders_xml(
         }
         let target = resolve_rel_path(mod_dir, &rule.rel_path);
         if target.is_dir() && seen.insert(target.clone()) {
-            out.push(target);
+            out.push(LoadFolder {
+                path: target,
+                gates: rule_gates(rule, active_packages),
+            });
         }
     }
     out
+}
+
+/// The positive conditions of a matched rule (`IfModNotActive` was already
+/// decided against the active set).
+fn rule_gates(rule: &FolderRule, active_packages: &HashSet<String>) -> Vec<Gate> {
+    let any = (!rule.if_mod_active.is_empty())
+        .then(|| any_of_gate(&rule.if_mod_active, active_packages))
+        .flatten();
+    let all = rule
+        .if_mod_active_all
+        .iter()
+        .filter_map(|p| any_of_gate(std::slice::from_ref(p), active_packages));
+    any.into_iter().chain(all).collect()
 }
 
 fn push_rule(
@@ -193,7 +246,7 @@ fn rule_matches(rule: &FolderRule, active_packages: &HashSet<String>) -> bool {
     true
 }
 
-fn pkg_is_active(pkg: &str, active_packages: &HashSet<String>) -> bool {
+pub(crate) fn pkg_is_active(pkg: &str, active_packages: &HashSet<String>) -> bool {
     if active_packages.contains(pkg) {
         return true;
     }
@@ -375,13 +428,21 @@ mod tests {
             .map(String::from)
             .collect();
 
-        let folders = resolve_active_load_folders(root, Some("1.6"), &active);
+        let resolved = resolve_active_load_folders(root, Some("1.6"), &active);
+        let folders: Vec<PathBuf> = resolved.iter().map(|f| f.path.clone()).collect();
         assert!(folders.contains(&root.to_path_buf()));
         assert!(folders.contains(&root.join("Common")));
         assert!(folders.contains(&root.join("1.6")));
         assert!(folders.contains(&root.join("Compat/Biotech")));
         assert!(!folders.contains(&root.join("1.5")));
         assert!(!folders.contains(&root.join("Compat/Anomaly")));
+
+        // The compat folder loads only while Biotech does; the rest always.
+        let compat = resolved.iter().find(|f| f.path == root.join("Compat/Biotech")).unwrap();
+        assert!(!gates_hold(&compat.gates, |p| p == "ludeon.rimworld.biotech"));
+        assert!(gates_hold(&compat.gates, |p| p == "some.other.mod"));
+        let common = resolved.iter().find(|f| f.path == root.join("Common")).unwrap();
+        assert!(gates_hold(&common.gates, |p| p == "ludeon.rimworld.biotech"));
     }
 
     #[test]
@@ -392,7 +453,10 @@ mod tests {
         fs::create_dir_all(root.join("1.4")).unwrap();
         fs::create_dir_all(root.join("1.6")).unwrap();
 
-        let folders = resolve_active_load_folders(root, Some("1.6"), &HashSet::new());
+        let folders: Vec<PathBuf> = resolve_active_load_folders(root, Some("1.6"), &HashSet::new())
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
         assert!(folders.contains(&root.join("Common")));
         assert!(folders.contains(&root.join("1.6")));
         assert!(folders.contains(&root.to_path_buf()));

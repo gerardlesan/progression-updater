@@ -7,10 +7,15 @@ All notable user-facing changes to Progression Updater are documented here.
 ### Changed
 - The **Apply** button's progress bar (Apply, Rollback, Delete permanently and automatic mod updates) and the loading bar now show real progress: big downloads count for more than small ones, the bar keeps moving smoothly while Steam works instead of jumping and freezing, it never runs ahead of what is under way or goes backwards, and it only reaches 100% once the job is done. Estimates improve as the app learns how long each step takes on your PC.
 - **Launch RimWorld** starts a closed Steam silently in the tray instead of opening its window, and with automatic mod updates on it updates the mods through Steam first, then opens the game.
+- Removal safety ratings now weigh where in your save a mod's content sits: things in your world (caravans included) stay Unsafe, traits, hediffs, genes and abilities your pawns would lose are Risky, and things held only by far-away world pawns or quests are Risky.
 
 ### Fixed
 - A launch that never turns into a running RimWorld (a broken launch-options wrapper, say) now shows an error after 90 seconds instead of silently doing nothing.
-- A mod whose items only show up in another mod's records in your save (Vanilla Trading Expanded's price tables list every tradeable item) is no longer rated Unsafe for "active entities"; only things that actually exist in the world count.
+- A mod whose items only show up in your settings or another mod's records (food, outfit and drug policies, stockpile and bill filters, research progress, Vanilla Trading Expanded's price tables) is no longer rated Unsafe; those entries are just dropped on load.
+- Defs that another active mod or the base game also provides no longer count against removing a mod, since they stay loaded.
+- A mod that ships its own copy of a shared library such as Harmony no longer looks required by every mod using that library.
+- Compatibility content that only loads alongside a mod no longer makes that mod look required by the mod carrying it.
+- Ratings now catch what they missed: ideoligion icons in use; floors, natural stone, ore, biomes, roofs and deep-drill resources in use (read from the save's compressed map and world grids); Humanoid Alien Races races; buildings and other things saved under a mod's own subclasses; mods whose defs inherit from or use another mod's defs and code without declaring it; and mods that add parts to existing bodies.
 
 ## 1.11 - 2026-12-09
 

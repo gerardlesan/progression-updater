@@ -8,7 +8,7 @@ use super::{ApplyState, ProgressionApp};
 use crate::autoload_mod;
 use crate::mod_updates::{self, UpdateOutcome};
 use crate::process_guard::{RuntimeGuardStatus, launch_rimworld, start_steam_silently};
-use crate::sync::SyncProgress;
+use crate::progress::Progress;
 use crate::ui::state::Tone;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -245,11 +245,9 @@ impl ProgressionApp {
             UpdateTrigger::Launch(_) => "Updating mods before launch…",
             _ => "Checking Workshop mods for updates…",
         };
-        self.apply_state = ApplyState::Running(SyncProgress {
-            fraction: 0.02,
-            label: label.into(),
-        });
+        self.start_apply_job(Progress::at(0.0, label));
         let paths = self.paths.clone();
+        let dirs = self.dirs.clone();
         let client = self.web_client.clone();
         let cached_meta = self.metadata_cache.items.clone();
         let skip_current = self.auto_update.confirmed_current.clone();
@@ -258,12 +256,13 @@ impl ProgressionApp {
             let progress_tx = tx.clone();
             let result = mod_updates::update_mods(
                 &paths,
+                &dirs,
                 client.as_ref(),
                 Some(&cached_meta),
                 &skip_current,
-                |fraction, label| {
-                    let _ = progress_tx
-                        .send_blocking(WorkerEvent::SyncProgress(SyncProgress { fraction, label }));
+                label,
+                move |p| {
+                    let _ = progress_tx.send_blocking(WorkerEvent::SyncProgress(p));
                 },
             )
             .map_err(|e| format!("{e:#}"));
@@ -309,14 +308,12 @@ impl ProgressionApp {
             );
         }
         let updated = result.as_ref().map_or(0, |o| o.updated.len());
-        self.apply_state = if updated > 0 {
-            ApplyState::Done {
-                at: Instant::now(),
-                generation: self.fx.next_gen(),
-            }
+        if updated > 0 {
+            let generation = self.fx.next_gen();
+            self.finish_apply_job(generation);
         } else {
-            ApplyState::Idle
-        };
+            self.apply_state = ApplyState::Idle;
+        }
         let summary = match &result {
             Ok(outcome) => outcome.summary().map(|text| {
                 let tone = if outcome.failed.is_empty() { Tone::Success } else { Tone::Error };

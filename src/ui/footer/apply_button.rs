@@ -1,7 +1,8 @@
 //! Apply: idle → live progress bar → "Done!" with sparks → idle. The button
-//! changes width on a spring, the fill follows progress on a spring inside the
-//! border, shaped concentric with it (see `theme::Round`), and sparks radiate
-//! outside the button frame on completion.
+//! changes width on a spring; the fill is the app's `apply_meter` (moving every
+//! frame, see `state::Meter`) inside the border, shaped concentric with it (see
+//! `theme::Round`), and runs to 100% before sparks radiate outside the button
+//! frame on completion.
 
 use super::sparks::render_sparks;
 use crate::ui::app::{ApplyState, ProgressionApp};
@@ -32,8 +33,10 @@ fn spring() -> SpringAnimation {
 impl ProgressionApp {
     pub(super) fn render_apply_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selections.get(GridKind::Delta).len();
+        let finishing = self.apply_finishing();
         let width = match self.apply_state {
-            ApplyState::Running(_) => RUNNING_WIDTH,
+            ApplyState::Running => RUNNING_WIDTH,
+            ApplyState::Done { .. } if finishing => RUNNING_WIDTH,
             ApplyState::Done { .. } => DONE_WIDTH,
             ApplyState::Idle if selected >= 100 => IDLE_SELECTED_WIDTH + 12.,
             ApplyState::Idle if selected >= 10 => IDLE_SELECTED_WIDTH + 6.,
@@ -41,7 +44,7 @@ impl ProgressionApp {
             ApplyState::Idle => IDLE_EMPTY_WIDTH,
         };
         let done_sparks = match self.apply_state {
-            ApplyState::Done { generation, .. } => Some(
+            ApplyState::Done { generation, .. } if !finishing => Some(
                 div()
                     .absolute()
                     .inset_0()
@@ -55,9 +58,8 @@ impl ProgressionApp {
         };
         let body = match &self.apply_state {
             ApplyState::Idle => self.render_apply_idle(cx),
-            ApplyState::Running(progress) => {
-                render_apply_running(progress.fraction, progress.label.clone())
-            }
+            ApplyState::Running => self.render_apply_meter(),
+            ApplyState::Done { .. } if finishing => self.render_apply_meter(),
             ApplyState::Done { generation, .. } => render_apply_done(*generation),
         };
         div()
@@ -132,12 +134,18 @@ impl ProgressionApp {
             })
             .into_any_element()
     }
+
+    fn render_apply_meter(&self) -> AnyElement {
+        render_apply_running(self.apply_meter.shown(), self.apply_meter.label().to_string())
+    }
 }
 
-fn render_apply_running(fraction: f32, label: String) -> AnyElement {
+fn render_apply_running(shown: f32, label: String) -> AnyElement {
     let p = palette();
-    let fraction = fraction.clamp(0.03, 1.0);
-    let percent = (fraction * 100.0).round() as u32;
+    // Floor, so 100% only shows once the job really finished.
+    let percent = (shown.clamp(0.0, 1.0) * 100.0).floor() as u32;
+    // A sliver stays visible at the very start.
+    let fraction = shown.clamp(0.03, 1.0);
     let show_leading_edge = fraction < 0.985;
 
     div()
@@ -163,11 +171,7 @@ fn render_apply_running(fraction: f32, label: String) -> AnyElement {
                         .when(show_leading_edge, |el| {
                             el.border_r_1().border_color(p.silver.opacity(0.65))
                         })
-                        .with_spring(
-                            "apply-fill",
-                            spring().to(fraction).from(0.0),
-                            |el, f| el.w(relative(f.clamp(0.0, 1.0))),
-                        ),
+                        .w(relative(fraction)),
                 )
                 // Sheen sweeping inside the track.
                 .child(

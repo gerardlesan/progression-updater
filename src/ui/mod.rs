@@ -21,7 +21,7 @@ mod grid;
 mod header;
 mod overlays;
 mod preview;
-mod state;
+pub(crate) mod state;
 pub mod theme;
 mod widgets;
 

@@ -5,6 +5,7 @@ All notable user-facing changes to Progression Updater are documented here.
 ## Unreleased
 
 ### Changed
+- The **Apply** button's progress bar (Apply, Rollback, Delete permanently and automatic mod updates) and the loading bar now show real progress: big downloads count for more than small ones, the bar keeps moving smoothly while Steam works instead of jumping and freezing, it never runs ahead of what is under way or goes backwards, and it only reaches 100% once the job is done. Estimates improve as the app learns how long each step takes on your PC.
 - **Launch RimWorld** starts a closed Steam silently in the tray instead of opening its window, and with automatic mod updates on it updates the mods through Steam first, then opens the game.
 
 ### Fixed

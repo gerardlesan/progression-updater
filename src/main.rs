@@ -10,6 +10,7 @@ mod local_mods;
 mod mod_updates;
 mod mods_config;
 mod process_guard;
+mod progress;
 mod safety;
 mod state_store;
 mod steam_ugc;

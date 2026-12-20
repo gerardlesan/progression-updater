@@ -19,11 +19,12 @@ use crate::process_guard::RuntimeGuardStatus;
 use crate::safety::{SafetyReport, SaveFileInfo, StayingAssemblyCache};
 use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
 use crate::steam_web::SteamWebClient;
-use crate::sync::{DeleteTarget, SyncProgress};
+use crate::progress::Progress;
+use crate::sync::DeleteTarget;
 use crate::ui::discovery::{CarouselThumbJob, DiscoveryCarousel, spawn_carousel_thumb_pool};
 use crate::ui::overlays::SettingsForm;
 use crate::ui::preview::{BannerThumb, BbBlock, PreviewImageCache, PreviewPane, parse_bbcode};
-use crate::ui::state::{Feedback, GridData, GridKind, Selection, Tab, Toast, UndoStack};
+use crate::ui::state::{Feedback, GridData, GridKind, Meter, Selection, Tab, Toast, UndoStack};
 use crate::ui::theme::palette;
 use async_channel::{Receiver, Sender};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -74,20 +75,6 @@ pub(crate) enum Modal {
     ConfirmDelete,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RefreshProgress {
-    pub fraction: f32,
-    pub label: String,
-}
-
-impl Default for RefreshProgress {
-    fn default() -> Self {
-        Self {
-            fraction: 0.05,
-            label: "Checking local mods…".into(),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ContextMenuState {
@@ -106,7 +93,8 @@ pub(crate) enum SyncJobKind {
 #[derive(Debug, Clone)]
 pub(crate) enum ApplyState {
     Idle,
-    Running(SyncProgress),
+    /// A job is running; `apply_meter` holds its progress and label.
+    Running,
     Done { at: Instant, generation: u64 },
 }
 
@@ -118,6 +106,8 @@ pub(crate) enum PreviewSlot {
 }
 
 const MAX_NAV_HISTORY: usize = 50;
+/// Longest "Done!" waits on the Apply bar to fill.
+const FINISH_HOLD: std::time::Duration = std::time::Duration::from_millis(700);
 
 #[derive(Default)]
 pub(crate) struct PreviewState {
@@ -262,7 +252,10 @@ pub struct ProgressionApp {
     pub(crate) apply_state: ApplyState,
     pub(crate) is_refreshing: bool,
     pub(crate) has_confirmed_delta: bool,
-    pub(crate) refresh_progress: RefreshProgress,
+    /// The shown Apply-button bar (Apply, Rollback, Delete, mod updates).
+    pub(crate) apply_meter: Meter,
+    /// The shown loading bar while mods and Workshop metadata load.
+    pub(crate) refresh_meter: Meter,
     /// Why the last refresh failed, shown in place of the grid until one succeeds.
     pub(crate) refresh_error: Option<String>,
     pub(crate) undo: UndoStack,
@@ -422,7 +415,8 @@ impl ProgressionApp {
             apply_state: ApplyState::Idle,
             is_refreshing: false,
             has_confirmed_delta: false,
-            refresh_progress: RefreshProgress::default(),
+            apply_meter: Meter::default(),
+            refresh_meter: Meter::default(),
             refresh_error: None,
             undo: UndoStack::default(),
             fx: Feedback::default(),
@@ -443,7 +437,41 @@ impl ProgressionApp {
     }
 
     pub(crate) fn is_syncing(&self) -> bool {
-        matches!(self.apply_state, ApplyState::Running(_))
+        matches!(self.apply_state, ApplyState::Running)
+    }
+
+    /// Starts the Apply-button bar for a new job.
+    pub(crate) fn start_apply_job(&mut self, first: Progress) {
+        self.apply_meter.restart(&first, Instant::now());
+        self.apply_state = ApplyState::Running;
+    }
+
+    /// A job just finished well: the bar runs to 100% before "Done!" shows.
+    pub(crate) fn finish_apply_job(&mut self, generation: u64) {
+        let now = Instant::now();
+        let label = self.apply_meter.label().to_string();
+        self.apply_meter.sample(&Progress::at(1.0, label), now);
+        self.apply_state = ApplyState::Done { at: now, generation };
+    }
+
+    /// "Done!" waits for the bar to fill (briefly) before it shows.
+    pub(crate) fn apply_finishing(&self) -> bool {
+        matches!(self.apply_state, ApplyState::Done { at, .. }
+            if !self.apply_meter.is_full() && at.elapsed() < FINISH_HOLD)
+    }
+
+    /// Moves the shown bars on; true while another frame would show motion.
+    fn tick_meters(&mut self, now: Instant) -> bool {
+        let mut moving = false;
+        if self.is_syncing() || self.apply_finishing() {
+            self.apply_meter.tick(now);
+            moving |= self.apply_meter.is_moving() || self.apply_finishing();
+        }
+        if self.is_refreshing {
+            self.refresh_meter.tick(now);
+            moving |= self.refresh_meter.is_moving();
+        }
+        moving
     }
 
     /// Mod config edits (disable, re-enable) are allowed right now.
@@ -468,6 +496,9 @@ impl ProgressionApp {
 impl Render for ProgressionApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        if self.tick_meters(Instant::now()) {
+            window.request_animation_frame();
+        }
         let initial_loading = self.mods_config.is_none() && self.is_refreshing;
         let initial_error =
             self.mods_config.is_none() && !self.is_refreshing && self.refresh_error.is_some();

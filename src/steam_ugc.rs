@@ -1,6 +1,7 @@
 use crate::app_meta::RIMWORLD_APP_ID;
 use crate::local_mods::find_about_xml;
 use crate::process_guard::{hidden_command, own_exe};
+use crate::progress::{BatchEstimate, BatchStats, Step};
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::{Library, Symbol};
 use std::collections::HashMap;
@@ -837,6 +838,8 @@ pub struct SyncBatchSpec<'a> {
     pub uninstall_timeout: Duration,
     pub install_timeout: Duration,
     pub update_timeout: Duration,
+    /// Per-item costs that weight progress (big downloads count for more).
+    pub estimate: BatchEstimate,
 }
 
 impl SteamUgcSession {
@@ -887,12 +890,12 @@ impl SteamUgcSession {
     /// Runs removals, installations, and updates concurrently inside one Steamworks
     /// loop using a sliding window of async `SubscribeItem`/`UnsubscribeItem` RPCs
     /// and batched helper polling.
-    pub fn sync_batch<P, C>(&self, spec: &SyncBatchSpec<'_>, on_progress: P, on_event: C)
+    pub fn sync_batch<P, C>(&self, spec: &SyncBatchSpec<'_>, on_progress: P, on_event: C) -> BatchStats
     where
-        P: FnMut(f32, String),
+        P: FnMut(Step, String),
         C: FnMut(SyncBatchEvent),
     {
-        sync_batch_with_ops(self, spec, DEFAULT_POLL_INTERVAL, on_progress, on_event);
+        sync_batch_with_ops(self, spec, DEFAULT_POLL_INTERVAL, on_progress, on_event)
     }
 
     /// Has Steam download the newest version of already installed items in one
@@ -901,10 +904,12 @@ impl SteamUgcSession {
         &self,
         items: &[(u64, String)],
         per_item_timeout: Duration,
+        estimate: BatchEstimate,
         on_progress: P,
         mut on_item_done: C,
-    ) where
-        P: FnMut(f32, String),
+    ) -> BatchStats
+    where
+        P: FnMut(Step, String),
         C: FnMut(u64, Result<bool>),
     {
         let spec = SyncBatchSpec {
@@ -915,12 +920,13 @@ impl SteamUgcSession {
             uninstall_timeout: per_item_timeout,
             install_timeout: per_item_timeout,
             update_timeout: per_item_timeout,
+            estimate,
         };
         sync_batch_with_ops(self, &spec, DEFAULT_POLL_INTERVAL, on_progress, |ev| {
             if let SyncBatchEvent::UpdateDone(wid, res) = ev {
                 on_item_done(wid, res);
             }
-        });
+        })
     }
 }
 
@@ -1032,6 +1038,8 @@ enum RemovalPhase {
 struct PendingRemoval {
     workshop_id: u64,
     title: String,
+    /// Expected seconds (see `BatchEstimate`).
+    weight: f32,
     dispatched_at: Option<Instant>,
     retried_in_settle: bool,
     phase: RemovalPhase,
@@ -1045,7 +1053,6 @@ enum InstallPhase {
         last_progress_at: Instant,
         last_trigger_at: Instant,
         last_bytes: u64,
-        fraction: f32,
     },
 }
 
@@ -1054,12 +1061,167 @@ struct PendingInstall {
     title: String,
     retried_subscribe: bool,
     phase: InstallPhase,
+    load: DownloadLoad,
 }
 
 struct PendingUpdate {
     workshop_id: u64,
     title: String,
     watch: UpdateWatch,
+    load: DownloadLoad,
+}
+
+/// Share of a download's fixed overhead done at each step: asked for (an
+/// update's `DownloadItem`), subscribed or queued in Steam, bytes all in and
+/// unpacking.
+const DL_STEP_REQUESTED: f32 = 0.2;
+const DL_STEP_SUBSCRIBING: f32 = 0.25;
+const DL_STEP_QUEUED: f32 = 0.35;
+const DL_STEP_UNPACKING: f32 = 0.8;
+
+/// Where one download stands, for weighting batch progress.
+#[derive(Debug, Clone, Copy)]
+struct DownloadLoad {
+    /// Expected seconds: fixed overhead plus bytes over speed.
+    weight: f32,
+    /// Bytes expected, until Steam reports the real total.
+    bytes: f32,
+    /// Share of the bytes received.
+    byte_frac: f32,
+    /// Share of the fixed overhead done (subscribe, queue, unpack).
+    step_frac: f32,
+    /// Steam is downloading this item right now.
+    active: bool,
+}
+
+impl DownloadLoad {
+    fn new(est: &BatchEstimate, bytes: f32) -> Self {
+        Self {
+            weight: est.download_weight(bytes),
+            bytes,
+            byte_frac: 0.0,
+            step_frac: 0.0,
+            active: false,
+        }
+    }
+
+    /// Takes Steam's real byte total, returning the change in weight.
+    fn observe_total(&mut self, est: &BatchEstimate, total: u64) -> f32 {
+        if total == 0 || (total as f32 - self.bytes).abs() < 1.0 {
+            return 0.0;
+        }
+        let old = self.weight;
+        self.bytes = total as f32;
+        self.weight = est.download_weight(self.bytes);
+        self.weight - old
+    }
+
+    /// Share of this item's weight done.
+    fn frac(&self, est: &BatchEstimate) -> f32 {
+        let overhead = est.download_secs.min(self.weight);
+        let byte_part = (self.weight - overhead).max(0.0);
+        ((overhead * self.step_frac + byte_part * self.byte_frac) / self.weight.max(1e-3)).clamp(0.0, 1.0)
+    }
+}
+
+/// Share of a removal done, and whether Steam is working on it.
+fn removal_frac(phase: &RemovalPhase) -> (f32, bool) {
+    match phase {
+        RemovalPhase::Queued { .. } => (0.0, false),
+        RemovalPhase::Unsubscribing { .. } => (0.3, true),
+        RemovalPhase::Settling { unsubscribed_since: Some(_), .. } => (0.85, true),
+        RemovalPhase::Settling { .. } => (0.5, true),
+    }
+}
+
+/// Work left in a batch, in expected seconds: `(left, under_way)`. Items
+/// are weighted by expected seconds; `under_way` is the part being worked on
+/// right now. Steam downloads one item at a time; between two downloads the
+/// next queued one counts as under way.
+fn batch_load(
+    removals: &[PendingRemoval],
+    installs: &[PendingInstall],
+    updates: &[PendingUpdate],
+    est: &BatchEstimate,
+) -> (f32, f32) {
+    let mut remaining = 0.0f32;
+    let mut in_flight = 0.0f32;
+    for r in removals {
+        let (frac, busy) = removal_frac(&r.phase);
+        let left = r.weight * (1.0 - frac);
+        remaining += left;
+        if busy {
+            in_flight += left;
+        }
+    }
+    let downloading = installs.iter().any(|i| i.load.active || matches!(i.phase, InstallPhase::Subscribing { .. }))
+        || updates.iter().any(|u| u.load.active);
+    let mut next_up_taken = downloading;
+    let loads = installs
+        .iter()
+        .map(|i| {
+            let subscribing = matches!(i.phase, InstallPhase::Subscribing { .. });
+            let mut load = i.load;
+            if subscribing {
+                load.step_frac = load.step_frac.max(DL_STEP_SUBSCRIBING);
+            }
+            (load, matches!(i.phase, InstallPhase::Queued { .. }), subscribing)
+        })
+        .chain(updates.iter().map(|u| (u.load, false, false)));
+    for (load, queued, subscribing) in loads {
+        let left = load.weight * (1.0 - load.frac(est));
+        remaining += left;
+        if load.active || subscribing {
+            in_flight += left;
+        } else if !queued && !next_up_taken {
+            next_up_taken = true;
+            in_flight += left;
+        }
+    }
+    (remaining, in_flight)
+}
+
+/// Turns the work left into a share done that never goes back. When Steam
+/// reveals a download is bigger or smaller than expected, the work left is
+/// rescaled from where the bar already is instead of moving what is done.
+#[derive(Debug, Clone, Copy)]
+struct BatchScale {
+    anchor_done: f32,
+    anchor_left: f32,
+    done: f32,
+    rescale: bool,
+}
+
+impl BatchScale {
+    fn new(total: f32) -> Self {
+        Self {
+            anchor_done: 0.0,
+            anchor_left: total.max(1e-3),
+            done: 0.0,
+            rescale: false,
+        }
+    }
+
+    /// An item's expected size changed.
+    fn resized(&mut self) {
+        self.rescale = true;
+    }
+
+    fn step(&mut self, left: f32, under_way: f32) -> Step {
+        if self.rescale {
+            self.anchor_done = self.done;
+            self.anchor_left = left.max(1e-3);
+            self.rescale = false;
+        }
+        let span = 1.0 - self.anchor_done;
+        let done = (self.anchor_done + span * (1.0 - left / self.anchor_left)).clamp(self.done, 1.0);
+        self.done = done;
+        Step {
+            done,
+            ceiling: (done + span * under_way / self.anchor_left).clamp(done, 1.0),
+            eta: under_way,
+        }
+    }
 }
 
 fn queued_suffix(len: usize) -> String {
@@ -1195,7 +1357,6 @@ fn dispatch_rpc_window(
                     last_progress_at: now,
                     last_trigger_at: now,
                     last_bytes: 0,
-                    fraction: 0.10,
                 };
             }
         }
@@ -1346,7 +1507,6 @@ fn poll_in_flight_rpcs(
             last_progress_at: now,
             last_trigger_at: now,
             last_bytes: 0,
-            fraction: 0.12,
         };
         match resolve_rpc_status(status, sent_at, attempts, now) {
             RpcResolution::StillPending => {}
@@ -1383,9 +1543,10 @@ fn sync_batch_with_ops<O, P, C>(
     poll_interval: Duration,
     on_progress: P,
     on_event: C,
-) where
+) -> BatchStats
+where
     O: UgcOps,
-    P: FnMut(f32, String),
+    P: FnMut(Step, String),
     C: FnMut(SyncBatchEvent),
 {
     sync_batch_core(
@@ -1395,7 +1556,7 @@ fn sync_batch_with_ops<O, P, C>(
         INSTALL_RETRIGGER_INTERVAL,
         on_progress,
         on_event,
-    );
+    )
 }
 
 fn sync_batch_core<O, P, C>(
@@ -1405,15 +1566,18 @@ fn sync_batch_core<O, P, C>(
     retrigger_interval: Duration,
     mut on_progress: P,
     mut on_event: C,
-) where
+) -> BatchStats
+where
     O: UgcOps,
-    P: FnMut(f32, String),
+    P: FnMut(Step, String),
     C: FnMut(SyncBatchEvent),
 {
     let total = spec.removals.len() + spec.installs.len() + spec.updates.len();
+    let mut stats = BatchStats::default();
     if total == 0 {
-        return;
+        return stats;
     }
+    let est = &spec.estimate;
 
     let start = Instant::now();
     let mut pending_removals: Vec<PendingRemoval> = spec
@@ -1422,6 +1586,7 @@ fn sync_batch_core<O, P, C>(
         .map(|(wid, title)| PendingRemoval {
             workshop_id: *wid,
             title: title.clone(),
+            weight: est.removal_secs,
             dispatched_at: None,
             retried_in_settle: false,
             phase: RemovalPhase::Queued { ready_at: start, attempts: 0 },
@@ -1435,6 +1600,7 @@ fn sync_batch_core<O, P, C>(
             title: title.clone(),
             retried_subscribe: false,
             phase: InstallPhase::Queued { ready_at: start, attempts: 0 },
+            load: DownloadLoad::new(est, est.bytes_for(*wid, false)),
         })
         .collect();
     let mut pending_updates: Vec<PendingUpdate> = spec
@@ -1444,8 +1610,11 @@ fn sync_batch_core<O, P, C>(
             workshop_id: *wid,
             title: title.clone(),
             watch: UpdateWatch::new(start),
+            load: DownloadLoad::new(est, est.bytes_for(*wid, true)),
         })
         .collect();
+    let mut scale = BatchScale::new(batch_load(&pending_removals, &pending_installs, &pending_updates, est).0);
+    let mut prev_tick = start;
 
     if !pending_updates.is_empty() {
         let update_wids: Vec<u64> = pending_updates.iter().map(|u| u.workshop_id).collect();
@@ -1475,10 +1644,15 @@ fn sync_batch_core<O, P, C>(
                 on_event(SyncBatchEvent::UpdateDone(u.workshop_id, Err(err())));
             }
             on_event(SyncBatchEvent::TickFlush);
-            return;
+            return stats;
         }
 
         let now = Instant::now();
+        let tick_secs = now.duration_since(prev_tick).as_secs_f32();
+        prev_tick = now;
+        if pending_installs.iter().any(|i| i.load.active) || pending_updates.iter().any(|u| u.load.active) {
+            stats.active_download_secs += tick_secs;
+        }
 
         // 1. Dispatch a concurrent window of SubscribeItem / UnsubscribeItem RPCs.
         dispatch_rpc_window(
@@ -1540,7 +1714,6 @@ fn sync_batch_core<O, P, C>(
         }
 
         let mut retrigger_dls: Vec<u64> = Vec::new();
-        let mut active_frac_sum = 0.0f32;
         let mut active_downloads = 0usize;
         let mut spotlight_dl: Option<(bool, String, u64, u64)> = None;
 
@@ -1578,7 +1751,6 @@ fn sync_batch_core<O, P, C>(
                         rem_done.push((idx, Ok(())));
                         continue;
                     }
-                    active_frac_sum += 0.85;
                 } else if let Some(code) = *fail_if_subscribed {
                     rem_done.push((
                         idx,
@@ -1592,7 +1764,6 @@ fn sync_batch_core<O, P, C>(
                     if !retried && now.duration_since(*started_at) > Duration::from_secs(4) {
                         requeue = true;
                     }
-                    active_frac_sum += 0.50;
                 }
 
                 if now.duration_since(dispatched_at) > spec.uninstall_timeout {
@@ -1616,6 +1787,10 @@ fn sync_batch_core<O, P, C>(
         }
         for (idx, res) in rem_done.into_iter().rev() {
             let done_item = pending_removals.remove(idx);
+            if res.is_ok() {
+                stats.removals += 1;
+                stats.removal_wall = now.duration_since(start).as_secs_f32();
+            }
             finished += 1;
             completed_this_tick = true;
             on_event(SyncBatchEvent::RemovalDone(done_item.workshop_id, res));
@@ -1687,30 +1862,33 @@ fn sync_batch_core<O, P, C>(
                 last_progress_at,
                 last_trigger_at,
                 last_bytes,
-                fraction,
             } = &mut item.phase
             {
+                let load = &mut item.load;
+                load.active = is_actively_downloading;
+                load.step_frac = load.step_frac.max(DL_STEP_QUEUED);
                 if let Some((got, tot)) = dl {
                     if got > *last_bytes {
                         *last_bytes = got;
                         *last_progress_at = now;
                         batch_dl_progress_at = now;
                     }
-                    *fraction = (got as f32 / tot.max(1) as f32).clamp(0.12, 0.99);
-                    active_frac_sum += *fraction;
+                    if load.observe_total(est, tot) != 0.0 {
+                        scale.resized();
+                    }
+                    load.byte_frac = load.byte_frac.max((got as f32 / tot.max(1) as f32).clamp(0.0, 1.0));
+                    if got >= tot && tot > 0 {
+                        load.step_frac = DL_STEP_UNPACKING;
+                    }
                     active_downloads += 1;
                     if spotlight_dl.is_none() {
                         spotlight_dl = Some((false, item.title.clone(), got, tot));
                     }
                 } else if is_installed {
-                    *fraction = 0.95;
-                    active_frac_sum += 0.95;
+                    load.byte_frac = 1.0;
+                    load.step_frac = DL_STEP_UNPACKING;
                 } else if is_downloading {
-                    *fraction = (*fraction).max(0.15);
-                    active_frac_sum += *fraction;
                     active_downloads += 1;
-                } else {
-                    active_frac_sum += *fraction;
                 }
 
                 if !retried_sub
@@ -1795,6 +1973,13 @@ fn sync_batch_core<O, P, C>(
         }
         for (idx, res) in ins_done.into_iter().rev() {
             let done_item = pending_installs.remove(idx);
+            if res.is_ok() {
+                stats.downloads += 1;
+                stats.download_wall = now.duration_since(start).as_secs_f32();
+                if done_item.load.byte_frac > 0.0 {
+                    stats.bytes += done_item.load.bytes as u64;
+                }
+            }
             finished += 1;
             completed_this_tick = true;
             on_event(SyncBatchEvent::InstallDone(done_item.workshop_id, res));
@@ -1823,8 +2008,21 @@ fn sync_batch_core<O, P, C>(
                         last_retrigger_at = now;
                         retrigger_dls.push(u.workshop_id);
                     }
-                    active_frac_sum += u.watch.fraction;
+                    u.load.active = is_actively_downloading;
+                    u.load.byte_frac = u.load.byte_frac.max(u.watch.fraction);
+                    let step = if u.watch.saw_busy && u.watch.clean_since.is_some() {
+                        u.load.byte_frac = 1.0;
+                        DL_STEP_UNPACKING
+                    } else if u.watch.saw_busy {
+                        DL_STEP_QUEUED
+                    } else {
+                        DL_STEP_REQUESTED
+                    };
+                    u.load.step_frac = u.load.step_frac.max(step);
                     if let Some((got, tot)) = poll.download {
+                        if u.load.observe_total(est, tot) != 0.0 {
+                            scale.resized();
+                        }
                         active_downloads += 1;
                         if spotlight_dl.is_none() {
                             spotlight_dl = Some((true, u.title.clone(), got, tot));
@@ -1865,6 +2063,13 @@ fn sync_batch_core<O, P, C>(
         }
         for (idx, res) in upd_done.into_iter().rev() {
             let done_item = pending_updates.remove(idx);
+            if res.is_ok() {
+                stats.downloads += 1;
+                stats.download_wall = now.duration_since(start).as_secs_f32();
+                if done_item.load.byte_frac > 0.0 {
+                    stats.bytes += done_item.load.bytes as u64;
+                }
+            }
             finished += 1;
             completed_this_tick = true;
             on_event(SyncBatchEvent::UpdateDone(done_item.workshop_id, res));
@@ -1877,19 +2082,9 @@ fn sync_batch_core<O, P, C>(
             on_event(SyncBatchEvent::TickFlush);
         }
 
-        active_frac_sum += pending_removals
-            .iter()
-            .filter(|r| matches!(r.phase, RemovalPhase::Unsubscribing { .. }))
-            .count() as f32
-            * 0.25
-            + pending_installs
-                .iter()
-                .filter(|i| matches!(i.phase, InstallPhase::Subscribing { .. }))
-                .count() as f32
-                * 0.08;
-
         let remaining = pending_removals.len() + pending_installs.len() + pending_updates.len();
-        let overall = ((finished as f32 + active_frac_sum) / total as f32).clamp(0.0, 1.0);
+        let (left, under_way) = batch_load(&pending_removals, &pending_installs, &pending_updates, est);
+        let step = scale.step(left, under_way);
         let label = format_batch_label(
             (finished + 1).min(total),
             total,
@@ -1900,12 +2095,13 @@ fn sync_batch_core<O, P, C>(
             &pending_installs,
             &pending_updates,
         );
-        on_progress(overall, label);
+        on_progress(step, label);
 
         if remaining > 0 && !poll_interval.is_zero() {
             thread::sleep(poll_interval);
         }
     }
+    stats
 }
 
 /// What one polled item update has come to.
@@ -2273,6 +2469,7 @@ mod tests {
             uninstall_timeout: timeout,
             install_timeout: timeout,
             update_timeout: timeout,
+            estimate: BatchEstimate::default(),
         }
     }
 
@@ -2830,6 +3027,7 @@ mod tests {
             uninstall_timeout: Duration::from_millis(80),
             install_timeout: Duration::from_millis(80),
             update_timeout: Duration::from_millis(80),
+            estimate: BatchEstimate::default(),
         };
         let mut install_ok = false;
         let mut update_ok = None;
@@ -2853,5 +3051,540 @@ mod tests {
             matches!(update_ok, Some(Ok(true))),
             "queued update should succeed after slow install finishes, got: {update_ok:?}"
         );
+    }
+
+    fn progress_estimate(download_secs: f32, bytes_per_sec: f32, sizes: HashMap<u64, u64>) -> BatchEstimate {
+        BatchEstimate {
+            removal_secs: 0.1,
+            download_secs,
+            bytes_per_sec,
+            sizes,
+        }
+    }
+
+    #[test]
+    fn batch_scale_absorbs_size_surprises_without_going_back_or_jumping() {
+        let mut scale = BatchScale::new(10.0);
+        assert!((scale.step(6.0, 2.0).done - 0.4).abs() < 1e-5);
+        // A download turned out 10 s bigger: nothing done is taken back.
+        scale.resized();
+        let s = scale.step(16.0, 12.0);
+        assert!((s.done - 0.4).abs() < 1e-5);
+        assert!(s.ceiling > s.done && s.ceiling <= 1.0);
+        // Half of what was left since then is half of the rest of the bar.
+        assert!((scale.step(8.0, 4.0).done - 0.7).abs() < 1e-5);
+        // A download turned out smaller: no jump either.
+        scale.resized();
+        assert!((scale.step(2.0, 2.0).done - 0.7).abs() < 1e-5);
+        // Work that comes back (a retried removal) never pulls the bar back.
+        assert!((scale.step(3.0, 3.0).done - 0.7).abs() < 1e-5);
+        assert!((scale.step(0.0, 0.0).done - 1.0).abs() < 1e-5);
+    }
+
+    /// The mock reports 100 bytes per step, so `steps × 100` is an item's size.
+    fn exact_sizes(steps: &HashMap<u64, u64>) -> HashMap<u64, u64> {
+        steps.iter().map(|(&w, &n)| (w, n * 100)).collect()
+    }
+
+    #[test]
+    fn batch_progress_weights_downloads_by_size() {
+        let dir = std::env::temp_dir().join(format!("progressionupdt-ugc-weights-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let steps = HashMap::from([(101, 40), (102, 2)]);
+        let ops = SerialDownloadOps::new(dir.clone(), steps.clone(), Duration::from_millis(2));
+        let installs = vec![(101, "Big".to_string()), (102, "Small".to_string())];
+        let mut spec = test_spec(&[], &installs, &dir, Duration::from_secs(5));
+        spec.estimate = progress_estimate(0.05, 1000.0, exact_sizes(&steps));
+
+        let last = RefCell::new(Step::default());
+        let seen = RefCell::new(Vec::new());
+        let mut done_when_big_finished = None;
+        sync_batch_core(
+            &ops,
+            &spec,
+            Duration::from_millis(1),
+            Duration::from_secs(4),
+            |step, _| {
+                *last.borrow_mut() = step;
+                seen.borrow_mut().push(step);
+            },
+            |ev| {
+                if let SyncBatchEvent::InstallDone(101, Ok(())) = ev {
+                    done_when_big_finished = Some(last.borrow().done);
+                }
+            },
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // The big mod is ~94% of the work, not half of it.
+        let at_big = done_when_big_finished.expect("big mod installed");
+        assert!(at_big > 0.8, "big mod finished at {at_big}");
+        let seen = seen.into_inner();
+        // Exact sizes: the real share done never goes back, and ends at 100%.
+        for pair in seen.windows(2) {
+            assert!(pair[1].done >= pair[0].done - 1e-5, "went back: {pair:?}");
+        }
+        assert!((seen.last().unwrap().done - 1.0).abs() < 1e-5);
+    }
+
+    /// Tiny deterministic generator for the fuzz tests.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            ((self.next() * n as f32) as usize).min(n - 1)
+        }
+    }
+
+    /// Random batches (sizes, Web API sizes right, far off or missing, odd
+    /// speeds): every report stays inside 0..=1 with the ceiling on or above
+    /// the work done, the eta is sane, the work done never goes back, there
+    /// is always work under way until the batch ends (the bar is never left
+    /// with nowhere to go), and it ends at 100%.
+    #[test]
+    fn fuzz_batch_progress_reports() {
+        let mut rng = Lcg(0xba7c4);
+        for case in 0..36 {
+            let dir = std::env::temp_dir().join(format!("progressionupdt-ugc-fuzz-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let n_installs = 1 + rng.below(5);
+            // A few cases carry an update (each waits out Steam's settle time).
+            let n_updates = usize::from(case % 9 == 0);
+            let mut steps = HashMap::new();
+            let installs: Vec<(u64, String)> = (0..n_installs)
+                .map(|i| {
+                    let wid = 100 + i as u64;
+                    steps.insert(wid, 1 + rng.below(25) as u64);
+                    (wid, format!("Mod {wid}"))
+                })
+                .collect();
+            let updates: Vec<(u64, String)> = (0..n_updates)
+                .map(|i| {
+                    let wid = 900 + i as u64;
+                    steps.insert(wid, 1 + rng.below(10) as u64);
+                    (wid, format!("Update {wid}"))
+                })
+                .collect();
+            let mut ops = SerialDownloadOps::new(dir.clone(), steps.clone(), Duration::from_millis(1));
+            ops.update_wids.extend(updates.iter().map(|(w, _)| *w));
+            let sizes: HashMap<u64, u64> = exact_sizes(&steps)
+                .into_iter()
+                .filter_map(|(w, s)| match rng.below(4) {
+                    0 => Some((w, s)),
+                    1 => Some((w, s * 10)),
+                    2 => Some((w, (s / 10).max(1))),
+                    _ => None,
+                })
+                .collect();
+            let spec = SyncBatchSpec {
+                removals: &[],
+                installs: &installs,
+                updates: &updates,
+                workshop_content_dir: Some(&dir),
+                uninstall_timeout: Duration::from_secs(5),
+                install_timeout: Duration::from_secs(5),
+                update_timeout: Duration::from_secs(5),
+                estimate: progress_estimate(0.01 + rng.next() * 2.0, 100.0 + rng.next() * 1e5, sizes),
+            };
+            let mut seen = Vec::new();
+            let mut ok = 0usize;
+            sync_batch_core(
+                &ops,
+                &spec,
+                Duration::from_millis(1),
+                Duration::from_secs(4),
+                |step, _| seen.push(step),
+                |ev| match ev {
+                    SyncBatchEvent::InstallDone(_, Ok(())) | SyncBatchEvent::UpdateDone(_, Ok(_)) => ok += 1,
+                    _ => {}
+                },
+            );
+            let _ = fs::remove_dir_all(&dir);
+            assert_eq!(ok, n_installs + n_updates, "case {case}: items failed");
+            for s in &seen {
+                assert!((0.0..=1.0).contains(&s.done), "case {case}: {s:?}");
+                assert!(s.ceiling >= s.done && s.ceiling <= 1.0, "case {case}: {s:?}");
+                assert!(s.eta.is_finite() && s.eta >= 0.0, "case {case}: {s:?}");
+                if s.done < 1.0 - 1e-5 {
+                    assert!(s.ceiling > s.done, "case {case}: nothing under way mid-batch: {s:?}");
+                }
+            }
+            for pair in seen.windows(2) {
+                assert!(pair[1].done >= pair[0].done, "case {case}: went back {pair:?}");
+            }
+            assert!((seen.last().unwrap().done - 1.0).abs() < 1e-5, "case {case}");
+        }
+    }
+
+    /// A real batch through the shown bar: it never goes back, never sits
+    /// still for long while the batch runs, and fills when the batch is done.
+    #[test]
+    fn shown_bar_keeps_moving_through_a_batch() {
+        use crate::progress::Progress;
+        use crate::ui::state::Meter;
+
+        let dir = std::env::temp_dir().join(format!("progressionupdt-ugc-meter-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let steps: HashMap<u64, u64> = HashMap::from([(101, 30), (102, 4), (103, 60), (104, 10)]);
+        let ops = SerialDownloadOps::new(dir.clone(), steps.clone(), Duration::from_millis(4));
+        let installs: Vec<(u64, String)> = (101..=104).map(|w| (w, format!("Mod {w}"))).collect();
+        let mut spec = test_spec(&[], &installs, &dir, Duration::from_secs(5));
+        // 100 bytes every 4 ms, a little time per item: roughly what the mock does.
+        spec.estimate = progress_estimate(0.02, 25_000.0, exact_sizes(&steps));
+
+        let start = Instant::now();
+        let mut meter = Meter::default();
+        meter.restart(&Progress::at(0.0, ""), start);
+        let mut trace: Vec<(Instant, f32)> = Vec::new();
+        sync_batch_core(
+            &ops,
+            &spec,
+            Duration::from_millis(1),
+            Duration::from_secs(4),
+            |step, label| {
+                let now = Instant::now();
+                meter.sample(
+                    &Progress {
+                        fraction: step.done,
+                        ceiling: step.ceiling,
+                        eta: step.eta,
+                        label,
+                    },
+                    now,
+                );
+                trace.push((now, meter.tick(now)));
+            },
+            |_| {},
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let end = Instant::now();
+        let job = end.duration_since(start).as_secs_f32();
+
+        for pair in trace.windows(2) {
+            assert!(pair[1].1 >= pair[0].1, "went back");
+        }
+        // One pixel of the Apply bar's ~318 px track.
+        let pixel = 1.0 / 318.0;
+        let mut still_since = start;
+        let mut last_value = 0.0f32;
+        let mut longest_still = 0.0f32;
+        for &(at, v) in &trace {
+            if v - last_value >= pixel {
+                last_value = v;
+                still_since = at;
+            }
+            longest_still = longest_still.max(at.duration_since(still_since).as_secs_f32());
+        }
+        assert!(
+            longest_still < (job * 0.2).max(0.05),
+            "sat still for {longest_still:.3}s of a {job:.3}s batch"
+        );
+
+        meter.sample(&Progress::at(1.0, "Done!"), end);
+        let mut now = end;
+        for _ in 0..60 {
+            now += Duration::from_millis(16);
+            meter.tick(now);
+        }
+        assert!(meter.is_full());
+    }
+
+    /// Steam as it behaves in practice, on a fast clock: RPCs that take a
+    /// while, one download at a time at an uneven speed with stalls, an unpack
+    /// pause once the bytes are in, queue gaps between items.
+    struct SimSteam {
+        workshop_dir: PathBuf,
+        rng: RefCell<Lcg>,
+        sizes: HashMap<u64, u64>,
+        speed: f32,
+        next_handle: RefCell<u64>,
+        calls: RefCell<HashMap<u64, Instant>>,
+        unsubscribed: RefCell<HashMap<u64, Instant>>,
+        queue: RefCell<Vec<u64>>,
+        got: RefCell<HashMap<u64, f32>>,
+        unpack_until: RefCell<HashMap<u64, Instant>>,
+        installed: RefCell<std::collections::HashSet<u64>>,
+        stall_until: RefCell<Instant>,
+        gap_until: RefCell<Instant>,
+        last_poll: RefCell<Instant>,
+    }
+
+    impl SimSteam {
+        fn new(workshop_dir: PathBuf, seed: u64, sizes: HashMap<u64, u64>, speed: f32) -> Self {
+            let now = Instant::now();
+            Self {
+                workshop_dir,
+                rng: RefCell::new(Lcg(seed)),
+                sizes,
+                speed,
+                next_handle: RefCell::new(1),
+                calls: RefCell::new(HashMap::new()),
+                unsubscribed: RefCell::new(HashMap::new()),
+                queue: RefCell::new(Vec::new()),
+                got: RefCell::new(HashMap::new()),
+                unpack_until: RefCell::new(HashMap::new()),
+                installed: RefCell::new(Default::default()),
+                stall_until: RefCell::new(now),
+                gap_until: RefCell::new(now),
+                last_poll: RefCell::new(now),
+            }
+        }
+        fn rand(&self) -> f32 {
+            self.rng.borrow_mut().next()
+        }
+        fn handles(&self, wids: &[u64]) -> Vec<u64> {
+            let now = Instant::now();
+            wids.iter()
+                .map(|_| {
+                    let mut h = self.next_handle.borrow_mut();
+                    *h += 1;
+                    let ready = now + Duration::from_secs_f32(0.05 + self.rand() * 0.4);
+                    self.calls.borrow_mut().insert(*h, ready);
+                    *h
+                })
+                .collect()
+        }
+    }
+
+    impl UgcOps for SimSteam {
+        fn is_broken(&self) -> bool {
+            false
+        }
+        fn subscribe_many(&self, wids: &[u64]) -> Vec<u64> {
+            self.handles(wids)
+        }
+        fn unsubscribe_many(&self, wids: &[u64]) -> Vec<u64> {
+            let now = Instant::now();
+            for &w in wids {
+                let at = now + Duration::from_secs_f32(0.1 + self.rand() * 0.5);
+                self.unsubscribed.borrow_mut().insert(w, at);
+            }
+            self.handles(wids)
+        }
+        fn poll_calls(&self, calls: &[(u64, ApiCallKind)]) -> Vec<ApiCallStatus> {
+            let now = Instant::now();
+            calls
+                .iter()
+                .map(|(h, _)| match self.calls.borrow().get(h) {
+                    Some(ready) if *ready > now => ApiCallStatus::Pending,
+                    _ => ApiCallStatus::Ok,
+                })
+                .collect()
+        }
+        fn trigger_downloads(&self, wids: &[u64]) {
+            let mut q = self.queue.borrow_mut();
+            for &w in wids {
+                if !q.contains(&w) && !self.installed.borrow().contains(&w) {
+                    q.push(w);
+                }
+            }
+        }
+        fn poll_items(&self, wids: &[u64]) -> Vec<ItemPoll> {
+            let now = Instant::now();
+            let dt = now.duration_since(*self.last_poll.borrow()).as_secs_f32();
+            *self.last_poll.borrow_mut() = now;
+            let front = self.queue.borrow().first().copied();
+            if let Some(front) = front
+                && now >= *self.gap_until.borrow()
+            {
+                let size = self.sizes[&front] as f32;
+                let unpacking = self.unpack_until.borrow().get(&front).copied();
+                match unpacking {
+                    Some(until) if now >= until => {
+                        let about = self.workshop_dir.join(front.to_string()).join("About");
+                        let _ = fs::create_dir_all(&about);
+                        let _ = fs::write(about.join("About.xml"), "<ModMetaData/>");
+                        self.installed.borrow_mut().insert(front);
+                        self.queue.borrow_mut().remove(0);
+                        *self.gap_until.borrow_mut() = now + Duration::from_secs_f32(self.rand() * 0.3);
+                    }
+                    Some(_) => {}
+                    None => {
+                        if now >= *self.stall_until.borrow() {
+                            if self.rand() < 0.02 {
+                                *self.stall_until.borrow_mut() = now + Duration::from_secs_f32(0.3 + self.rand() * 1.2);
+                            } else {
+                                let speed = self.speed * (0.3 + self.rand() * 1.4);
+                                let mut got = self.got.borrow_mut();
+                                let g = got.entry(front).or_insert(0.0);
+                                *g = (*g + speed * dt).min(size);
+                                if *g >= size {
+                                    let unpack = 0.05 + size / self.speed * 0.15 * self.rand();
+                                    self.unpack_until.borrow_mut().insert(front, now + Duration::from_secs_f32(unpack));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let q = self.queue.borrow();
+            let got = self.got.borrow();
+            wids.iter()
+                .map(|w| {
+                    if let Some(at) = self.unsubscribed.borrow().get(w) {
+                        let state = if now >= *at { 0 } else { ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED };
+                        return ItemPoll { state, download: None };
+                    }
+                    if self.installed.borrow().contains(w) {
+                        return ItemPoll { state: ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED, download: None };
+                    }
+                    if q.first() == Some(w) && now >= *self.gap_until.borrow() {
+                        let size = self.sizes[w];
+                        let g = got.get(w).copied().unwrap_or(0.0) as u64;
+                        return ItemPoll {
+                            state: ITEM_STATE_SUBSCRIBED | ITEM_STATE_DOWNLOADING,
+                            download: Some((g, size)),
+                        };
+                    }
+                    if q.contains(w) {
+                        return ItemPoll { state: ITEM_STATE_SUBSCRIBED | ITEM_STATE_DOWNLOAD_PENDING, download: None };
+                    }
+                    ItemPoll { state: ITEM_STATE_SUBSCRIBED, download: None }
+                })
+                .collect()
+        }
+    }
+
+    /// Whole simulated Apply jobs (stages with mis-estimated durations, a
+    /// batch on `SimSteam`, sizes the Web API got wrong) shown through the
+    /// meter at 60 fps. Writes one CSV per job (seconds, real, ceiling, shown)
+    /// to `$PU_SIM_OUT` for plotting, and checks the shown bar never sits
+    /// still for long. Slow, so it runs on request:
+    /// `PU_SIM_OUT=/tmp/sim cargo test simulate_apply_jobs -- --ignored`.
+    #[test]
+    #[ignore]
+    fn simulate_apply_jobs() {
+        use crate::progress::{
+            BATCH, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Timings, Tracker,
+        };
+        use crate::ui::state::Meter;
+        use std::sync::mpsc;
+
+        let out = std::env::var("PU_SIM_OUT").ok().map(PathBuf::from);
+        let mut rng = Lcg(0x51a1);
+        for job in 0..8 {
+            let dir = std::env::temp_dir().join(format!("progressionupdt-sim-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let n_installs = 2 + rng.below(9);
+            let n_removals = rng.below(12);
+            let mut sizes = HashMap::new();
+            let installs: Vec<(u64, String)> = (0..n_installs)
+                .map(|i| {
+                    let wid = 1000 + i as u64;
+                    // Mostly small mods, now and then a huge one.
+                    let mb = if rng.next() < 0.15 { 40.0 + rng.next() * 160.0 } else { 0.1 + rng.next() * 12.0 };
+                    sizes.insert(wid, (mb * 1024.0 * 1024.0) as u64);
+                    (wid, format!("Mod {wid}"))
+                })
+                .collect();
+            let removals: Vec<(u64, String)> =
+                (0..n_removals).map(|i| (5000 + i as u64, format!("Old {i}"))).collect();
+            // Web API sizes: right, far off or missing.
+            let hints: HashMap<u64, u64> = sizes
+                .iter()
+                .filter_map(|(&w, &s)| match rng.below(5) {
+                    0 => None,
+                    1 => Some((w, s * 4)),
+                    2 => Some((w, s / 4)),
+                    _ => Some((w, s)),
+                })
+                .collect();
+            let speed = (25.0 + rng.next() * 60.0) * 1024.0 * 1024.0;
+            let ops = SimSteam::new(dir.clone(), 7 + job, sizes, speed);
+            // Learned timings that are sometimes badly off.
+            let timings = Timings::default();
+            let mut estimate = BatchEstimate::from_timings(&timings, hints);
+            estimate.bytes_per_sec = speed * (0.4 + rng.next() * 1.5);
+            estimate.download_secs = 0.3 + rng.next() * 0.6;
+            estimate.removal_secs = 0.05 + rng.next() * 0.3;
+            let open_secs = if rng.next() < 0.3 { 2.5 + rng.next() * 3.0 } else { 0.3 + rng.next() };
+
+            let (tx, rx) = mpsc::channel::<Option<Progress>>();
+            let display = std::thread::spawn(move || {
+                let start = Instant::now();
+                let mut meter = Meter::default();
+                meter.restart(&Progress::at(0.0, ""), start);
+                let mut last = Progress::at(0.0, "");
+                let mut rows = Vec::new();
+                let mut done_at = None;
+                loop {
+                    let now = Instant::now();
+                    loop {
+                        match rx.try_recv() {
+                            Ok(Some(p)) => {
+                                meter.sample(&p, now);
+                                last = p;
+                            }
+                            Ok(None) => {
+                                done_at.get_or_insert(now);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let shown = meter.tick(now);
+                    rows.push((now.duration_since(start).as_secs_f32(), last.fraction, last.ceiling, shown));
+                    if done_at.is_some_and(|d| now.duration_since(d) > Duration::from_millis(500)) {
+                        return rows;
+                    }
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            });
+
+            let sink = tx.clone();
+            let mut tracker =
+                Tracker::new(&timings, &[SYNC_PREPARE, STEAM_OPEN, BATCH, SYNC_FINISH], move |p| {
+                    let _ = sink.send(Some(p));
+                });
+            let wids: Vec<u64> = installs.iter().map(|(w, _)| *w).collect();
+            tracker.set_secs(BATCH, estimate.batch_secs(removals.len(), &wids, &[]));
+            tracker.enter(SYNC_PREPARE, "Reading");
+            std::thread::sleep(Duration::from_secs_f32(0.1 + rng.next() * 0.3));
+            tracker.enter_keep_label(STEAM_OPEN);
+            std::thread::sleep(Duration::from_secs_f32(open_secs));
+            let spec = SyncBatchSpec {
+                removals: &removals,
+                installs: &installs,
+                updates: &[],
+                workshop_content_dir: Some(&dir),
+                uninstall_timeout: Duration::from_secs(20),
+                install_timeout: Duration::from_secs(20),
+                update_timeout: Duration::from_secs(20),
+                estimate,
+            };
+            tracker.enter_keep_label(BATCH);
+            sync_batch_core(&ops, &spec, DEFAULT_POLL_INTERVAL, Duration::from_secs(4), |step, label| {
+                tracker.step(step, label)
+            }, |_| {});
+            tracker.enter(SYNC_FINISH, "Flushing");
+            std::thread::sleep(Duration::from_secs_f32(0.2 + rng.next() * 0.8));
+            tracker.complete("Done!");
+            let _ = tx.send(None);
+            let rows = display.join().unwrap();
+            let _ = fs::remove_dir_all(&dir);
+
+            if let Some(out) = &out {
+                fs::create_dir_all(out).unwrap();
+                let mut csv = String::from("t,real,ceiling,shown\n");
+                for (t, r, c, v) in &rows {
+                    csv.push_str(&format!("{t:.3},{r:.5},{c:.5},{v:.5}\n"));
+                }
+                fs::write(out.join(format!("job{job}.csv")), csv).unwrap();
+            }
+            // Before "Done!", never more than a second without a visible pixel of motion.
+            let end = rows.iter().find(|r| r.1 >= 1.0).map_or(f32::MAX, |r| r.0);
+            let mut still_since = 0.0;
+            let mut last_v = 0.0;
+            for &(t, _, _, v) in rows.iter().filter(|r| r.0 < end) {
+                if v - last_v >= 1.0 / 318.0 {
+                    last_v = v;
+                    still_since = t;
+                }
+                assert!(t - still_since < 1.0, "job {job}: still from {still_since:.2}s to {t:.2}s");
+            }
+            assert!(rows.last().unwrap().3 >= 1.0, "job {job} never filled");
+        }
     }
 }

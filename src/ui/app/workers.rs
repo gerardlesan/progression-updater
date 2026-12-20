@@ -2,7 +2,7 @@
 //! and a reactive async channel loop that delivers results onto the UI thread
 //! with zero polling and zero idle CPU.
 
-use super::{ApplyState, PreviewSlot, ProgressionApp, RefreshProgress, SyncJobKind};
+use super::{ApplyState, PreviewSlot, ProgressionApp, SyncJobKind};
 use crate::diff::ModPreviewData;
 use crate::local_mods::LocalModIndex;
 use crate::mods_config::ModsConfig;
@@ -12,9 +12,10 @@ use crate::safety::{
     collect_removal_candidates,
 };
 use crate::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
+use crate::progress::{self, Progress, Step, Tracker};
 use crate::steam_web::SteamWebClient;
 use crate::sync::{
-    DeleteTarget, SyncActionItem, SyncOutcome, SyncProgress, execute_permanent_delete,
+    DeleteTarget, SyncActionItem, SyncOutcome, execute_permanent_delete,
     execute_sync,
 };
 use crate::ui::state::Tone;
@@ -136,7 +137,7 @@ const DELTA_FRESH_AGE_HOURS: i64 = 1;
 const DEAD_ID_TTL_HOURS: i64 = 24;
 
 pub(crate) enum WorkerEvent {
-    RefreshProgress(RefreshProgress),
+    RefreshProgress(Progress),
     RefreshComplete(Result<RefreshPayload, String>),
     MetaFetched {
         items: HashMap<u64, Arc<WorkshopItemMeta>>,
@@ -153,7 +154,7 @@ pub(crate) enum WorkerEvent {
         target: crate::ui::discovery::ThumbTarget,
         path: Option<PathBuf>,
     },
-    SyncProgress(SyncProgress),
+    SyncProgress(Progress),
     SyncFinished {
         job: SyncJobKind,
         result: Result<SyncOutcome, String>,
@@ -290,15 +291,13 @@ impl ProgressionApp {
     fn handle_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
         match ev {
             WorkerEvent::RefreshProgress(progress) => {
-                self.refresh_progress = progress;
+                self.refresh_meter.sample(&progress, Instant::now());
             }
             WorkerEvent::RefreshComplete(Ok(payload)) => {
                 self.is_refreshing = false;
                 self.has_confirmed_delta = true;
-                self.refresh_progress = RefreshProgress {
-                    fraction: 1.0,
-                    label: "Up to date".into(),
-                };
+                self.refresh_meter
+                    .sample(&Progress::at(1.0, "Up to date"), Instant::now());
                 self.refresh_error = None;
                 self.upstream_live_ids = payload.upstream_live_ids;
                 self.raw_upstream_ids = payload.raw_upstream_ids.clone();
@@ -382,7 +381,10 @@ impl ProgressionApp {
                 }
             },
             WorkerEvent::SyncProgress(progress) => {
-                self.apply_state = ApplyState::Running(progress);
+                // A late report from a job already finished must not revive its bar.
+                if self.is_syncing() {
+                    self.apply_meter.sample(&progress, Instant::now());
+                }
             }
             WorkerEvent::SyncFinished {
                 job,
@@ -644,10 +646,7 @@ impl ProgressionApp {
                         self.selections.get_mut(GridKind::Delta).clear();
                     }
                     let generation = self.fx.next_gen();
-                    self.apply_state = ApplyState::Done {
-                        at: Instant::now(),
-                        generation,
-                    };
+                    self.finish_apply_job(generation);
                     let n = outcome.succeeded.len();
                     let msg = match job {
                         SyncJobKind::Delete if n > 0 => {
@@ -752,10 +751,8 @@ impl ProgressionApp {
             return;
         }
         self.is_refreshing = true;
-        self.refresh_progress = RefreshProgress {
-            fraction: 0.06,
-            label: "Scanning local mods & cache…".into(),
-        };
+        self.refresh_meter
+            .restart(&Progress::at(0.0, "Scanning local mods & cache…"), Instant::now());
         let tx = self.event_tx.clone();
         let dirs = self.dirs.clone();
         let paths = self.paths.clone();
@@ -771,14 +768,24 @@ impl ProgressionApp {
         };
 
         thread::spawn(move || {
-            let emit = |fraction: f32, label: String| {
-                let _ = tx.send_blocking(WorkerEvent::RefreshProgress(RefreshProgress {
-                    fraction,
-                    label,
-                }));
-            };
+            let timings = progress::timings(&dirs);
+            let metadata_secs = timings.get(progress::REFRESH_METADATA);
+            let progress_tx = tx.clone();
+            let mut tracker = Tracker::new(
+                &timings,
+                &[
+                    progress::REFRESH_SCAN,
+                    progress::REFRESH_COLLECTIONS,
+                    progress::REFRESH_METADATA,
+                    progress::REFRESH_AUTHORS,
+                    progress::REFRESH_SAVE,
+                ],
+                move |p| {
+                    let _ = progress_tx.send_blocking(WorkerEvent::RefreshProgress(p));
+                },
+            );
             let res = (|| -> anyhow::Result<RefreshPayload> {
-                emit(0.10, "Reading ModsConfig.xml & cache…".into());
+                tracker.enter(progress::REFRESH_SCAN, "Reading ModsConfig.xml & cache…");
                 let mods_config = ModsConfig::load(&paths.mods_config_path)?;
                 let target_ver = mods_config.major_minor();
                 let (local_index, mut cache) = std::thread::scope(|s| {
@@ -798,7 +805,7 @@ impl ProgressionApp {
                     Ok::<_, anyhow::Error>((local, cache))
                 })?;
 
-                emit(0.28, "Checking Steam Workshop collections…".into());
+                tracker.enter(progress::REFRESH_COLLECTIONS, "Checking Steam Workshop collections…");
                 let client = match shared_client {
                     Some(c) => c,
                     None => SteamWebClient::new()?,
@@ -860,15 +867,26 @@ impl ProgressionApp {
                 let mut fetched_live: HashMap<u64, Arc<WorkshopItemMeta>> = HashMap::new();
                 let mut fetched_dead: HashSet<u64> = HashSet::new();
                 if !ids_to_fetch.is_empty() {
+                    // Batches of 100 IDs, four fetched at a time.
+                    let batches = ids_to_fetch.len().div_ceil(100);
+                    let fetch_step = |done: usize| {
+                        let in_flight = (batches - done.min(batches)).min(4);
+                        let share = in_flight as f32 / batches as f32;
+                        Step {
+                            ceiling: (done + in_flight) as f32 / batches as f32,
+                            eta: metadata_secs * share,
+                            ..Step::counted(done, batches, 0.0)
+                        }
+                    };
+                    tracker.enter(
+                        progress::REFRESH_METADATA,
+                        format!("Fetching Workshop metadata (0/{batches})…"),
+                    );
+                    tracker.step(fetch_step(0), format!("Fetching Workshop metadata (0/{batches})…"));
                     let (live_map, dead_set) =
                         client.fetch_file_details_with_progress(&ids_to_fetch, |done, total| {
-                            let frac = if total > 0 {
-                                0.34 + 0.58 * (done as f32 / total as f32)
-                            } else {
-                                0.92
-                            };
-                            emit(
-                                frac,
+                            tracker.step(
+                                fetch_step(done),
                                 format!("Fetching Workshop metadata ({done}/{total})…"),
                             );
                         })?;
@@ -906,6 +924,7 @@ impl ProgressionApp {
                     .filter(|wid| !local_index.by_workshop_id.contains_key(wid))
                     .collect();
                 if !addition_wids.is_empty() {
+                    tracker.enter_keep_label(progress::REFRESH_AUTHORS);
                     let mut known_creators = build_known_creators(&local_index, &cache.items);
                     let updated_author_wids = client.resolve_missing_authors(
                         &mut cache.items,
@@ -919,6 +938,7 @@ impl ProgressionApp {
                     }
                 }
 
+                tracker.enter(progress::REFRESH_SAVE, "Computing delta…");
                 if !fetched_live.is_empty() || !fetched_dead.is_empty() {
                     let _ = MetadataCache::update_on_disk(&dirs, |disk| {
                         for (wid, meta) in fetched_live {
@@ -933,7 +953,6 @@ impl ProgressionApp {
                     });
                 }
 
-                emit(0.98, "Computing delta…".into());
                 Ok(RefreshPayload {
                     upstream_live_ids,
                     raw_upstream_ids: raw_upstream_set,
@@ -943,6 +962,10 @@ impl ProgressionApp {
                     metadata_cache: cache,
                 })
             })();
+            tracker.close();
+            if res.is_ok() {
+                progress::learn(&dirs, &tracker.measured());
+            }
             let _ = tx.send_blocking(WorkerEvent::RefreshComplete(
                 res.map_err(|e| format!("{e:#}")),
             ));
@@ -986,10 +1009,7 @@ impl ProgressionApp {
         cx: &mut Context<Self>,
     ) {
         self.failed_items.clear();
-        self.apply_state = ApplyState::Running(SyncProgress {
-            fraction: 0.02,
-            label: "Starting Steam sync…".into(),
-        });
+        self.start_apply_job(Progress::at(0.0, "Starting Steam sync…"));
         let paths = self.paths.clone();
         let dirs = self.dirs.clone();
         let tx = self.event_tx.clone();
@@ -1009,23 +1029,32 @@ impl ProgressionApp {
         } else {
             None
         };
-        let cached_meta = piggyback.as_ref().map(|_| self.metadata_cache.items.clone());
+        // Bumps `Arc` refcounts only; sizes for the progress estimate are read on the worker.
+        let cached_meta = self.metadata_cache.items.clone();
         thread::spawn(move || {
             let tx_progress = tx.clone();
+            let timings = progress::timings(&dirs);
+            let mut tracker = Tracker::new(
+                &timings,
+                &crate::sync::sync_stages(piggyback.is_some()),
+                move |p| {
+                    let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(p));
+                },
+            );
+            let item_sizes = crate::sync::known_sizes(&cached_meta, items.iter().map(|i| i.workshop_id));
+            let estimate = progress::BatchEstimate::from_timings(&timings, item_sizes);
+            tracker.set_secs(progress::BATCH, crate::sync::sync_batch_secs(&estimate, &items, &[]));
             let mut extra_updates = Vec::new();
             let mut update_web_times = HashMap::new();
             let mut update_web_ok = false;
             let mut piggyback_trigger = None;
             if let Some((trigger, skip_current)) = piggyback {
                 piggyback_trigger = Some(trigger);
-                let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(SyncProgress {
-                    fraction: 0.02,
-                    label: "Checking Workshop mods for updates…".into(),
-                }));
+                tracker.enter(progress::UPDATE_CHECK, "Checking Workshop mods for updates…");
                 if let Ok(check) = crate::mod_updates::check_outdated_filtered(
                     &paths,
                     client.as_ref(),
-                    cached_meta.as_ref(),
+                    Some(&cached_meta),
                     &skip_current,
                 ) {
                     extra_updates = check.outdated;
@@ -1033,9 +1062,20 @@ impl ProgressionApp {
                     update_web_ok = check.web_error.is_none();
                 }
             }
-            let res = execute_sync(&paths, &dirs, &items, &extra_updates, is_rollback, move |progress| {
-                let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(progress));
-            });
+            let mut estimate = estimate;
+            estimate.sizes.extend(crate::sync::known_sizes(
+                &cached_meta,
+                extra_updates.iter().map(|(w, _)| *w),
+            ));
+            let res = execute_sync(
+                &paths,
+                &dirs,
+                &items,
+                &extra_updates,
+                is_rollback,
+                estimate,
+                &mut tracker,
+            );
             let _ = tx.send_blocking(WorkerEvent::SyncFinished {
                 job,
                 result: res.map_err(|e| format!("{e:#}")),
@@ -1053,10 +1093,7 @@ impl ProgressionApp {
         cx: &mut Context<Self>,
     ) {
         self.failed_items.clear();
-        self.apply_state = ApplyState::Running(SyncProgress {
-            fraction: 0.02,
-            label: "Deleting from disk…".into(),
-        });
+        self.start_apply_job(Progress::at(0.0, "Deleting from disk…"));
         let paths = self.paths.clone();
         let dirs = self.dirs.clone();
         let tx = self.event_tx.clone();

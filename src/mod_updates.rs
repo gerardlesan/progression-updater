@@ -14,7 +14,8 @@
 //! the selected branch is a beta rather than stable.
 
 use crate::app_meta::RIMWORLD_APP_ID;
-use crate::config::ResolvedPaths;
+use crate::config::{AppDirs, ResolvedPaths};
+use crate::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH};
 use crate::state_store::WorkshopItemMeta;
 use crate::steam_ugc::SteamUgcSession;
 use crate::steam_web::SteamWebClient;
@@ -291,12 +292,17 @@ impl UpdateOutcome {
 /// Steam must be running and RimWorld must not be loading mods yet.
 pub fn update_mods(
     paths: &ResolvedPaths,
+    dirs: &AppDirs,
     client: Option<&SteamWebClient>,
     cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
     skip_current: &HashMap<u64, i64>,
-    mut on_progress: impl FnMut(f32, String),
+    first_label: &str,
+    emit: impl FnMut(Progress) + Send + 'static,
 ) -> Result<UpdateOutcome> {
-    on_progress(0.03, "Checking Workshop mods for updates…".into());
+    let timings = progress::timings(dirs);
+    let mut tracker = Tracker::new(&timings, &[UPDATE_CHECK, STEAM_OPEN, BATCH, UPDATE_FINISH], emit);
+    tracker.set_secs(BATCH, timings.get(progress::ITEM_DOWNLOAD) * 3.0);
+    tracker.enter(UPDATE_CHECK, first_label);
     let check = check_outdated_filtered(paths, client, cached, skip_current)?;
     if let Some(err) = &check.web_error {
         tracing::warn!("Workshop Web API unavailable, using Steam's records only: {err}");
@@ -306,17 +312,30 @@ pub fn update_mods(
         ..UpdateOutcome::default()
     };
     if check.outdated.is_empty() {
+        tracker.close();
+        if outcome.web_ok {
+            progress::learn(dirs, &tracker.measured());
+        }
         return Ok(outcome);
     }
 
     let n = check.outdated.len();
-    on_progress(0.08, format!("Connecting to Steam to update {n} {}…", if n == 1 { "mod" } else { "mods" }));
+    let wids: Vec<u64> = check.outdated.iter().map(|(w, _)| *w).collect();
+    let sizes = cached.map(|c| crate::sync::known_sizes(c, wids.iter().copied())).unwrap_or_default();
+    let estimate = BatchEstimate::from_timings(&timings, sizes);
+    tracker.set_secs(BATCH, estimate.batch_secs(0, &[], &wids));
+    tracker.enter(
+        STEAM_OPEN,
+        format!("Connecting to Steam to update {n} {}…", if n == 1 { "mod" } else { "mods" }),
+    );
     let session = SteamUgcSession::open(&paths.steam_api_so_path)?;
     let titles: HashMap<u64, String> = check.outdated.iter().cloned().collect();
-    session.update_batch(
+    tracker.enter_keep_label(BATCH);
+    let stats = session.update_batch(
         &check.outdated,
         PER_ITEM_TIMEOUT,
-        |frac, label| on_progress(0.08 + 0.9 * frac, label),
+        estimate.clone(),
+        |step, label| tracker.step(step, label),
         |wid, result| {
             let title = titles.get(&wid).cloned().unwrap_or_else(|| wid.to_string());
             match result {
@@ -329,8 +348,15 @@ pub fn update_mods(
             }
         },
     );
+    tracker.enter_keep_label(UPDATE_FINISH);
     // Ends the helper, so Steam stops counting RimWorld as running.
     drop(session);
+    tracker.complete("Done!");
+    if outcome.failed.is_empty() && outcome.web_ok {
+        let mut samples = tracker.measured();
+        samples.extend(stats.measured(&estimate));
+        progress::learn(dirs, &samples);
+    }
     Ok(outcome)
 }
 

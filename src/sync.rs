@@ -4,8 +4,13 @@ use crate::local_mods::{
 };
 use crate::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
 use crate::process_guard::RuntimeGuardStatus;
+use crate::progress::{
+    self, BATCH, BatchEstimate, DELETE_FINISH, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE,
+    Tracker, UPDATE_CHECK,
+};
 use crate::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
 use crate::steam_ugc::{SteamUgcSession, SyncBatchEvent, SyncBatchSpec};
+use crate::state_store::WorkshopItemMeta;
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,10 +40,35 @@ pub struct DeleteTarget {
     pub folder_path: std::path::PathBuf,
 }
 
-#[derive(Debug, Clone)]
-pub struct SyncProgress {
-    pub fraction: f32,
-    pub label: String,
+/// Stages of an Apply or Rollback, with the piggybacked update check first when there is one.
+pub fn sync_stages(check_updates: bool) -> Vec<&'static str> {
+    let mut stages = Vec::with_capacity(5);
+    if check_updates {
+        stages.push(UPDATE_CHECK);
+    }
+    stages.extend([SYNC_PREPARE, STEAM_OPEN, BATCH, SYNC_FINISH]);
+    stages
+}
+
+/// Expected seconds of the Steam batch for `items` plus `updates`.
+pub fn sync_batch_secs(est: &BatchEstimate, items: &[SyncActionItem], updates: &[u64]) -> f32 {
+    let removals = items.iter().filter(|i| i.action == ChangeKind::Remove).count();
+    let installs: Vec<u64> = items
+        .iter()
+        .filter(|i| i.action == ChangeKind::Add)
+        .map(|i| i.workshop_id)
+        .collect();
+    est.batch_secs(removals, &installs, updates)
+}
+
+/// Download sizes the Web API reported for `wids`.
+pub fn known_sizes(
+    meta: &HashMap<u64, Arc<WorkshopItemMeta>>,
+    wids: impl IntoIterator<Item = u64>,
+) -> HashMap<u64, u64> {
+    wids.into_iter()
+        .filter_map(|w| meta.get(&w).map(|m| (w, m.file_size)).filter(|(_, s)| *s > 0))
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -166,17 +196,17 @@ fn record_sync_history(
 ///    checkpoints, then cleans up any leftover unsubscribed folders after the
 ///    Steamworks session closes so Steam's active download/delta-chunk jobs never
 ///    lose files mid-run.
-pub fn execute_sync<F>(
+///
+/// `tracker` holds the stages from [`sync_stages`]; `estimate` weights the batch.
+pub fn execute_sync(
     paths: &ResolvedPaths,
     dirs: &AppDirs,
     items: &[SyncActionItem],
     extra_updates: &[(u64, String)],
     is_rollback: bool,
-    mut on_progress: F,
-) -> Result<SyncOutcome>
-where
-    F: FnMut(SyncProgress),
-{
+    estimate: BatchEstimate,
+    tracker: &mut Tracker,
+) -> Result<SyncOutcome> {
     if items.is_empty() && extra_updates.is_empty() {
         return Ok(SyncOutcome::default());
     }
@@ -186,10 +216,8 @@ where
         bail!("{reason}");
     }
 
-    on_progress(SyncProgress {
-        fraction: 0.02,
-        label: "Reading mod metadata & initializing Steam…".into(),
-    });
+    const OPENING: &str = "Reading mod metadata & initializing Steam…";
+    tracker.enter(SYNC_PREPARE, OPENING);
 
     // Read removed mods' About.xml before unsubscribing, since Steam deletes the folder.
     let mut removal_pkg_ids: HashMap<u64, String> = HashMap::new();
@@ -205,6 +233,7 @@ where
     }
     let shared_pkg_ids = shared_removal_package_ids(paths, items, &removal_pkg_ids);
 
+    tracker.enter_keep_label(STEAM_OPEN);
     let session = SteamUgcSession::open(&paths.steam_api_so_path)
         .context("could not initialize Steamworks UGC session")?;
 
@@ -247,6 +276,8 @@ where
         .cloned()
         .collect();
     let update_titles: HashMap<u64, String> = update_batch.iter().cloned().collect();
+    let update_wids: Vec<u64> = update_batch.iter().map(|(w, _)| *w).collect();
+    tracker.set_secs(BATCH, sync_batch_secs(&estimate, items, &update_wids));
 
     let has_activations = add_by_wid.values().any(|i| i.activate_on_add);
     let mut removals_remaining = remove_batch.len();
@@ -306,13 +337,12 @@ where
         uninstall_timeout: Duration::from_secs(45),
         install_timeout: Duration::from_secs(180),
         update_timeout: Duration::from_secs(120),
+        estimate,
     };
-    session.sync_batch(
+    tracker.enter_keep_label(BATCH);
+    let stats = session.sync_batch(
         &spec,
-        |batch_frac, label| {
-            let frac = (0.05 + batch_frac * 0.88).clamp(0.05, 0.93);
-            on_progress(SyncProgress { fraction: frac, label });
-        },
+        |step, label| tracker.step(step, label),
         |ev| match ev {
             SyncBatchEvent::RemovalDone(wid, res) => {
                 removals_remaining = removals_remaining.saturating_sub(1);
@@ -430,6 +460,7 @@ where
         },
     );
 
+    tracker.enter(SYNC_FINISH, "Flushing Steam callbacks…");
     // Apply any activations still buffered and perform a guaranteed final flush.
     apply_activations(
         &mut order_ctx,
@@ -454,10 +485,6 @@ where
         return Err(err);
     }
 
-    on_progress(SyncProgress {
-        fraction: 0.96,
-        label: "Flushing Steam callbacks…".into(),
-    });
     drop(session);
 
     if !dirs_to_cleanup.is_empty() {
@@ -474,14 +501,16 @@ where
         });
     }
 
-    on_progress(SyncProgress {
-        fraction: 1.0,
-        label: if failed.is_empty() {
-            "Done!".into()
-        } else {
-            format!("Completed with {} failure(s)", failed.len())
-        },
+    tracker.complete(if failed.is_empty() {
+        "Done!".to_string()
+    } else {
+        format!("Completed with {} failure(s)", failed.len())
     });
+    if failed.is_empty() && failed_updates.is_empty() {
+        let mut samples = tracker.measured();
+        samples.extend(stats.measured(&spec.estimate));
+        progress::learn(dirs, &samples);
+    }
 
     Ok(SyncOutcome {
         succeeded: succeeded_history,
@@ -497,15 +526,12 @@ where
 /// Workshop mods are unsubscribed via Steamworks, removed from disk, and recorded
 /// as a `BlockKind::Delete` block in Recent history with their Steam Workshop ID
 /// so rolling back downloads them again.
-pub fn execute_permanent_delete<F>(
+pub fn execute_permanent_delete(
     paths: &ResolvedPaths,
     dirs: &AppDirs,
     targets: &[DeleteTarget],
-    mut on_progress: F,
-) -> Result<SyncOutcome>
-where
-    F: FnMut(SyncProgress),
-{
+    emit: impl FnMut(Progress) + Send + 'static,
+) -> Result<SyncOutcome> {
     if targets.is_empty() {
         return Ok(SyncOutcome::default());
     }
@@ -520,11 +546,20 @@ where
         bail!("{reason}");
     }
 
-    let total = targets.len();
-    on_progress(SyncProgress {
-        fraction: 0.05,
-        label: "Preparing permanent deletion…".into(),
-    });
+    let timings = progress::timings(dirs);
+    let estimate = BatchEstimate::from_timings(&timings, HashMap::new());
+    let ws_count = targets.iter().filter(|t| t.workshop_id.is_some()).count();
+    let stages: &[&'static str] = if has_workshop {
+        &[SYNC_PREPARE, STEAM_OPEN, BATCH, DELETE_FINISH]
+    } else {
+        &[SYNC_PREPARE, DELETE_FINISH]
+    };
+    let mut tracker = Tracker::new(&timings, stages, emit);
+    tracker.set_secs(BATCH, estimate.batch_secs(ws_count, &[], &[]));
+    tracker.enter(SYNC_PREPARE, "Preparing permanent deletion…");
+    if has_workshop {
+        tracker.enter_keep_label(STEAM_OPEN);
+    }
 
     let session = if has_workshop {
         Some(
@@ -557,10 +592,9 @@ where
     // Run local deletions and Workshop unsubscribes + folder deletions concurrently,
     // flushing completed Workshop delete records to history.json on every TickFlush
     // so mid-batch crashes still keep rollback entries for already-deleted mods.
+    let mut batch_stats = progress::BatchStats::default();
     let ws_results: Arc<Mutex<Vec<(u64, Result<()>)>>> = Arc::new(Mutex::new(Vec::new()));
     let local_err_bag: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let local_weight = local_targets.len() as f32 / total as f32;
-    let ws_weight = ws_batch.len() as f32 / total as f32;
 
     let drain_and_flush_ws = |ws_results: &Mutex<Vec<(u64, Result<()>)>>,
                               history: &mut HistoryStore,
@@ -647,11 +681,8 @@ where
             }
         });
 
+        let local_label = format!("Deleting {} local mod folder(s)…", local_targets.len());
         if !local_targets.is_empty() {
-            on_progress(SyncProgress {
-                fraction: 0.08,
-                label: format!("Deleting {} local mod folder(s)…", local_targets.len()),
-            });
             for target in &local_targets {
                 let _ = del_tx.send(DeleteTask::Local {
                     title: target.title.clone(),
@@ -664,7 +695,6 @@ where
             let sess = session
                 .as_ref()
                 .expect("Steam session opened for workshop targets");
-            let ws_base = 0.08 + local_weight * 0.84;
             let spec = SyncBatchSpec {
                 removals: &ws_batch,
                 installs: &[],
@@ -673,13 +703,12 @@ where
                 uninstall_timeout: Duration::from_secs(45),
                 install_timeout: Duration::from_secs(45),
                 update_timeout: Duration::from_secs(45),
+                estimate: estimate.clone(),
             };
-            sess.sync_batch(
+            tracker.enter_keep_label(BATCH);
+            batch_stats = sess.sync_batch(
                 &spec,
-                |batch_frac, label| {
-                    let frac = (ws_base + batch_frac * ws_weight * 0.84).clamp(0.08, 0.92);
-                    on_progress(SyncProgress { fraction: frac, label });
-                },
+                |step, label| tracker.step(step, label),
                 |ev| match ev {
                     SyncBatchEvent::RemovalDone(wid, Ok(())) => {
                         let mod_dir = paths.workshop_content_dir.join(wid.to_string());
@@ -702,6 +731,11 @@ where
             );
         }
 
+        if local_targets.is_empty() || !ws_batch.is_empty() {
+            tracker.enter(DELETE_FINISH, "Deleting from disk…");
+        } else {
+            tracker.enter(DELETE_FINISH, local_label);
+        }
         drop(del_tx);
     });
 
@@ -729,14 +763,16 @@ where
         bail!("{}", local_errors.join("; "));
     }
 
-    on_progress(SyncProgress {
-        fraction: 1.0,
-        label: if failed.is_empty() {
-            "Done!".into()
-        } else {
-            format!("Completed with {} failure(s)", failed.len())
-        },
+    tracker.complete(if failed.is_empty() {
+        "Done!".to_string()
+    } else {
+        format!("Completed with {} failure(s)", failed.len())
     });
+    if failed.is_empty() && local_errors.is_empty() {
+        let mut samples = tracker.measured();
+        samples.extend(batch_stats.measured(&estimate));
+        progress::learn(dirs, &samples);
+    }
 
     Ok(SyncOutcome {
         succeeded: deleted_workshop,

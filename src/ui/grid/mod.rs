@@ -107,9 +107,10 @@ impl ProgressionApp {
     /// with no placeholder skeleton rows or empty templates.
     pub(crate) fn render_loading_bar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let frac = self.refresh_progress.fraction.clamp(0.03, 1.0);
-        let percent = (frac * 100.0).round() as u32;
-        let label = self.refresh_progress.label.clone();
+        let shown = self.refresh_meter.shown();
+        let frac = shown.clamp(0.03, 1.0);
+        let percent = (shown.clamp(0.0, 1.0) * 100.0).floor() as u32;
+        let label = self.refresh_meter.label().to_string();
 
         v_flex()
             .flex_1()
@@ -166,15 +167,7 @@ impl ProgressionApp {
                                             .h_full()
                                             .rounded_full()
                                             .bg(progress_fill())
-                                            .with_spring(
-                                                "initial-load-fill",
-                                                SpringAnimation::new(SpringConfig::new(
-                                                    260., 28., 1.,
-                                                ))
-                                                .to(frac)
-                                                .from(0.0),
-                                                |el, f| el.w(relative(f.clamp(0.0, 1.0))),
-                                            ),
+                                            .w(relative(frac)),
                                     )
                                     .child(
                                         sweep_band(Round::PILL, 0.2)

@@ -2,10 +2,12 @@
 
 mod feedback;
 mod grid_model;
+mod meter;
 mod selection;
 mod undo;
 
 pub use feedback::{Feedback, Toast, Tone};
 pub use grid_model::{Column, GridData, GridKind, GridRow, Tab, build_rows};
+pub use meter::Meter;
 pub use selection::Selection;
 pub use undo::{UndoOp, UndoStack};

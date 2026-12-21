@@ -5,7 +5,9 @@
 //! save decides: static signals (patches, save hooks, saveable classes) only
 //! raise the tier when there is no save to check them against. The exceptions
 //! are what a save cannot show (`unsettled`): body-part indices, short-hash
-//! ties, and assemblies too damaged to read.
+//! ties, and assemblies too damaged to read — unless the mod is absent from
+//! the save's `<modIds>` altogether, in which case `save_evidence` returns
+//! early because the save never loaded the mod.
 
 use super::active::{ActiveIndex, Leaving};
 use super::save_scan::{HitCounts, SaveScanOutput};
@@ -18,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod save;
 mod static_only;
+#[cfg(test)]
+mod tests;
 use save::{Hit, save_evidence};
 use static_only::static_only;
 
@@ -97,7 +101,12 @@ fn dependents(st: &CandidateStatic, cx: &Context, me: &str, v: &mut Verdict) {
         pending: cx.pending,
         candidate: me,
     };
-    // Declared in `About.xml`.
+    let declared = declared_dep_evidence(cx, me, v);
+    assembly_dep_evidence(st, cx, &leaving, &declared, v);
+    data_dep_evidence(st, cx, &leaving, &declared, v);
+}
+
+fn declared_dep_evidence(cx: &Context, me: &str, v: &mut Verdict) -> BTreeSet<String> {
     let mut declared: BTreeSet<String> = BTreeSet::new();
     let mut also_leaving: BTreeSet<String> = BTreeSet::new();
     for (pkg, name) in cx.declared_dependents.get(me).into_iter().flatten() {
@@ -114,10 +123,7 @@ fn dependents(st: &CandidateStatic, cx: &Context, me: &str, v: &mut Verdict) {
         v.raise(SafetyTier::Unsafe, "required by staying active mod(s)");
         v.add(
             EvidenceTone::Danger,
-            format!(
-                "Required by staying active mod(s): {}",
-                sample_set(&declared, 3)
-            ),
+            format!("Required by staying active mod(s): {}", sample_set(&declared, 3)),
         );
     }
     if !also_leaving.is_empty() {
@@ -133,22 +139,27 @@ fn dependents(st: &CandidateStatic, cx: &Context, me: &str, v: &mut Verdict) {
             ),
         );
     }
-    let undeclared = |users: BTreeSet<String>| -> BTreeSet<String> {
-        users
-            .into_iter()
-            .filter(|u| !declared.contains(u))
-            .collect()
-    };
+    declared
+}
 
-    // Code: staying assemblies built against this mod's assemblies.
+fn assembly_dep_evidence(
+    st: &CandidateStatic,
+    cx: &Context,
+    leaving: &Leaving<'_>,
+    declared: &BTreeSet<String>,
+    v: &mut Verdict,
+) {
+    let undeclared = |users: BTreeSet<String>| -> BTreeSet<String> {
+        users.into_iter().filter(|u| !declared.contains(u)).collect()
+    };
     let mut hard: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut soft: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (lower, original) in &st.defined_assemblies {
-        if ActiveIndex::still_provided(&cx.index.assemblies, lower, &leaving) {
-            continue; // A staying mod ships the same assembly (Harmony, a shared library).
+        if ActiveIndex::still_provided(&cx.index.assemblies, lower, leaving) {
+            continue;
         }
         let users = |owners| {
-            ActiveIndex::remaining(owners, lower, &leaving)
+            ActiveIndex::remaining(owners, lower, leaving)
                 .map(|m| m.name.clone())
                 .collect()
         };
@@ -162,90 +173,61 @@ fn dependents(st: &CandidateStatic, cx: &Context, me: &str, v: &mut Verdict) {
         }
     }
     if !hard.is_empty() {
-        v.raise(
-            SafetyTier::Unsafe,
-            "staying mod DLL(s) inherit types from this mod",
-        );
+        v.raise(SafetyTier::Unsafe, "staying mod DLL(s) inherit types from this mod");
     }
     for (asm, users) in hard.iter().take(2) {
         v.add(
             EvidenceTone::Danger,
-            format!(
-                "Undocumented DLL dependency: {} inherits types from {asm}.dll",
-                sample_set(users, 3)
-            ),
+            format!("Undocumented DLL dependency: {} inherits types from {asm}.dll", sample_set(users, 3)),
         );
     }
     for (asm, users) in soft.iter().take(2) {
         v.add(
             EvidenceTone::Note,
-            format!(
-                "Soft DLL compat reference: {} references {asm}.dll",
-                sample_set(users, 3)
-            ),
+            format!("Soft DLL compat reference: {} references {asm}.dll", sample_set(users, 3)),
         );
     }
+}
 
-    // Data: staying defs built on this mod's parents and C# types.
+fn data_dep_evidence(
+    st: &CandidateStatic,
+    cx: &Context,
+    leaving: &Leaving<'_>,
+    declared: &BTreeSet<String>,
+    v: &mut Verdict,
+) {
     let mut breaks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut degrades: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let parents: BTreeSet<&String> = st.xml.parent_names.iter().map(|p| &p.value).collect();
     for parent in parents {
-        if ActiveIndex::still_provided(&cx.index.parents, parent, &leaving) {
+        if ActiveIndex::still_provided(&cx.index.parents, parent, leaving) {
             continue;
         }
-        for user in ActiveIndex::remaining(&cx.index.parent_refs, parent, &leaving) {
-            breaks
-                .entry(user.name.clone())
-                .or_default()
-                .insert(format!("parent {parent}"));
+        for user in ActiveIndex::remaining(&cx.index.parent_refs, parent, leaving) {
+            breaks.entry(user.name.clone()).or_default().insert(format!("parent {parent}"));
         }
     }
     let types: BTreeSet<&String> = st.dlls.iter().flat_map(|d| d.scribe_types.iter()).collect();
     for ty in types {
-        if ActiveIndex::still_provided(&cx.index.types, ty, &leaving) {
+        if ActiveIndex::still_provided(&cx.index.types, ty, leaving) {
             continue;
         }
-        for user in ActiveIndex::remaining(&cx.index.class_fields, ty, &leaving) {
-            breaks
-                .entry(user.name.clone())
-                .or_default()
-                .insert(format!("class {ty}"));
+        for user in ActiveIndex::remaining(&cx.index.class_fields, ty, leaving) {
+            breaks.entry(user.name.clone()).or_default().insert(format!("class {ty}"));
         }
-        for user in ActiveIndex::remaining(&cx.index.class_items, ty, &leaving) {
-            degrades
-                .entry(user.name.clone())
-                .or_default()
-                .insert(format!("class {ty}"));
+        for user in ActiveIndex::remaining(&cx.index.class_items, ty, leaving) {
+            degrades.entry(user.name.clone()).or_default().insert(format!("class {ty}"));
         }
     }
     breaks.retain(|user, _| !declared.contains(user));
     degrades.retain(|user, _| !declared.contains(user) && !breaks.contains_key(user));
     if !breaks.is_empty() {
-        v.raise(
-            SafetyTier::Unsafe,
-            "staying mods' defs are built on this mod's defs or classes",
-        );
-        list_users(
-            v,
-            EvidenceTone::Danger,
-            "Undeclared XML dependency",
-            "uses",
-            &breaks,
-        );
+        v.raise(SafetyTier::Unsafe, "staying mods' defs are built on this mod's defs or classes");
+        list_users(v, EvidenceTone::Danger, "Undeclared XML dependency", "uses", &breaks);
     }
     if !degrades.is_empty() {
-        v.raise(
-            SafetyTier::Risky,
-            "staying mods' defs list this mod's comps or extensions",
-        );
-        list_users(
-            v,
-            EvidenceTone::Warn,
-            "Staying defs lose entries (startup errors)",
-            "lists",
-            &degrades,
-        );
+        v.raise(SafetyTier::Risky, "staying mods' defs list this mod's comps or extensions");
+        list_users(v, EvidenceTone::Warn, "Staying defs lose entries (startup errors)", "lists", &degrades);
     }
 }
 
@@ -401,7 +383,7 @@ pub(super) fn class_hits<'a>(
 }
 
 /// Hits with a non-zero `count`, most first.
-pub(super) fn select<'a>(hits: &'a [Hit], count: impl Fn(&HitCounts) -> usize) -> Vec<(&'a str, usize)> {
+fn select<'a>(hits: &'a [Hit], count: impl Fn(&HitCounts) -> usize) -> Vec<(&'a str, usize)> {
     sorted(
         hits.iter()
             .map(|h| (h.name, count(&h.counts)))
@@ -491,7 +473,7 @@ pub(super) fn unreadable_dlls(st: &CandidateStatic, v: &mut Verdict) {
     }
 }
 
-pub(super) fn save_hook_methods<'a>(st: &'a CandidateStatic) -> Vec<&'a str> {
+pub(super) fn save_hook_methods(st: &CandidateStatic) -> Vec<&str> {
     st.dlls
         .iter()
         .flat_map(|d| d.sneaky_scribe_methods.iter().map(String::as_str))

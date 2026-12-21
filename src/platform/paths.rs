@@ -117,8 +117,8 @@ pub struct Config {
     pub local_mods_dir: Option<PathBuf>,
     #[serde(default)]
     pub rimworld_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub steam_api_so_path: Option<PathBuf>,
+    #[serde(default, alias = "steam_api_so_path")]
+    pub steam_api_lib_path: Option<PathBuf>,
     #[serde(default)]
     pub steam_bin: Option<String>,
     /// Save-file selection for removal safety checks (`None` = newest `.rws`,
@@ -146,7 +146,7 @@ impl Default for Config {
             workshop_content_dir: None,
             local_mods_dir: None,
             rimworld_dir: None,
-            steam_api_so_path: None,
+            steam_api_lib_path: None,
             steam_bin: None,
             safety_save: None,
             empty_delta_view: EmptyDeltaView::default(),
@@ -218,7 +218,7 @@ impl Config {
             .map(|root| root.join("Saves"))
             .unwrap_or_else(|| home.join("Saves"));
 
-        let steam_api_so_path = self.steam_api_so_path.clone().unwrap_or_else(|| {
+        let steam_api_lib_path = self.steam_api_lib_path.clone().unwrap_or_else(|| {
             STEAM_API_REL
                 .iter()
                 .map(|rel| rimworld_dir.join(rel))
@@ -241,7 +241,7 @@ impl Config {
             local_mods_dir: native(local_mods_dir),
             rimworld_data_dir: native(data_dir),
             rimworld_dir: native(rimworld_dir),
-            steam_api_so_path: native(steam_api_so_path),
+            steam_api_lib_path: native(steam_api_lib_path),
             steam_bin,
         }
     }
@@ -324,7 +324,7 @@ fn find_rimworld_dir(steam_root: &Path) -> PathBuf {
 
 /// The `"path"` values listed under `libraryfolders` entries in `libraryfolders.vdf`.
 fn library_paths(vdf: &str) -> Vec<PathBuf> {
-    let root = crate::steam::vdf::Vdf::parse(vdf);
+    let root = crate::util::vdf::Vdf::parse(vdf);
     let Some(folders) = root.get("libraryfolders") else {
         return Vec::new();
     };
@@ -345,7 +345,7 @@ pub struct ResolvedPaths {
     pub local_mods_dir: PathBuf,
     pub rimworld_data_dir: PathBuf,
     pub rimworld_dir: PathBuf,
-    pub steam_api_so_path: PathBuf,
+    pub steam_api_lib_path: PathBuf,
     pub steam_bin: String,
 }
 
@@ -382,11 +382,13 @@ mod tests {
         assert_eq!(loaded_default.empty_delta_view, EmptyDeltaView::None);
         assert!(!loaded_default.auto_update_mods, "automatic updates are opt-in");
 
-        let mut cfg = Config::default();
-        cfg.collection_ids = vec![123, 456];
-        cfg.mods_config_path = Some(PathBuf::from("/tmp/custom/ModsConfig.xml"));
-        cfg.empty_delta_view = EmptyDeltaView::Discovery;
-        cfg.auto_update_mods = true;
+        let cfg = Config {
+            collection_ids: vec![123, 456],
+            mods_config_path: Some(PathBuf::from("/tmp/custom/ModsConfig.xml")),
+            empty_delta_view: EmptyDeltaView::Discovery,
+            auto_update_mods: true,
+            ..Default::default()
+        };
         cfg.save(&dirs).unwrap();
 
         let reloaded = Config::load(&dirs).unwrap();

@@ -34,6 +34,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 winresource = "0.1"
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
 
 [lints.rust]
@@ -44,10 +46,12 @@ unreachable_code = "deny"
 unexpected_cfgs = "deny"
 
 [lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
 too_many_lines = "warn"
 too_many_arguments = "warn"
 cognitive_complexity = "warn"
 clone_on_ref_ptr = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
 dbg_macro = "deny"
 todo = "deny"

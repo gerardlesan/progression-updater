@@ -1,4 +1,10 @@
-use super::*;
+use super::batch::{
+    InstallPhase, PendingInstall, PendingRemoval, RemovalPhase, RpcResolution, resolve_rpc_status,
+};
+use super::protocol::{ApiCallKind, ApiCallStatus};
+use super::update_watch::QueueDownloadClock;
+use super::{FALLBACK_DISPATCH_CHUNK, FALLBACK_DISPATCH_PACING, MAX_IN_FLIGHT_RPC, UgcOps};
+use std::time::Instant;
 
 pub(super) fn dispatch_rpc_window(
     ops: &impl UgcOps,
@@ -122,10 +128,8 @@ pub(super) fn dispatch_rpc_window(
                 fallback_dl.push(item.workshop_id);
                 item.phase = InstallPhase::Downloading {
                     queued_at: now,
-                    last_progress_at: now,
                     last_trigger_at: now,
-                    last_bytes: 0,
-                    was_downloading: false,
+                    clock: QueueDownloadClock::new(now),
                 };
             }
         }
@@ -135,67 +139,6 @@ pub(super) fn dispatch_rpc_window(
                 *next_fallback_dispatch = now + FALLBACK_DISPATCH_PACING;
             }
         }
-    }
-}
-
-pub(super) fn format_batch_label(
-    done_plus: usize,
-    total: usize,
-    remaining: usize,
-    active_downloads: usize,
-    spotlight_dl: Option<(bool, String, u64, u64)>,
-    pending_removals: &[PendingRemoval],
-    pending_installs: &[PendingInstall],
-    pending_updates: &[PendingUpdate],
-) -> String {
-    if let Some((is_update, title, got, tot)) = spotlight_dl {
-        let verb = if is_update { "Updating" } else { "Downloading" };
-        let extra = if active_downloads > 1 {
-            format!(" (+{} active)", active_downloads - 1)
-        } else {
-            queued_suffix(remaining)
-        };
-        return format!(
-            "{verb} {done_plus}/{total}: {title} ({:.1}/{:.1} MB){extra}",
-            got as f64 / (1024.0 * 1024.0),
-            tot as f64 / (1024.0 * 1024.0)
-        );
-    }
-    let active_kinds = usize::from(!pending_removals.is_empty())
-        + usize::from(!pending_installs.is_empty())
-        + usize::from(!pending_updates.is_empty());
-    if active_kinds > 1 {
-        let mut parts = Vec::new();
-        if !pending_removals.is_empty() {
-            parts.push(format!("{} removing", pending_removals.len()));
-        }
-        if !pending_installs.is_empty() {
-            parts.push(format!("{} installing", pending_installs.len()));
-        }
-        if !pending_updates.is_empty() {
-            parts.push(format!("{} updating", pending_updates.len()));
-        }
-        format!("Syncing {done_plus}/{total}: {}", parts.join(", "))
-    } else if let Some(first) = pending_removals.first() {
-        format!(
-            "Removing {done_plus}/{total}: {}{}",
-            first.title,
-            queued_suffix(pending_removals.len())
-        )
-    } else if let Some(first) = pending_installs.first() {
-        format!(
-            "Installing {done_plus}/{total}: {}{}",
-            first.title,
-            queued_suffix(pending_installs.len())
-        )
-    } else if let Some(first) = pending_updates.first() {
-        format!(
-            "Updating {done_plus}/{total}: {}{}",
-            first.title,
-            queued_suffix(pending_updates.len())
-        )
-    } else {
-        format!("Completed {total}/{total}")
     }
 }
 
@@ -273,10 +216,8 @@ pub(super) fn poll_in_flight_rpcs(
         };
         let start_dl = || InstallPhase::Downloading {
             queued_at: now,
-            last_progress_at: now,
             last_trigger_at: now,
-            last_bytes: 0,
-            was_downloading: false,
+            clock: QueueDownloadClock::new(now),
         };
         match resolve_rpc_status(status, sent_at, attempts, now) {
             RpcResolution::StillPending => {}

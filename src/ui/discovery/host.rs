@@ -1,4 +1,8 @@
-use super::*;
+use super::{DiscoveryEvent, build_candidates, fingerprint_active};
+use crate::ui::app::ProgressionApp;
+use crate::ui::theme::{icon, metal, palette};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::*;
 
 impl ProgressionApp {
     /// Single-line "No delta" strip used by the minimal (`None`) empty view.

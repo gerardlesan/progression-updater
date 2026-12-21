@@ -1,4 +1,8 @@
-use super::*;
+use super::{DEPRIORITIZED_PACKAGE_SUBSTRINGS, DiscoveryCandidate};
+use crate::core::diff::ActiveModItem;
+use crate::rimworld::local_mods::{LocalModIndex, ModSource};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 
 /// Builds the curated pool from the active mods: curious mods with artwork
@@ -17,7 +21,7 @@ pub fn build_candidates(
         if matches!(item.source, ModSource::Dlc | ModSource::Missing) {
             continue;
         }
-        let local = local_index.by_package_id.get(&item.package_id);
+        let local = local_index.by_package_id.get(item.package_id.as_str());
         let cached_thumb = item
             .workshop_id
             .map(|wid| thumbnails_dir.join(format!("{wid}.img")))

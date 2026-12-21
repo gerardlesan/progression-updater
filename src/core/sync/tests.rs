@@ -27,7 +27,7 @@
             local_mods_dir: tmp.path().join("Mods"),
             mods_config_path: tmp.path().join("ModsConfig.xml"),
             saves_dir: tmp.path().join("Saves"),
-            steam_api_so_path: tmp.path().join("libsteam_api.so"),
+            steam_api_lib_path: tmp.path().join("libsteam_api.so"),
             steam_bin: "steam".into(),
         };
 

@@ -1,4 +1,4 @@
-use super::*;
+use super::{CARD_GAP_X, CARD_GAP_Y, HEADER_H, MAX_ROWS, ROW_PHASE, STEP_CURVE};
 
 /// Finite-duration quadratic ease-out tween. Starts fast and lands cleanly at
 /// its exact goal without an exponential tail that triggers late pixel jumps.

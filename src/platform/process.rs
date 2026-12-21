@@ -129,16 +129,19 @@ fn running_processes() -> Vec<(String, String)> {
 }
 
 /// A `Command` that never flashes a console window on Windows.
+#[cfg(windows)]
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// A `Command` that never flashes a console window on Windows.
+#[cfg(not(windows))]
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    Command::new(program)
 }
 
 /// This program's own executable, to re-run it as a helper process.

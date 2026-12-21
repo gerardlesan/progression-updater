@@ -95,6 +95,63 @@ fn ordered_launch_saves(
 }
 
 impl ProgressionApp {
+    fn render_launch_save_row(
+        &self,
+        idx: usize,
+        entry: LaunchSaveEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette();
+        let save_name = entry.display_name.clone();
+        let glyph = if entry.is_primary { icon::PLAY } else { icon::SAVE };
+        h_flex()
+            .id(ElementId::Name(format!("launch-save-{idx}").into()))
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .round(Round::ITEM)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.wash_selected))
+            .when(entry.is_primary, |el| el.bg(p.wash_hover))
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(metal(glyph, px(12.)).when(!entry.is_primary, |el| el.opacity(0.65))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(if entry.is_primary {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if entry.is_primary { p.text } else { p.text_muted })
+                    .child(entry.display_name),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(124.))
+                    .truncate()
+                    .text_size(px(10.))
+                    .text_color(p.text_subtle)
+                    .child(entry.sub_label),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.launch_game_into_save(save_name.clone(), cx);
+            }))
+            .into_any_element()
+    }
+
     pub(crate) fn render_launch_save_menu(
         &self,
         _window: &Window,
@@ -105,65 +162,7 @@ impl ProgressionApp {
         }
         let p = palette();
         let current = SaveSelection::from_config_value(self.config.safety_save.as_deref());
-        let entries = ordered_launch_saves(&self.safety_saves, &current, Local::now());
-
-        let render_row = |idx: usize, entry: LaunchSaveEntry, cx: &mut Context<Self>| -> AnyElement {
-            let save_name = entry.display_name.clone();
-            let glyph = if entry.is_primary {
-                icon::PLAY
-            } else {
-                icon::SAVE
-            };
-            h_flex()
-                .id(ElementId::Name(format!("launch-save-{idx}").into()))
-                .h(px(30.))
-                .px_2()
-                .gap_2()
-                .items_center()
-                .round(Round::ITEM)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.wash_selected))
-                .when(entry.is_primary, |el| el.bg(p.wash_hover))
-                .child(
-                    div()
-                        .w(px(14.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            metal(glyph, px(12.))
-                                .when(!entry.is_primary, |el| el.opacity(0.65)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(if entry.is_primary {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if entry.is_primary { p.text } else { p.text_muted })
-                        .child(entry.display_name),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(124.))
-                        .truncate()
-                        .text_size(px(10.))
-                        .text_color(p.text_subtle)
-                        .child(entry.sub_label),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.launch_game_into_save(save_name.clone(), cx);
-                }))
-                .into_any_element()
-        };
+        let mut entries = ordered_launch_saves(&self.safety_saves, &current, Local::now());
 
         let mut panel = v_flex()
             .id("launch-save-menu-panel")
@@ -189,24 +188,13 @@ impl ProgressionApp {
                     .child("LAUNCH INTO SAVE"),
             );
 
-        if entries.is_empty() {
-            panel = panel.child(
-                div()
-                    .px_2p5()
-                    .py_2()
-                    .text_xs()
-                    .text_color(p.text_subtle)
-                    .child("No RimWorld saves found"),
-            );
-        } else {
-            let mut entries = entries;
-            let primary = entries.pop().unwrap();
+        if let Some(primary) = entries.pop() {
             let primary_idx = entries.len();
             if !entries.is_empty() {
                 let older_rows: Vec<AnyElement> = entries
                     .into_iter()
                     .enumerate()
-                    .map(|(idx, entry)| render_row(idx, entry, cx))
+                    .map(|(idx, entry)| self.render_launch_save_row(idx, entry, cx))
                     .collect();
                 panel = panel
                     .child(
@@ -218,7 +206,16 @@ impl ProgressionApp {
                     )
                     .child(div().h(px(1.)).my_1().mx_1().bg(p.border));
             }
-            panel = panel.child(render_row(primary_idx, primary, cx));
+            panel = panel.child(self.render_launch_save_row(primary_idx, primary, cx));
+        } else {
+            panel = panel.child(
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(p.text_subtle)
+                    .child("No RimWorld saves found"),
+            );
         }
 
         Some(

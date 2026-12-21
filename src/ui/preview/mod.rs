@@ -241,13 +241,13 @@ impl ProgressionApp {
                 let label = dep
                     .display_name
                     .clone()
-                    .unwrap_or_else(|| dep.package_id.clone());
+                    .unwrap_or_else(|| dep.package_id.as_str().to_string());
                 let tip = if in_app {
                     format!("Preview {label} (Mouse Back returns)")
                 } else if has_url {
                     format!("Open {label} in Steam Workshop")
                 } else {
-                    dep.package_id.clone()
+                    dep.package_id.as_str().to_string()
                 };
                 let dep_cloned = dep.clone();
                 h_flex()
@@ -350,22 +350,24 @@ impl ProgressionApp {
     /// Resolves the banner to a copy no larger than 768×432, queuing one when
     /// needed, so a full-size `Preview.png` never becomes a GPU texture here.
     fn banner_image(&self, data: &ModPreviewData) -> BannerImage {
+        const MAX_BANNER_MAP_ENTRIES: usize = 512;
         let Some(src) = data.preview_image_path.as_ref() else {
             return BannerImage::None;
         };
         let mut map = self.banner_thumbs.borrow_mut();
+        if map.len() > MAX_BANNER_MAP_ENTRIES {
+            map.clear();
+        }
         match map.get(src) {
-            Some(BannerThumb::Ready(path)) if path.is_file() => {
-                BannerImage::Ready(path.clone())
-            }
+            Some(BannerThumb::Ready(path)) => BannerImage::Ready(path.clone()),
             Some(BannerThumb::Pending) => BannerImage::Pending,
-            Some(BannerThumb::Ready(_)) | None => {
-                let job = crate::ui::discovery::CarouselThumbJob {
+            None => {
+                let job = crate::ui::discovery::ThumbJob {
                     target: crate::ui::discovery::ThumbTarget::Banner(src.clone()),
                     source_path: src.clone(),
                     cache_dir: self.dirs.banner_thumbs_dir.clone(),
                 };
-                if self.carousel_thumb_tx.try_send(job).is_ok() {
+                if self.thumb_queue.enqueue(job) {
                     map.insert(src.clone(), BannerThumb::Pending);
                     BannerImage::Pending
                 } else {

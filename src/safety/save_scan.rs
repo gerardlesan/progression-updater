@@ -142,8 +142,8 @@ fn decode_grid(text: &[u8]) -> Option<HashMap<u16, usize>> {
         .read_to_end(&mut raw)
         .ok()?;
     let mut cells = HashMap::new();
-    for pair in raw.chunks_exact(2) {
-        *cells.entry(u16::from_le_bytes([pair[0], pair[1]])).or_insert(0) += 1;
+    for pair in raw.as_chunks::<2>().0 {
+        *cells.entry(u16::from_le_bytes(*pair)).or_insert(0) += 1;
     }
     Some(cells)
 }

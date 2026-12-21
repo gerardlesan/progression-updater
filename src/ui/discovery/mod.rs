@@ -14,17 +14,14 @@ mod thumbs;
 
 pub use model::{DiscoveryEvent, build_candidates, fingerprint_active};
 pub(crate) use thumbs::{
-    CarouselThumbJob, DiscoveryImageCache, ThumbTarget, new_discovery_image_cache,
-    prune_carousel_thumb_cache,
-    spawn_carousel_thumb_pool,
+    DiscoveryImageCache, ThumbJob, ThumbQueue, ThumbTarget, new_discovery_image_cache,
+    prune_thumb_cache, spawn_thumb_pool,
 };
 
-use crate::ui::app::ProgressionApp;
-use crate::ui::theme::{Round, Sides, icon, metal, palette};
-use async_channel::Sender;
+use crate::ui::theme::{Round, icon, metal, palette};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use model::{DiscoveryState, HEADER_H, IMAGE_FADE_S, TileRect};
+use model::{DiscoveryState, HEADER_H, TileRect};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -54,7 +51,7 @@ pub struct DiscoveryCarousel {
     state: DiscoveryState,
     epoch: Instant,
     image_cache: Entity<DiscoveryImageCache>,
-    thumb_tx: Sender<CarouselThumbJob>,
+    thumb_tx: ThumbQueue,
     thumb_dir: PathBuf,
     /// Card rectangles from the last paint, for hit-testing pointer events.
     rects: Vec<TileRect>,
@@ -76,7 +73,7 @@ impl EventEmitter<DiscoveryEvent> for DiscoveryCarousel {}
 
 impl DiscoveryCarousel {
     pub(crate) fn new(
-        thumb_tx: Sender<CarouselThumbJob>,
+        thumb_tx: ThumbQueue,
         thumb_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -163,7 +160,7 @@ impl DiscoveryCarousel {
 
     pub(super) fn send_thumb_requests(&mut self) {
         for (key, src) in self.state.take_thumb_requests() {
-            let _ = self.thumb_tx.try_send(CarouselThumbJob {
+            let _ = self.thumb_tx.enqueue(ThumbJob {
                 target: ThumbTarget::Carousel(key),
                 source_path: src,
                 cache_dir: self.thumb_dir.clone(),
@@ -322,8 +319,15 @@ impl DiscoveryCarousel {
         }
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let paint_ctx = paint::TilePaintCtx {
+                base_w: m.card_w,
+                dim,
+                t,
+                base_font: &base_font,
+                title_font: &title_font,
+            };
             for (r, img) in rects.iter().zip(frame_images.drain(..)) {
-                self.paint_tile(r, img, m.card_w, dim, t, &base_font, &title_font, window, cx);
+                self.paint_tile(r, img, &paint_ctx, window, cx);
             }
             paint_side_fades(bounds, m.fade_w, p.canvas, window);
         });

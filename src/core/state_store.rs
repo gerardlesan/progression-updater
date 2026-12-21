@@ -1,3 +1,4 @@
+pub use crate::model::meta::{ChangeKind, WorkshopItemMeta};
 use crate::util::atomic_fs::{atomic_write, atomic_write_with, sweep_orphaned_tmps};
 use crate::platform::paths::AppDirs;
 use anyhow::{Context, Result};
@@ -9,19 +10,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(test)]
 use uuid::Uuid;
 
 static CACHE_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChangeKind {
-    Add,
-    Remove,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HiddenEntry {
@@ -36,15 +30,47 @@ pub struct HiddenStore {
     pub entries: BTreeMap<u64, HiddenEntry>,
 }
 
+/// Moves a corrupt persistent file aside so it is never silently lost on the next write.
+fn quarantine_corrupt_file(path: &Path, kind: &str, err: &dyn std::fmt::Display) {
+    let ts = Utc::now().timestamp();
+    let backup = path.with_file_name(format!(
+        "{}.corrupt-{ts}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    match fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!(
+            "Corrupt {kind} at {} ({err}); moved aside to {}",
+            path.display(),
+            backup.display()
+        ),
+        Err(move_err) => tracing::warn!(
+            "Corrupt {kind} at {} ({err}); failed to quarantine backup ({move_err})",
+            path.display()
+        ),
+    }
+}
+
+fn read_text_if_exists(path: &Path, kind: &str) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed reading {kind} {}", path.display())),
+    }
+}
+
 impl HiddenStore {
     pub fn load(dirs: &AppDirs) -> Result<Self> {
         let path = dirs.hidden_file();
-        if !path.exists() {
+        let Some(raw) = read_text_if_exists(&path, "hidden store")? else {
             return Ok(Self::default());
+        };
+        match serde_json::from_str(&raw) {
+            Ok(store) => Ok(store),
+            Err(e) => {
+                quarantine_corrupt_file(&path, "hidden store", &e);
+                Ok(Self::default())
+            }
         }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed reading hidden store {}", path.display()))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
     pub fn save(&self, dirs: &AppDirs) -> Result<()> {
@@ -131,12 +157,16 @@ impl HistoryStore {
 
     pub fn load(dirs: &AppDirs) -> Result<Self> {
         let path = dirs.history_file();
-        if !path.exists() {
+        let Some(raw) = read_text_if_exists(&path, "history store")? else {
             return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed reading history store {}", path.display()))?;
-        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        };
+        let mut store: Self = match serde_json::from_str(&raw) {
+            Ok(store) => store,
+            Err(e) => {
+                quarantine_corrupt_file(&path, "history store", &e);
+                return Ok(Self::default());
+            }
+        };
         store.blocks.retain(|b| b.pending_rollback_count() > 0);
         Ok(store)
     }
@@ -230,27 +260,6 @@ impl HistoryStore {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkshopItemMeta {
-    pub workshop_id: u64,
-    pub title: String,
-    pub description: String,
-    pub preview_url: Option<String>,
-    pub file_size: u64,
-    pub time_updated: i64,
-    pub time_created: i64,
-    pub subscriptions: u64,
-    pub tags: Vec<String>,
-    pub creator_steam_id: Option<String>,
-    #[serde(default)]
-    pub creator_name: Option<String>,
-    /// Workshop depot manifest GID (`hcontent_file`), used to distinguish real
-    /// file updates from description/tag-only edits that bump `time_updated`.
-    #[serde(default)]
-    pub content_manifest: Option<String>,
-    pub fetched_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetadataCache {
     pub items: HashMap<u64, Arc<WorkshopItemMeta>>,
@@ -263,20 +272,39 @@ pub struct MetadataCache {
 impl MetadataCache {
     pub fn load(dirs: &AppDirs) -> Result<Self> {
         let path = dirs.metadata_cache_file();
-        if path.exists() {
-            let file = File::open(&path)
-                .with_context(|| format!("failed opening metadata cache {}", path.display()))?;
-            let decoder = GzDecoder::new(BufReader::new(file));
-            return Ok(serde_json::from_reader(decoder).unwrap_or_default());
+        match File::open(&path) {
+            Ok(file) => {
+                let decoder = GzDecoder::new(BufReader::new(file));
+                return match serde_json::from_reader(decoder) {
+                    Ok(cache) => Ok(cache),
+                    Err(e) => {
+                        quarantine_corrupt_file(&path, "metadata cache", &e);
+                        Ok(Self::default())
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed opening metadata cache {}", path.display()));
+            }
         }
         let legacy = dirs.legacy_metadata_cache_file();
-        if legacy.exists() {
-            let file = File::open(&legacy)
-                .with_context(|| format!("failed opening metadata cache {}", legacy.display()))?;
-            let reader = BufReader::new(file);
-            return Ok(serde_json::from_reader(reader).unwrap_or_default());
+        match File::open(&legacy) {
+            Ok(file) => {
+                let reader = BufReader::new(file);
+                match serde_json::from_reader(reader) {
+                    Ok(cache) => Ok(cache),
+                    Err(e) => {
+                        quarantine_corrupt_file(&legacy, "legacy metadata cache", &e);
+                        Ok(Self::default())
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e)
+                .with_context(|| format!("failed opening metadata cache {}", legacy.display())),
         }
-        Ok(Self::default())
     }
 
     /// Saves the cache atomically under `CACHE_IO_LOCK` so concurrent background
@@ -295,7 +323,7 @@ impl MetadataCache {
         F: FnOnce(&mut Self) -> bool,
     {
         let _guard = CACHE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut disk = Self::load(dirs).unwrap_or_default();
+        let mut disk = Self::load(dirs)?;
         if mutate(&mut disk) {
             disk.save_unlocked(dirs)?;
         }
@@ -605,5 +633,27 @@ mod tests {
 
         let reloaded = MetadataCache::load(&dirs).unwrap();
         assert_eq!(reloaded.items[&42].description, legacy.items[&42].description);
+    }
+
+    #[test]
+    fn corrupt_history_and_hidden_files_are_quarantined_instead_of_silently_erased() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        dirs.ensure_all().unwrap();
+        fs::write(dirs.history_file(), "{ not valid json").unwrap();
+        fs::write(dirs.hidden_file(), "broken").unwrap();
+
+        let hist = HistoryStore::load(&dirs).unwrap();
+        assert!(hist.blocks.is_empty());
+        let hidden = HiddenStore::load(&dirs).unwrap();
+        assert!(hidden.entries.is_empty());
+
+        let quarantined: Vec<String> = fs::read_dir(&dirs.data_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 2, "expected both corrupt files quarantined: {quarantined:?}");
     }
 }

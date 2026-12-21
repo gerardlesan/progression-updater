@@ -3,30 +3,19 @@
 //! with zero polling and zero idle CPU.
 
 use super::{ApplyState, PreviewSlot, ProgressionApp, SyncJobKind};
-use crate::core::diff::ModPreviewData;
+use crate::core::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
+use crate::core::sync::SyncOutcome;
+use crate::model::progress::Progress;
+use crate::platform::process::RuntimeGuardStatus;
 use crate::rimworld::local_mods::LocalModIndex;
 use crate::rimworld::mods_config::ModsConfig;
-use crate::platform::process::RuntimeGuardStatus;
-use crate::safety::{
-    SafetyBatchResult, SaveSelection, ActiveIndex, analyze_removals,
-    collect_removal_candidates,
-};
-use crate::core::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
-use crate::core::progress::{self, Progress, Step, Tracker};
-use crate::steam::web::SteamWebClient;
-use crate::core::sync::{
-    DeleteTarget, SyncActionItem, SyncOutcome, execute_permanent_delete,
-    execute_sync,
-};
+use crate::safety::{ActiveIndex, SafetyBatchResult};
 use crate::ui::state::Tone;
-use async_channel::Sender;
-use chrono::{Duration as ChronoDuration, Utc};
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Small bounded pool size for lazy metadata & thumbnail downloads.
@@ -40,10 +29,6 @@ pub(crate) enum FetchJob {
         dest: PathBuf,
     },
 }
-
-/// Spawns a tiny persistent pool sharing one `SteamWebClient` (one TLS store,
-/// one connection pool, one internal runtime) instead of spawning an OS thread
-/// + Tokio runtime on every hovered mod or thumbnail.
 
 pub(super) static MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -82,6 +67,7 @@ pub(crate) enum WorkerEvent {
         target: crate::ui::discovery::ThumbTarget,
         path: Option<PathBuf>,
     },
+    BannerThumbsPruned,
     SyncProgress(Progress),
     SyncFinished {
         job: SyncJobKind,
@@ -222,51 +208,48 @@ impl ProgressionApp {
         }
     }
 
+    fn apply_refresh_payload(&mut self, payload: RefreshPayload, cx: &mut Context<Self>) {
+        self.is_refreshing = false;
+        self.has_confirmed_delta = true;
+        self.refresh_meter
+            .sample(&Progress::at(1.0, "Up to date"), Instant::now());
+        self.refresh_error = None;
+        self.upstream_live_ids = payload.upstream_live_ids;
+        self.raw_upstream_ids = payload.raw_upstream_ids.clone();
+        self.dead_upstream_count = payload.dead_upstream_count;
+        self.mods_config = Some(payload.mods_config);
+        self.local_index = payload.local_index;
+        self.metadata_cache = payload.metadata_cache;
+        self.rebuild_snapshot();
+        self.sync_discovery_pool(cx);
+        self.trigger_safety_scan(cx);
+        self.maybe_start_auto_update(cx);
+
+        let wanted: Vec<(u64, String)> = self
+            .snapshot
+            .pending
+            .iter()
+            .filter(|p| !MetadataCache::thumbnail_path(&self.dirs, p.workshop_id).is_file())
+            .filter_map(|p| {
+                self.metadata_cache
+                    .items
+                    .get(&p.workshop_id)
+                    .and_then(|m| m.preview_url.clone())
+                    .map(|url| (p.workshop_id, url))
+            })
+            .collect();
+        for (wid, url) in wanted {
+            self.request_thumbnail_download(wid, url);
+        }
+        self.spawn_background_cache_maintenance(payload.raw_upstream_ids);
+    }
+
     pub(super) fn handle_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
         match ev {
             WorkerEvent::RefreshProgress(progress) => {
                 self.refresh_meter.sample(&progress, Instant::now());
             }
-            WorkerEvent::RefreshComplete(Ok(payload)) => {
-                self.is_refreshing = false;
-                self.has_confirmed_delta = true;
-                self.refresh_meter
-                    .sample(&Progress::at(1.0, "Up to date"), Instant::now());
-                self.refresh_error = None;
-                self.upstream_live_ids = payload.upstream_live_ids;
-                self.raw_upstream_ids = payload.raw_upstream_ids.clone();
-                self.dead_upstream_count = payload.dead_upstream_count;
-                self.mods_config = Some(payload.mods_config);
-                self.local_index = payload.local_index;
-                self.metadata_cache = payload.metadata_cache;
-                self.rebuild_snapshot();
-                self.sync_discovery_pool(cx);
-                self.trigger_safety_scan(cx);
-                self.maybe_start_auto_update(cx);
-
-                // Pre-fetch pending thumbnails so hover previews are instant.
-                let wanted: Vec<(u64, String)> = self
-                    .snapshot
-                    .pending
-                    .iter()
-                    .filter(|p| {
-                        !MetadataCache::thumbnail_path(&self.dirs, p.workshop_id).is_file()
-                    })
-                    .filter_map(|p| {
-                        self.metadata_cache
-                            .items
-                            .get(&p.workshop_id)
-                            .and_then(|m| m.preview_url.clone())
-                            .map(|url| (p.workshop_id, url))
-                    })
-                    .collect();
-                for (wid, url) in wanted {
-                    self.request_thumbnail_download(wid, url);
-                }
-
-                // Prune unneeded cache entries/thumbnails & refresh stale metadata silently in background.
-                self.spawn_background_cache_maintenance(payload.raw_upstream_ids);
-            }
+            WorkerEvent::RefreshComplete(Ok(payload)) => self.apply_refresh_payload(payload, cx),
             WorkerEvent::RefreshComplete(Err(err)) => {
                 self.is_refreshing = false;
                 self.show_toast(format!("Refresh failed: {err}"), Tone::Error, false);
@@ -314,6 +297,9 @@ impl ProgressionApp {
                         .insert(src, crate::ui::preview::BannerThumb::Ready(shown));
                 }
             },
+            WorkerEvent::BannerThumbsPruned => {
+                self.banner_thumbs.borrow_mut().clear();
+            }
             WorkerEvent::SyncProgress(progress) => {
                 // A late report from a job already finished must not revive its bar.
                 if self.is_syncing() {

@@ -9,6 +9,44 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+fn render_delete_target_rows(targets: &[crate::core::sync::DeleteTarget]) -> AnyElement {
+    let p = palette();
+    v_flex()
+        .w_full()
+        .flex_none()
+        .children(targets.iter().enumerate().map(|(i, target)| {
+            let is_local = target.workshop_id.is_none();
+            h_flex()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
+                .child(
+                    metal(if is_local { icon::LOCAL } else { icon::WORKSHOP }, px(13.))
+                        .opacity(0.8),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.text)
+                        .child(target.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(if is_local { p.danger } else { p.text_subtle })
+                        .child(if is_local { "Local · permanent" } else { "Workshop" }),
+                )
+        }))
+        .into_any_element()
+}
+
 impl ProgressionApp {
     pub(crate) fn render_confirm_delete(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette();
@@ -58,41 +96,6 @@ impl ProgressionApp {
                 )
         });
 
-        let list_items = v_flex()
-            .w_full()
-            .flex_none()
-            .children(targets.iter().enumerate().map(|(i, target)| {
-                let is_local = target.workshop_id.is_none();
-                h_flex()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .when(i > 0, |el| el.border_t_1().border_color(p.border_subtle))
-                    .child(
-                        metal(if is_local { icon::LOCAL } else { icon::WORKSHOP }, px(13.))
-                            .opacity(0.8),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(p.text)
-                            .child(target.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(if is_local { p.danger } else { p.text_subtle })
-                            .child(if is_local { "Local · permanent" } else { "Workshop" }),
-                    )
-            }))
-            .into_any_element();
-
         let list = v_flex()
             .flex_1()
             .min_h_0()
@@ -102,10 +105,12 @@ impl ProgressionApp {
             .border_color(p.border_subtle)
             .bg(p.surface)
             .overflow_hidden()
-            // Rows and their separators scroll under the corners: keep the
-            // viewport clear of the curves.
             .p(Round::BUTTON.clearance())
-            .child(self.popup_scroll.viewport("confirm-delete-list", list_items, None));
+            .child(self.popup_scroll.viewport(
+                "confirm-delete-list",
+                render_delete_target_rows(targets),
+                None,
+            ));
 
         let body = v_flex()
             .flex_1()

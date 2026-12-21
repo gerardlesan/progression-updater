@@ -3,23 +3,24 @@
 //!
 //! Raw RimWorld `Preview.png` files can be 1080p (~8 MB as a GPU texture).
 //! Carousel cards use a `480×270` cover-fit JPEG (~25 KB on disk, ~500 KB as a
-//! texture) loaded through a bounded LRU [`DiscoveryImageCache`]; the preview
-//! banner uses a copy fitted inside `768×432`, so hovering mods never uploads
-//! full-size textures on the UI thread.
+//! texture) loaded through a bounded LRU [`crate::ui::widgets::LruImageCache`];
+//! the preview banner uses a copy fitted inside `768×432`, prioritized ahead of
+//! carousel preloads so hovering mods never waits behind background prefetches.
 
-use crate::util::atomic_fs::{atomic_write_with, sweep_orphaned_tmps};
 use crate::ui::app::WorkerEvent;
+use crate::util::atomic_fs::{atomic_write_with, sweep_orphaned_tmps};
 use async_channel::Sender;
 use gpui_kit::*;
 use image::ImageReader;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
+use std::collections::VecDeque;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::UNIX_EPOCH;
 
@@ -30,6 +31,7 @@ pub const BANNER_MAX_H: u32 = 432;
 const JPEG_QUALITY: u8 = 86;
 const MAX_CACHED_GPU_THUMBS: usize = 96;
 const THUMB_WORKER_THREADS: usize = 2;
+const MAX_QUEUED_CAROUSEL_JOBS: usize = 256;
 
 /// What a generated thumbnail is for, routed back with the result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,28 +42,81 @@ pub enum ThumbTarget {
     Banner(PathBuf),
 }
 
-pub(crate) struct CarouselThumbJob {
+pub(crate) struct ThumbJob {
     pub target: ThumbTarget,
     pub source_path: PathBuf,
     pub cache_dir: PathBuf,
 }
 
+#[derive(Default)]
+struct PriorityQueues {
+    banners: VecDeque<ThumbJob>,
+    carousel: VecDeque<ThumbJob>,
+}
+
+/// Two-lane priority queue feeding the background thumbnail workers:
+/// interactive banner requests always drain ahead of carousel prefetches.
+#[derive(Clone)]
+pub(crate) struct ThumbQueue {
+    inner: Arc<(Mutex<PriorityQueues>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ThumbQueue {
+    pub(crate) fn enqueue(&self, job: ThumbJob) -> bool {
+        if self.shutdown.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match job.target {
+            ThumbTarget::Banner(_) => q.banners.push_back(job),
+            ThumbTarget::Carousel(_) => {
+                if q.carousel.len() >= MAX_QUEUED_CAROUSEL_JOBS {
+                    return false;
+                }
+                q.carousel.push_back(job);
+            }
+        }
+        cv.notify_one();
+        true
+    }
+}
+
 /// Spawns a tiny bounded background pool that generates compressed thumbnails
-/// into `cache_dir` and notifies the UI thread.
-pub(crate) fn spawn_carousel_thumb_pool(
+/// into `cache_dir` and notifies the UI thread, always prioritizing preview
+/// banners ahead of carousel prefetches.
+pub(crate) fn spawn_thumb_pool(
     event_tx: Sender<WorkerEvent>,
     shutdown: Arc<AtomicBool>,
-) -> Sender<CarouselThumbJob> {
-    let (tx, rx) = async_channel::unbounded::<CarouselThumbJob>();
+) -> ThumbQueue {
+    let inner = Arc::new((Mutex::new(PriorityQueues::default()), Condvar::new()));
+    let queue = ThumbQueue {
+        inner: Arc::clone(&inner),
+        shutdown: Arc::clone(&shutdown),
+    };
     for _ in 0..THUMB_WORKER_THREADS {
-        let rx = rx.clone();
+        let inner = Arc::clone(&inner);
         let event_tx = event_tx.clone();
-        let shutdown = shutdown.clone();
+        let shutdown = Arc::clone(&shutdown);
         thread::spawn(move || {
-            while let Ok(job) = rx.recv_blocking() {
-                if shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
+            let (lock, cv) = &*inner;
+            loop {
+                let job = {
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(j) = q.banners.pop_front().or_else(|| q.carousel.pop_front()) {
+                            break j;
+                        }
+                        let (guard, _) = cv
+                            .wait_timeout(q, std::time::Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        q = guard;
+                    }
+                };
                 let out = match &job.target {
                     ThumbTarget::Carousel(_) => {
                         ensure_compressed_thumb(&job.source_path, &job.cache_dir)
@@ -75,7 +130,7 @@ pub(crate) fn spawn_carousel_thumb_pool(
             }
         });
     }
-    tx
+    queue
 }
 
 /// Cache file name for `source_path` at a given size mode, changing whenever
@@ -163,10 +218,10 @@ pub fn ensure_banner_thumb(source_path: &Path, cache_dir: &Path) -> Option<PathB
     write_jpeg(&dest, &resized)
 }
 
-/// Prunes the on-disk `carousel_thumbs/` cache to keep at most `max_files` newest
+/// Prunes an on-disk thumbnail directory to keep at most `max_files` newest
 /// entries (and sweeps orphaned `.tmp` files from crashed runs without touching
 /// active temp files owned by this process).
-pub fn prune_carousel_thumb_cache(cache_dir: &Path, max_files: usize) -> usize {
+pub fn prune_thumb_cache(cache_dir: &Path, max_files: usize) -> usize {
     let mut removed = sweep_orphaned_tmps(cache_dir);
     let Ok(rd) = fs::read_dir(cache_dir) else {
         return removed;
@@ -189,7 +244,7 @@ pub fn prune_carousel_thumb_cache(cache_dir: &Path, max_files: usize) -> usize {
     if entries.len() <= max_files {
         return removed;
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.0));
     for (_, old_path) in entries.into_iter().skip(max_files) {
         if fs::remove_file(&old_path).is_ok() {
             removed += 1;

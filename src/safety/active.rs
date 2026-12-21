@@ -340,7 +340,7 @@ impl ModFacts {
                 let entries = map.entry(key).or_default();
                 for gates in sightings {
                     entries.push(Provision {
-                        owner: owner.clone(),
+                        owner: Arc::clone(&owner),
                         gates,
                     });
                 }

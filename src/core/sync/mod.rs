@@ -2,8 +2,9 @@ use crate::platform::paths::{AppDirs, ResolvedPaths};
 use crate::rimworld::local_mods::LocalModIndex;
 use crate::rimworld::mods_config::{LoadOrderContext, ModsConfig};
 use crate::platform::process::RuntimeGuardStatus;
-use crate::core::progress::{BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, UPDATE_CHECK};
-use crate::core::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore, WorkshopItemMeta};
+pub use crate::model::meta::known_sizes;
+use crate::model::progress::{BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, UPDATE_CHECK};
+use crate::core::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
 use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -56,16 +57,6 @@ pub fn sync_batch_secs(est: &BatchEstimate, items: &[SyncActionItem], updates: &
     est.batch_secs(removals, &installs, updates)
 }
 
-/// Download sizes the Web API reported for `wids`.
-pub fn known_sizes(
-    meta: &HashMap<u64, Arc<WorkshopItemMeta>>,
-    wids: impl IntoIterator<Item = u64>,
-) -> HashMap<u64, u64> {
-    wids.into_iter()
-        .filter_map(|w| meta.get(&w).map(|m| (w, m.file_size)).filter(|(_, s)| *s > 0))
-        .collect()
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SyncOutcome {
     pub succeeded: Vec<HistoryItem>,
@@ -106,15 +97,15 @@ where
     tx
 }
 
-/// Scans local mods and drops any already-removed Workshop IDs so folders still
-/// being deleted on background threads can never inject stale ordering hints.
-pub(super) fn build_order_context(
-    paths: &ResolvedPaths,
+/// Builds ordering context from a pre-scanned `LocalModIndex`, dropping any
+/// already-removed Workshop IDs so folders still being deleted on background
+/// threads can never inject stale ordering hints.
+pub(super) fn build_order_context_from_index(
+    base_index: &LocalModIndex,
     mods_cfg: &ModsConfig,
-    target_ver: Option<&str>,
     removed_wids: &HashSet<u64>,
 ) -> LoadOrderContext {
-    let mut local_index = LocalModIndex::scan_for_version(paths, target_ver);
+    let mut local_index = base_index.clone();
     if !removed_wids.is_empty() {
         local_index.by_workshop_id.retain(|wid, _| !removed_wids.contains(wid));
         local_index
@@ -124,10 +115,21 @@ pub(super) fn build_order_context(
     LoadOrderContext::build(mods_cfg, &local_index)
 }
 
+#[cfg(test)]
+pub(super) fn build_order_context(
+    paths: &ResolvedPaths,
+    mods_cfg: &ModsConfig,
+    target_ver: Option<&str>,
+    removed_wids: &HashSet<u64>,
+) -> LoadOrderContext {
+    let base = LocalModIndex::scan_for_version(paths, target_ver);
+    build_order_context_from_index(&base, mods_cfg, removed_wids)
+}
+
 /// Package IDs of removals that another installed copy, not removed in this run,
 /// also provides. Their `ModsConfig.xml` entry stays: it enables that copy.
 pub(super) fn shared_removal_package_ids(
-    paths: &ResolvedPaths,
+    index: &LocalModIndex,
     items: &[SyncActionItem],
     removal_pkg_ids: &HashMap<u64, String>,
 ) -> HashSet<String> {
@@ -139,7 +141,6 @@ pub(super) fn shared_removal_package_ids(
         .filter(|i| i.action == ChangeKind::Remove)
         .map(|i| i.workshop_id)
         .collect();
-    let index = LocalModIndex::scan(paths);
     removal_pkg_ids
         .iter()
         .filter(|(wid, _)| {
@@ -182,9 +183,6 @@ pub(super) fn record_sync_history(
     (hist_item, dirty)
 }
 
-/// Runs Apply or Rollback atomically per mod (and any piggybacked Workshop
-/// updates in the same Steamworks helper session):
-/// 1. Checks process guards (Steam running, RimWorld & RimSort closed).
 /// Disables active mods in `ModsConfig.xml` in one write (files and Steam subscriptions stay on disk).
 pub fn disable_mods_in_config(
     paths: &ResolvedPaths,

@@ -2,6 +2,15 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
+## Unreleased
+
+### Fixed
+- Multi-mod Steam updates no longer falsely mark rate-limited queued mods as already current (and suppress them for the session) before Steam gets a chance to retrigger them, and an active download timing out no longer cascades to siblings earlier in the batch.
+- Corrupt `hidden.json`, `history.json`, or metadata cache files are now quarantined to `*.corrupt-<timestamp>` instead of being silently overwritten, and filesystem read errors stop sync/delete instead of wiping history.
+- Preview banners load ahead of background carousel thumbnails, refresh cleanly after disk cache pruning, keep removal safety reports when jumping via a dependency pill, and no longer stutter on synchronous disk checks.
+- Right-clicking an unselected row now targets that row consistently for both utility and bulk actions, and the **Settings** empty-delta dropdown stays anchored to its button regardless of layout changes.
+- Installing or removing the built-in autoload helper mod keeps the Disabled list in sync immediately without needing a full refresh, and two distinct mods sharing a display name no longer hide each other's dependency warnings.
+
 ## 1.12 - 2026-12-20
 
 Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.12-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.12-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.

@@ -163,7 +163,7 @@ mod tests {
             local_mods_dir,
             rimworld_data_dir: tmp.join("rimworld_game/Data"),
             rimworld_dir: tmp.join("rimworld_game"),
-            steam_api_so_path: tmp.join("rimworld_game/libsteam_api.so"),
+            steam_api_lib_path: tmp.join("rimworld_game/libsteam_api.so"),
             steam_bin: "steam".into(),
         };
         (dirs, paths)

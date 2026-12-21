@@ -7,16 +7,22 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "clippy.toml"
       - "build.rs"
       - "src/**"
+      - "tests/**"
+      - "assets/**"
       - ".cargo/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "clippy.toml"
       - "build.rs"
       - "src/**"
+      - "tests/**"
+      - "assets/**"
       - ".cargo/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
@@ -34,10 +40,15 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test --release
@@ -63,10 +74,15 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test --release

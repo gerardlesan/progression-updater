@@ -74,8 +74,18 @@ pub fn labeled_button(
 /// A small numeric badge (counts in tabs and buttons).
 pub fn count_badge(count: usize, on_dark: bool) -> Div {
     let p = palette();
+    count_badge_styled(
+        count,
+        px(18.),
+        if on_dark { p.wash_pinned } else { p.wash_selected },
+        Some(p.text_muted),
+    )
+}
+
+/// Customizable pill count badge shared across tabs, Apply button, and footer buttons.
+pub fn count_badge_styled(count: usize, min_w: Pixels, bg: Hsla, text_color: Option<Hsla>) -> Div {
     div()
-        .min_w(px(18.))
+        .min_w(min_w)
         .h(px(18.))
         .px_1p5()
         .flex()
@@ -83,7 +93,7 @@ pub fn count_badge(count: usize, on_dark: bool) -> Div {
         .justify_center()
         .rounded_full()
         .text_xs()
-        .bg(if on_dark { p.wash_pinned } else { p.wash_selected })
-        .text_color(p.text_muted)
+        .bg(bg)
+        .when_some(text_color, |el, c| el.text_color(c))
         .child(count.to_string())
 }

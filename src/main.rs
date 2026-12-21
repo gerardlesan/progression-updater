@@ -1,16 +1,8 @@
 // A GUI app on Windows: no console window behind it.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod app_meta;
-mod core;
-mod platform;
-mod rimworld;
-mod safety;
-mod steam;
-mod ui;
-mod util;
-
-use app_meta::APP_NAME;
+use progressionupdt::app_meta::{self, APP_NAME};
+use progressionupdt::{core, platform, rimworld, safety, steam, ui};
 use gpui_kit::*;
 use ui::ProgressionApp;
 use ui::theme::{MetalAssets, apply_theme};
@@ -50,17 +42,44 @@ fn run_readonly_check() -> anyhow::Result<()> {
         &hidden,
         &live_arc_map,
     );
+    let candidates =
+        core::diff::collect_removal_candidates(&snap, &mods_cfg, &local_index, &live_arc_map);
+    let save_sel = safety::SaveSelection::from_config_value(cfg.safety_save.as_deref());
+    let (safety_batch, _) = safety::analyze_removals(
+        &candidates,
+        &mods_cfg,
+        &local_index,
+        &paths.saves_dir,
+        &save_sel,
+        None,
+    );
+    print_readonly_report(
+        &cfg,
+        &paths,
+        &guard,
+        unlisted_installed,
+        &snap,
+        &safety_batch,
+    );
+    print_workshop_updates(&paths, &client, &live_arc_map);
+    Ok(())
+}
+
+fn print_readonly_report(
+    cfg: &platform::paths::Config,
+    paths: &platform::paths::ResolvedPaths,
+    guard: &platform::process::RuntimeGuardStatus,
+    unlisted_installed: usize,
+    snap: &core::diff::DiffSnapshot,
+    safety_batch: &safety::SafetyBatchResult,
+) {
     let missing_active = snap
         .active
         .iter()
         .filter(|a| a.source == rimworld::local_mods::ModSource::Missing)
         .count();
 
-    println!(
-        "{} v{} — Read-Only Check",
-        app_meta::APP_NAME,
-        app_meta::APP_VERSION
-    );
+    println!("{} v{} — Read-Only Check", app_meta::APP_NAME, app_meta::APP_VERSION);
     println!("ModsConfig.xml: {}", paths.mods_config_path.display());
     println!(
         "Guards: steam={} rimworld={} rimsort={}",
@@ -81,18 +100,6 @@ fn run_readonly_check() -> anyhow::Result<()> {
         snap.disabled.len(),
         snap.hidden.len()
     );
-    let candidates =
-        safety::collect_removal_candidates(&snap, &mods_cfg, &local_index, &live_arc_map);
-    let save_sel = safety::SaveSelection::from_config_value(cfg.safety_save.as_deref());
-    let (safety_batch, _) = safety::analyze_removals(
-        &candidates,
-        &mods_cfg,
-        &local_index,
-        &paths.saves_dir,
-        &save_sel,
-        None,
-    );
-
     println!(
         "Pending delta: {} total (+{} additions, -{} removals)",
         snap.pending.len(),
@@ -104,23 +111,35 @@ fn run_readonly_check() -> anyhow::Result<()> {
     } else {
         println!("Removal safety mode: static only");
     }
-    match steam::updates::read_game_build(&paths) {
+    match steam::updates::read_game_build(paths) {
         Some(build) => println!(
             "RimWorld: build {} on branch `{}`{}",
             build.build_id,
             build.branch,
-            build
-                .launch_note()
-                .map(|n| format!(" — {n}"))
-                .unwrap_or_default()
+            build.launch_note().map(|n| format!(" — {n}")).unwrap_or_default()
         ),
         None => println!("RimWorld: no Steam app manifest found"),
     }
-    println!(
-        "Automatic mod updates: {}",
-        if cfg.auto_update_mods { "on" } else { "off" }
-    );
-    match steam::updates::check_outdated(&paths, Some(&client), Some(&live_arc_map)) {
+    println!("Automatic mod updates: {}", if cfg.auto_update_mods { "on" } else { "off" });
+    for item in &snap.pending {
+        let sym = match item.kind {
+            core::state_store::ChangeKind::Add => "+",
+            core::state_store::ChangeKind::Remove => "-",
+        };
+        if let Some(rep) = safety_batch.reports.get(&item.workshop_id) {
+            println!("  [{sym}] {} ({}) — {} ({})", item.title, item.workshop_id, rep.tier.label(), rep.summary);
+        } else {
+            println!("  [{sym}] {} ({})", item.title, item.workshop_id);
+        }
+    }
+}
+
+fn print_workshop_updates(
+    paths: &platform::paths::ResolvedPaths,
+    client: &steam::web::SteamWebClient,
+    live_arc_map: &std::collections::HashMap<u64, std::sync::Arc<core::state_store::WorkshopItemMeta>>,
+) {
+    match steam::updates::check_outdated(paths, Some(client), Some(live_arc_map)) {
         Ok(check) => {
             println!(
                 "Workshop mods: {} installed, {} with a newer version{}",
@@ -138,24 +157,6 @@ fn run_readonly_check() -> anyhow::Result<()> {
         }
         Err(e) => println!("Workshop mods: update check failed: {e:#}"),
     }
-    for item in &snap.pending {
-        let sym = match item.kind {
-            core::state_store::ChangeKind::Add => "+",
-            core::state_store::ChangeKind::Remove => "-",
-        };
-        if let Some(rep) = safety_batch.reports.get(&item.workshop_id) {
-            println!(
-                "  [{sym}] {} ({}) — {} ({})",
-                item.title,
-                item.workshop_id,
-                rep.tier.label(),
-                rep.summary
-            );
-        } else {
-            println!("  [{sym}] {} ({})", item.title, item.workshop_id);
-        }
-    }
-    Ok(())
 }
 
 /// The Progression Modpack emblem as the window icon.
@@ -225,9 +226,10 @@ fn main() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(window_options, cx, |window, cx| {
+            if let Err(e) = gpui_kit::open_window(window_options, cx, |window, cx| {
                 cx.new(|cx| ProgressionApp::new(window, cx))
-            })
-            .expect("failed to open Progression Updater window");
+            }) {
+                tracing::error!("failed to open Progression Updater window: {e:#}");
+            }
         });
 }

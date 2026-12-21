@@ -127,60 +127,38 @@ impl ProgressionApp {
                 .get(src_idx)
                 .map(|i| self.snapshot.build_preview_for_active(i, &self.local_index, meta, thumbs)),
         }?;
-        self.attach_safety_to_preview(kind, src_idx, &mut preview);
+        self.attach_safety(&mut preview);
         Some(preview)
     }
 
-    fn attach_safety_to_preview(
-        &self,
-        kind: GridKind,
-        src_idx: usize,
-        preview: &mut ModPreviewData,
-    ) {
+    fn attach_safety(&self, preview: &mut ModPreviewData) {
         use crate::core::state_store::ChangeKind;
-        let eligible_wid = match kind {
-            GridKind::Delta => self
-                .snapshot
-                .pending
-                .get(src_idx)
-                .filter(|p| p.kind == ChangeKind::Remove)
-                .map(|p| p.workshop_id),
-            GridKind::Hidden => self
+        let Some(wid) = preview.workshop_id else {
+            return;
+        };
+        let eligible = self
+            .snapshot
+            .pending
+            .iter()
+            .any(|p| p.workshop_id == wid && p.kind == ChangeKind::Remove)
+            || self
                 .snapshot
                 .hidden
-                .get(src_idx)
-                .filter(|h| h.kind == ChangeKind::Remove && h.is_active)
-                .map(|h| h.workshop_id),
-            _ => None,
-        };
-        if let Some(wid) = eligible_wid {
+                .iter()
+                .any(|h| h.workshop_id == wid && h.kind == ChangeKind::Remove && h.is_active);
+        if eligible {
             preview.safety = self.safety_reports.get(&wid).cloned();
         }
     }
 
     pub(crate) fn find_preview(&self, key: &str) -> Option<ModPreviewData> {
-        use crate::core::state_store::ChangeKind;
         let mut preview = self.snapshot.build_preview_by_key(
             key,
             &self.local_index,
             &self.metadata_cache.items,
             &self.dirs.thumbnails_dir,
         )?;
-        if let Some(wid) = preview.workshop_id {
-            let eligible = self
-                .snapshot
-                .pending
-                .iter()
-                .any(|p| p.workshop_id == wid && p.kind == ChangeKind::Remove)
-                || self
-                    .snapshot
-                    .hidden
-                    .iter()
-                    .any(|h| h.workshop_id == wid && h.kind == ChangeKind::Remove && h.is_active);
-            if eligible {
-                preview.safety = self.safety_reports.get(&wid).cloned();
-            }
-        }
+        self.attach_safety(&mut preview);
         Some(preview)
     }
 
@@ -346,7 +324,8 @@ impl ProgressionApp {
         let s = &self.snapshot;
         let meta = &self.metadata_cache.items;
         let thumbs = &self.dirs.thumbnails_dir;
-        s.active
+        let mut preview = s
+            .active
             .iter()
             .find(|a| a.package_id == needle)
             .map(|a| s.build_preview_for_active(a, &self.local_index, meta, thumbs))
@@ -367,7 +346,9 @@ impl ProgressionApp {
                     .iter()
                     .find(|h| h.package_id.as_deref() == Some(needle.as_str()))
                     .map(|h| s.build_preview_for_hidden(h, &self.local_index, meta, thumbs))
-            })
+            })?;
+        self.attach_safety(&mut preview);
+        Some(preview)
     }
 
     /// Jumps the preview pane to a clicked dependency (recording the previous
@@ -531,8 +512,9 @@ impl ProgressionApp {
         }
     }
 
-    /// Right-clicking a row opens the contextual menu, automatically selecting
-    /// that row if nothing else in the grid is selected yet.
+    /// Right-clicking a row opens the contextual menu. If the clicked row is not
+    /// already in the current selection, selects it so utility and bulk actions
+    /// always agree on the target.
     pub(crate) fn open_context_menu(
         &mut self,
         kind: GridKind,
@@ -542,10 +524,10 @@ impl ProgressionApp {
         cx: &mut Context<Self>,
     ) {
         let selection = self.selections.get_mut(kind);
-        if selection.is_empty() && !locked {
+        if !locked && !selection.contains(&key) {
             selection.select_single(&key);
             self.fx.toggled([key.as_str()]);
-        self.schedule_transient_wakeup(cx);
+            self.schedule_transient_wakeup(cx);
         }
         self.context_menu = Some(ContextMenuState {
             kind,
@@ -633,58 +615,10 @@ impl ProgressionApp {
     }
 }
 
-/// Extracts a numeric Steam Workshop item ID from `steam://` or HTTPS
-/// `steamcommunity.com` Workshop URLs.
-fn extract_workshop_id(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("steam://url/CommunityFilePage/") {
-        let len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-        return (len > 0).then_some(&rest[..len]);
-    }
-    let inner = trimmed.strip_prefix("steam://openurl/").unwrap_or(trimmed);
-    let no_scheme = inner
-        .strip_prefix("https://")
-        .or_else(|| inner.strip_prefix("http://"))?;
-    let host_and_path = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
-    let rest = host_and_path
-        .strip_prefix("steamcommunity.com/sharedfiles/filedetails/")
-        .or_else(|| host_and_path.strip_prefix("steamcommunity.com/workshop/filedetails/"))?;
-    let query = rest.split_once('?')?.1;
-    let query = query.split('#').next().unwrap_or(query);
-    for pair in query.split('&') {
-        if let Some(val) = pair.strip_prefix("id=") {
-            let len = val.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if len > 0 {
-                return Some(&val[..len]);
-            }
-        }
-    }
-    None
-}
-
-/// Converts Steam Workshop URLs (HTTPS or `steam://`) into native
-/// `steam://url/CommunityFilePage/<id>` URIs so they open inside the Steam
-/// client, while keeping other `steam://` or `http(s)://` links intact.
-pub(crate) fn normalize_workshop_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(id) = extract_workshop_id(trimmed) {
-        return Some(format!("steam://url/CommunityFilePage/{id}"));
-    }
-    if trimmed.starts_with("steam://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-    {
-        return Some(trimmed.to_string());
-    }
-    None
-}
+pub(crate) use crate::util::url::normalize_workshop_url;
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_workshop_url;
     use crate::core::diff::ModPreviewData;
     use crate::ui::app::PreviewState;
 
@@ -740,37 +674,5 @@ mod tests {
         st.navigate_to(sample_preview("mod.d"));
         assert!(!st.can_go_forward());
         assert_eq!(st.pop_back_key().unwrap(), "mod.b");
-    }
-
-    #[::core::prelude::v1::test]
-    fn normalizes_steam_protocol_urls() {
-        assert_eq!(
-            normalize_workshop_url("steam://url/CommunityFilePage/2009463077").as_deref(),
-            Some("steam://url/CommunityFilePage/2009463077")
-        );
-        assert_eq!(
-            normalize_workshop_url(
-                "steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077"
-            )
-            .as_deref(),
-            Some("steam://url/CommunityFilePage/2009463077")
-        );
-        assert_eq!(
-            normalize_workshop_url("https://steamcommunity.com/sharedfiles/filedetails/?id=123")
-                .as_deref(),
-            Some("steam://url/CommunityFilePage/123")
-        );
-        assert_eq!(
-            normalize_workshop_url(
-                "http://www.steamcommunity.com/workshop/filedetails/?searchtext=foo&id=456#top"
-            )
-            .as_deref(),
-            Some("steam://url/CommunityFilePage/456")
-        );
-        assert_eq!(
-            normalize_workshop_url("https://github.com/example/mod").as_deref(),
-            Some("https://github.com/example/mod")
-        );
-        assert_eq!(normalize_workshop_url("not-a-url"), None);
     }
 }

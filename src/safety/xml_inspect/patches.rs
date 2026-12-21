@@ -1,5 +1,5 @@
 use super::{XmlInspection, may_require_gates};
-use crate::util::fs_xml::strip_bom;
+use crate::util::xml::strip_bom;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::collections::HashSet;

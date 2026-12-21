@@ -6,116 +6,34 @@
 //! Steam's own bookkeeping (`latest_*` newer than what is installed in
 //! `appworkshop_294100.acf`) and the Web API's `time_updated` being newer than
 //! the installed copy. Each one is then pulled with `ISteamUGC::DownloadItem`
-//! through the Steamworks helper (see `steam_ugc`).
+//! through the Steamworks helper (see `steam::ugc`).
 //!
 //! The game build is Steam's job: launching through `steam://rungameid` makes
 //! Steam install a pending RimWorld update first. What this module adds is
 //! reading `appmanifest_294100.acf` to say when that will happen, and whether
 //! the selected branch is a beta rather than stable.
 
+pub use crate::model::acf::{InstalledItem, WebVersion, parse_installed_items};
+use crate::model::meta::{WorkshopItemMeta, known_sizes};
+use crate::model::progress::{
+    self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH,
+};
 use crate::platform::paths::{AppDirs, ResolvedPaths};
-use crate::core::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH};
-use crate::core::state_store::WorkshopItemMeta;
-use crate::steam::ugc::SteamUgcSession;
+use crate::steam::ugc::{DEFAULT_UPDATE_TIMEOUT, SteamUgcSession};
 use crate::steam::web::SteamWebClient;
-use crate::steam::vdf::Vdf;
+use crate::util::vdf::Vdf;
+use crate::util::xml::read_about_name;
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-/// How long one item may sit without download progress before it is given up.
-const PER_ITEM_TIMEOUT: Duration = Duration::from_secs(120);
 /// Reuse `MetadataCache` entries fetched within this window (e.g. from Refresh)
 /// instead of re-querying Steam Web API for the same items seconds later.
 const FRESH_CACHE_AGE_SECS: i64 = 300;
 
 // ─── Workshop items ───
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InstalledItem {
-    /// Installed size in bytes from `WorkshopItemsInstalled.size`.
-    pub size: u64,
-    /// Pending download size in bytes from `WorkshopItemsInstalled.BytesToDownload`.
-    pub bytes_to_download: u64,
-    /// `timeupdated` of the copy on disk.
-    pub time_updated: i64,
-    pub manifest: String,
-    /// What Steam last heard is the newest version (`WorkshopItemDetails`).
-    pub latest_time_updated: i64,
-    pub latest_manifest: String,
-}
-
-/// Latest Workshop version reported by the Steam Web API.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WebVersion {
-    pub time_updated: i64,
-    /// `hcontent_file` depot manifest GID when returned by Steam.
-    pub manifest: Option<String>,
-}
-
-impl InstalledItem {
-    /// Steam's own records, or the Web API's newer manifest / `time_updated`,
-    /// say a newer version exists than the one on disk.
-    ///
-    /// When both the installed manifest (`appworkshop_*.acf`) and the Web API's
-    /// `hcontent_file` manifest are known, comparing manifests directly ignores
-    /// description/tag-only Workshop edits that bump `time_updated` without
-    /// uploading new files.
-    pub fn is_outdated(&self, web: Option<&WebVersion>) -> bool {
-        let steam_knows = self.steam_knows_outdated();
-        let web_knows = web.is_some_and(|w| match (self.manifest.as_str(), w.manifest.as_deref()) {
-            (inst, Some(remote)) if !inst.is_empty() && !remote.is_empty() && remote != "0" => {
-                remote != inst
-            }
-            _ => w.time_updated > self.time_updated,
-        });
-        steam_knows || web_knows
-    }
-
-    pub fn steam_knows_outdated(&self) -> bool {
-        self.latest_time_updated > self.time_updated
-            || (!self.latest_manifest.is_empty()
-                && !self.manifest.is_empty()
-                && self.latest_manifest != self.manifest)
-    }
-}
-
-pub fn appworkshop_path(paths: &ResolvedPaths) -> PathBuf {
-    paths.appworkshop_acf_path()
-}
-
-/// Installed Workshop items from `appworkshop_<appid>.acf`.
-pub fn parse_installed_items(text: &str) -> HashMap<u64, InstalledItem> {
-    let root = Vdf::parse(text);
-    let Some(app) = root.get("AppWorkshop") else {
-        return HashMap::new();
-    };
-    let mut items: HashMap<u64, InstalledItem> = HashMap::new();
-    if let Some(installed) = app.get("WorkshopItemsInstalled") {
-        for (key, node) in installed.entries() {
-            let Ok(wid) = key.parse::<u64>() else { continue };
-            let item = items.entry(wid).or_default();
-            item.size = node.u64("size").unwrap_or(0);
-            item.bytes_to_download = node.u64("BytesToDownload").unwrap_or(0);
-            item.time_updated = node.int("timeupdated").unwrap_or(0);
-            item.manifest = node.str("manifest").unwrap_or_default().to_string();
-        }
-    }
-    if let Some(details) = app.get("WorkshopItemDetails") {
-        for (key, node) in details.entries() {
-            let Ok(wid) = key.parse::<u64>() else { continue };
-            // Details for items no longer installed are not ours to update.
-            let Some(item) = items.get_mut(&wid) else { continue };
-            item.latest_time_updated = node.int("latest_timeupdated").unwrap_or(0);
-            item.latest_manifest = node.str("latest_manifest").unwrap_or_default().to_string();
-        }
-    }
-    items
-}
 
 /// Outdated items, oldest Workshop ID first so runs are reproducible.
 /// `skip_current` holds `(wid -> web_time_updated)` pairs that Steam already
@@ -177,7 +95,7 @@ pub fn check_outdated_filtered(
     cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
     skip_current: &HashMap<u64, i64>,
 ) -> Result<OutdatedCheck> {
-    let acf = appworkshop_path(paths);
+    let acf = paths.appworkshop_acf_path();
     let text = fs::read_to_string(&acf)
         .with_context(|| format!("could not read {}", acf.display()))?;
     let mut installed = parse_installed_items(&text);
@@ -243,11 +161,7 @@ pub fn check_outdated_filtered(
             let title = titles
                 .remove(&wid)
                 .filter(|t| !t.trim().is_empty())
-                .or_else(|| {
-                    let dir = paths.workshop_content_dir.join(wid.to_string());
-                    crate::rimworld::local_mods::parse_mod_folder(&dir, crate::rimworld::local_mods::ModSource::Workshop, Some(wid))
-                        .map(|info| info.name)
-                })
+                .or_else(|| read_about_name(&paths.workshop_content_dir.join(wid.to_string())))
                 .unwrap_or_else(|| wid.to_string());
             (wid, title)
         })
@@ -299,7 +213,7 @@ pub fn update_mods(
     first_label: &str,
     emit: impl FnMut(Progress) + Send + 'static,
 ) -> Result<UpdateOutcome> {
-    let timings = progress::timings(dirs);
+    let timings = progress::timings(&dirs.data_dir);
     let mut tracker = Tracker::new(&timings, &[UPDATE_CHECK, STEAM_OPEN, BATCH, UPDATE_FINISH], emit);
     tracker.set_secs(BATCH, timings.get(progress::ITEM_DOWNLOAD) * 3.0);
     tracker.enter(UPDATE_CHECK, first_label);
@@ -314,26 +228,26 @@ pub fn update_mods(
     if check.outdated.is_empty() {
         tracker.close();
         if outcome.web_ok {
-            progress::learn(dirs, &tracker.measured());
+            progress::learn(&dirs.data_dir, &tracker.measured());
         }
         return Ok(outcome);
     }
 
     let n = check.outdated.len();
     let wids: Vec<u64> = check.outdated.iter().map(|(w, _)| *w).collect();
-    let sizes = cached.map(|c| crate::core::sync::known_sizes(c, wids.iter().copied())).unwrap_or_default();
+    let sizes = cached.map(|c| known_sizes(c, wids.iter().copied())).unwrap_or_default();
     let estimate = BatchEstimate::from_timings(&timings, sizes);
     tracker.set_secs(BATCH, estimate.batch_secs(0, &[], &wids));
     tracker.enter(
         STEAM_OPEN,
         format!("Connecting to Steam to update {n} {}…", if n == 1 { "mod" } else { "mods" }),
     );
-    let session = SteamUgcSession::open(&paths.steam_api_so_path)?;
+    let session = SteamUgcSession::open(&paths.steam_api_lib_path)?;
     let titles: HashMap<u64, String> = check.outdated.iter().cloned().collect();
     tracker.enter_keep_label(BATCH);
     let stats = session.update_batch(
         &check.outdated,
-        PER_ITEM_TIMEOUT,
+        DEFAULT_UPDATE_TIMEOUT,
         estimate.clone(),
         |step, label| tracker.step(step, label),
         |wid, result| {
@@ -355,7 +269,7 @@ pub fn update_mods(
     if outcome.failed.is_empty() && outcome.web_ok {
         let mut samples = tracker.measured();
         samples.extend(stats.measured(&estimate));
-        progress::learn(dirs, &samples);
+        progress::learn(&dirs.data_dir, &samples);
     }
     Ok(outcome)
 }
@@ -363,7 +277,7 @@ pub fn update_mods(
 /// Modification time of `appworkshop_294100.acf`, used to detect whether Steam
 /// touched installed Workshop items since the last clean update check.
 pub fn appworkshop_mtime(paths: &ResolvedPaths) -> Option<std::time::SystemTime> {
-    fs::metadata(appworkshop_path(paths)).ok()?.modified().ok()
+    fs::metadata(paths.appworkshop_acf_path()).ok()?.modified().ok()
 }
 
 // ─── The game build ───
@@ -397,10 +311,6 @@ impl GameBuild {
     }
 }
 
-pub fn appmanifest_path(paths: &ResolvedPaths) -> PathBuf {
-    paths.appmanifest_path()
-}
-
 // Steam `EAppState` bits that mean an update is due or under way.
 const STATE_UPDATE_REQUIRED: i64 = 2;
 const STATE_UPDATE_RUNNING: i64 = 256;
@@ -420,8 +330,8 @@ pub fn parse_game_build(text: &str) -> Option<GameBuild> {
     };
     let selected = branch_of("UserConfig");
     let mounted = branch_of("MountedConfig");
-    let build_id = app.int("buildid").unwrap_or(0).max(0) as u64;
-    let target = app.int("TargetBuildID").unwrap_or(0).max(0) as u64;
+    let build_id = app.u64("buildid").unwrap_or(0);
+    let target = app.u64("TargetBuildID").unwrap_or(0);
     let flags = app.int("StateFlags").unwrap_or(0);
     let update_flags =
         STATE_UPDATE_REQUIRED | STATE_UPDATE_RUNNING | STATE_UPDATE_PAUSED | STATE_UPDATE_STARTED;
@@ -436,7 +346,7 @@ pub fn parse_game_build(text: &str) -> Option<GameBuild> {
 }
 
 pub fn read_game_build(paths: &ResolvedPaths) -> Option<GameBuild> {
-    parse_game_build(&fs::read_to_string(appmanifest_path(paths)).ok()?)
+    parse_game_build(&fs::read_to_string(paths.appmanifest_path()).ok()?)
 }
 
 #[cfg(test)]
@@ -596,7 +506,7 @@ mod tests {
             local_mods_dir: tmp.path().join("Mods"),
             mods_config_path: tmp.path().join("ModsConfig.xml"),
             saves_dir: tmp.path().join("Saves"),
-            steam_api_so_path: tmp.path().join("libsteam_api.so"),
+            steam_api_lib_path: tmp.path().join("libsteam_api.so"),
             steam_bin: "steam".into(),
         };
         let now = Utc::now();

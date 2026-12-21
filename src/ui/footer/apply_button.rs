@@ -111,23 +111,16 @@ impl ProgressionApp {
             })
             .child("Apply")
             .when(selected > 0, |el| {
-                el.child(
-                    div()
-                        .min_w(px(18.))
-                        .h(px(18.))
-                        .px_1p5()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .text_xs()
-                        .bg(if enabled {
-                            p.on_silver.opacity(0.14)
-                        } else {
-                            p.wash_pinned
-                        })
-                        .child(selected.to_string()),
-                )
+                el.child(crate::ui::widgets::count_badge_styled(
+                    selected,
+                    px(18.),
+                    if enabled {
+                        p.on_silver.opacity(0.14)
+                    } else {
+                        p.wash_pinned
+                    },
+                    None,
+                ))
             })
             .when_some(blocker, |el, why| {
                 el.tooltip(move |window, cx| Tooltip::new(why).build(window, cx))

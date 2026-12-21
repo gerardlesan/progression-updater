@@ -9,10 +9,9 @@
 //! average per stage goes into one small `timings.json`.
 
 use crate::util::atomic_fs::atomic_write;
-use crate::platform::paths::AppDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -140,15 +139,15 @@ impl Timings {
 /// Loaded once per process; jobs read a copy and write measurements back.
 static TIMINGS: Mutex<Option<Timings>> = Mutex::new(None);
 
-fn timings_path(dirs: &AppDirs) -> PathBuf {
-    dirs.data_dir.join("timings.json")
+fn timings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("timings.json")
 }
 
 /// The learned timings (read from disk the first time only).
-pub fn timings(dirs: &AppDirs) -> Timings {
+pub fn timings(data_dir: &Path) -> Timings {
     let mut slot = TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     slot.get_or_insert_with(|| {
-        std::fs::read_to_string(timings_path(dirs))
+        std::fs::read_to_string(timings_path(data_dir))
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default()
@@ -157,18 +156,18 @@ pub fn timings(dirs: &AppDirs) -> Timings {
 }
 
 /// Folds measurements into the learned timings and saves them (one small write).
-pub fn learn(dirs: &AppDirs, samples: &[(&str, f32)]) {
+pub fn learn(data_dir: &Path, samples: &[(&str, f32)]) {
     if samples.is_empty() {
         return;
     }
-    let mut current = timings(dirs);
+    let mut current = timings(data_dir);
     for (key, value) in samples {
         current.learn(key, *value);
     }
     let json = serde_json::to_vec(&current).unwrap_or_default();
     *TIMINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(current);
-    if dirs.ensure_all().is_ok() {
-        let _ = atomic_write(&timings_path(dirs), &json, false);
+    if std::fs::create_dir_all(data_dir).is_ok() {
+        let _ = atomic_write(&timings_path(data_dir), &json, false);
     }
 }
 

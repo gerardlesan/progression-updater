@@ -1,19 +1,16 @@
 use crate::app_meta::RIMWORLD_APP_ID;
-use crate::rimworld::local_mods::find_about_xml;
+use crate::model::progress::{BatchEstimate, BatchStats, Step};
 use crate::platform::process::{hidden_command, own_exe};
-use crate::core::progress::{BatchEstimate, BatchStats, Step};
-use anyhow::{Context, Result, anyhow, bail};
-use libloading::{Library, Symbol};
-use std::collections::HashMap;
+use anyhow::{Context, Result, bail};
+use libloading::Library;
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::Stdio;
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Steam EItemState bitflags
 pub const ITEM_STATE_SUBSCRIBED: u32 = 1;
@@ -31,34 +28,36 @@ pub(super) static STEAM_SESSION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mut
 pub(super) static LOADED_LIBS: LazyLock<Mutex<HashMap<PathBuf, &'static Library>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Sets `SteamAppId` / `SteamGameId` once during single-threaded process startup
-/// (before `tracing` or GPUI spawns any threads), avoiding POSIX `setenv`/`getenv`
-/// data races when `SteamUgcSession::open` runs later on a worker thread.
 mod batch;
 mod elf;
+mod eval;
 mod host;
 mod progress;
 mod protocol;
 mod rpc;
 mod update_watch;
 
+use batch::sync_batch_with_ops;
 pub use elf::discover_steam_ugc_symbol;
-use elf::discover_steam_utils_symbol;
-use host::SteamworksHost;
-use progress::*;
 pub use protocol::{HOST_FLAG, run_host};
 use protocol::{ApiCallKind, ApiCallStatus, HostLink, ItemPoll};
 #[cfg(test)]
-use protocol::{UgcBackend, parse_reply, serve};
+use batch::sync_batch_core;
 #[cfg(test)]
 use elf::parse_elf64_dynsym_for_ugc;
-use batch::*;
-use update_watch::*;
-use rpc::*;
+#[cfg(test)]
+use progress::BatchScale;
+#[cfg(test)]
+use protocol::{UgcBackend, parse_reply, serve};
+#[cfg(test)]
+use update_watch::{UpdateVerdict, UpdateWatch};
 
 #[cfg(test)]
 mod tests;
 
+/// Sets `SteamAppId` / `SteamGameId` once during single-threaded process startup
+/// (before `tracing` or GPUI spawns any threads), avoiding POSIX `setenv`/`getenv`
+/// data races when `SteamUgcSession::open` runs later on a worker thread.
 pub fn init_steam_app_id_env() {
     let id = RIMWORLD_APP_ID.to_string();
     // SAFETY: Called only at the very start of `main()` before any other thread exists.
@@ -107,6 +106,11 @@ pub(super) struct PublishedFileSubResult {
     pub(super) published_file_id: u64,
 }
 
+
+#[cfg(not(windows))]
+const _: () = assert!(std::mem::size_of::<PublishedFileSubResult>() == 12);
+#[cfg(windows)]
+const _: () = assert!(std::mem::size_of::<PublishedFileSubResult>() == 16);
 
 /// A Steamworks UGC session hosted by a helper child process (this same binary
 /// run with `HOST_FLAG`). Dropping it ends the helper, which is what tells Steam
@@ -162,7 +166,11 @@ pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const CONFIRMED_UNSUB_SETTLE: Duration = Duration::from_millis(300);
 pub(super) const FALLBACK_UNSUB_SETTLE: Duration = Duration::from_millis(1500);
-pub(super) const INSTALL_RETRIGGER_INTERVAL: Duration = Duration::from_secs(4);
+pub const DEFAULT_UNINSTALL_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DEFAULT_UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const RETRIGGER_INTERVAL: Duration = Duration::from_secs(4);
+pub(super) const INSTALL_RETRIGGER_INTERVAL: Duration = RETRIGGER_INTERVAL;
 
 /// Event delivered by [`SteamUgcSession::sync_batch`] as items finish.
 pub enum SyncBatchEvent {
@@ -174,7 +182,7 @@ pub enum SyncBatchEvent {
     TickFlush,
 }
 
-pub(super) trait UgcOps {
+trait UgcOps {
     fn is_broken(&self) -> bool;
     fn subscribe_many(&self, wids: &[u64]) -> Vec<u64>;
     fn unsubscribe_many(&self, wids: &[u64]) -> Vec<u64>;
@@ -183,7 +191,7 @@ pub(super) trait UgcOps {
     fn poll_items(&self, wids: &[u64]) -> Vec<ItemPoll>;
 }
 
-pub(super) fn parse_poll_token(tok: &str) -> ItemPoll {
+fn parse_poll_token(tok: &str) -> ItemPoll {
     let Some((st_str, dl_str)) = tok.split_once(':') else {
         return ItemPoll::default();
     };
@@ -198,7 +206,7 @@ pub(super) fn parse_poll_token(tok: &str) -> ItemPoll {
     ItemPoll { state, download }
 }
 
-pub(super) fn parse_call_status_token(tok: &str) -> ApiCallStatus {
+fn parse_call_status_token(tok: &str) -> ApiCallStatus {
     match tok {
         "p" => ApiCallStatus::Pending,
         "o" => ApiCallStatus::Ok,
@@ -366,15 +374,6 @@ impl UgcOps for SteamUgcSession {
 impl Drop for SteamUgcSession {
     fn drop(&mut self) {
         self.link.get_mut().finish();
-    }
-}
-
-impl Drop for SteamworksHost {
-    fn drop(&mut self) {
-        self.pump_callbacks(Duration::from_millis(250));
-        unsafe {
-            (self.shutdown_fn)();
-        }
     }
 }
 

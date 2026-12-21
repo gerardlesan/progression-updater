@@ -1,5 +1,5 @@
 use crate::app_meta::APP_VERSION;
-use crate::core::state_store::WorkshopItemMeta;
+use crate::model::meta::WorkshopItemMeta;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use reqwest::blocking::Client;
@@ -81,15 +81,11 @@ impl SteamWebClient {
                         continue;
                     };
                     match child.filetype {
-                        2 => {
-                            if !visited_collections.contains(&id) {
-                                queue.push_back(id);
-                            }
+                        2 if !visited_collections.contains(&id) => {
+                            queue.push_back(id);
                         }
-                        0 => {
-                            if seen_mods.insert(id) {
-                                mod_ids.push(id);
-                            }
+                        0 if seen_mods.insert(id) => {
+                            mod_ids.push(id);
                         }
                         _ => {}
                     }

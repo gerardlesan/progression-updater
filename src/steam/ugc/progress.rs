@@ -1,4 +1,5 @@
-use super::*;
+use super::batch::{InstallPhase, PendingInstall, PendingRemoval, PendingUpdate, RemovalPhase};
+use crate::model::progress::{BatchEstimate, Step};
 
 
 /// Share of a download's fixed overhead done at each step: asked for (an
@@ -159,6 +160,79 @@ pub(super) fn queued_suffix(len: usize) -> String {
         format!(" (+{} queued)", len - 1)
     } else {
         String::new()
+    }
+}
+
+pub(super) struct BatchLabelCtx<'a> {
+    pub(super) done_plus: usize,
+    pub(super) total: usize,
+    pub(super) remaining: usize,
+    pub(super) active_downloads: usize,
+    pub(super) spotlight_dl: Option<(bool, String, u64, u64)>,
+    pub(super) pending_removals: &'a [PendingRemoval],
+    pub(super) pending_installs: &'a [PendingInstall],
+    pub(super) pending_updates: &'a [PendingUpdate],
+}
+
+pub(super) fn format_batch_label(ctx: BatchLabelCtx<'_>) -> String {
+    let BatchLabelCtx {
+        done_plus,
+        total,
+        remaining,
+        active_downloads,
+        spotlight_dl,
+        pending_removals,
+        pending_installs,
+        pending_updates,
+    } = ctx;
+    if let Some((is_update, title, got, tot)) = spotlight_dl {
+        let verb = if is_update { "Updating" } else { "Downloading" };
+        let extra = if active_downloads > 1 {
+            format!(" (+{} active)", active_downloads - 1)
+        } else {
+            queued_suffix(remaining)
+        };
+        return format!(
+            "{verb} {done_plus}/{total}: {title} ({:.1}/{:.1} MB){extra}",
+            got as f64 / (1024.0 * 1024.0),
+            tot as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let active_kinds = usize::from(!pending_removals.is_empty())
+        + usize::from(!pending_installs.is_empty())
+        + usize::from(!pending_updates.is_empty());
+    if active_kinds > 1 {
+        let mut parts = Vec::new();
+        if !pending_removals.is_empty() {
+            parts.push(format!("{} removing", pending_removals.len()));
+        }
+        if !pending_installs.is_empty() {
+            parts.push(format!("{} installing", pending_installs.len()));
+        }
+        if !pending_updates.is_empty() {
+            parts.push(format!("{} updating", pending_updates.len()));
+        }
+        format!("Syncing {done_plus}/{total}: {}", parts.join(", "))
+    } else if let Some(first) = pending_removals.first() {
+        format!(
+            "Removing {done_plus}/{total}: {}{}",
+            first.title,
+            queued_suffix(pending_removals.len())
+        )
+    } else if let Some(first) = pending_installs.first() {
+        format!(
+            "Installing {done_plus}/{total}: {}{}",
+            first.title,
+            queued_suffix(pending_installs.len())
+        )
+    } else if let Some(first) = pending_updates.first() {
+        format!(
+            "Updating {done_plus}/{total}: {}{}",
+            first.title,
+            queued_suffix(pending_updates.len())
+        )
+    } else {
+        format!("Completed {total}/{total}")
     }
 }
 

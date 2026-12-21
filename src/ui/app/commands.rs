@@ -152,7 +152,7 @@ impl ProgressionApp {
                     .map(|pkg| {
                         self.local_index
                             .by_package_id
-                            .get(pkg)
+                            .get(pkg.as_str())
                             .map(|info| info.order_hints())
                             .ok_or_else(|| format!("Mod files for {pkg} are no longer on disk"))
                     })
@@ -279,7 +279,7 @@ impl ProgressionApp {
             .filter(|r| selection.contains(r.key.as_ref()))
             .filter_map(|r| {
                 let pkg = r.package_id.as_ref()?;
-                let local = self.local_index.by_package_id.get(pkg)?;
+                let local = self.local_index.by_package_id.get(pkg.as_str())?;
                 Some(DeleteTarget {
                     package_id: pkg.clone(),
                     title: r.title.to_string(),
@@ -389,9 +389,7 @@ impl ProgressionApp {
                 if let Some(info) =
                     parse_mod_folder(&autoload_mod::mod_dir(&self.paths), ModSource::Local, None)
                 {
-                    self.local_index
-                        .by_package_id
-                        .insert(info.package_id.clone(), std::sync::Arc::new(info));
+                    self.local_index.upsert_local(info);
                 }
                 self.reload_mods_config();
                 self.rebuild_snapshot();
@@ -421,9 +419,9 @@ impl ProgressionApp {
         match autoload_mod::uninstall(&self.paths, &self.dirs) {
             Ok(()) => {
                 self.launch_save_menu_open = false;
-                self.local_index
-                    .by_package_id
-                    .remove(autoload_mod::AUTOLOAD_MOD_PACKAGE_ID);
+                self.local_index.remove_by_package_id(
+                    &crate::model::ids::PackageId::new(autoload_mod::AUTOLOAD_MOD_PACKAGE_ID),
+                );
                 self.reload_mods_config();
                 self.rebuild_snapshot();
                 self.show_toast_and_wake(
@@ -519,7 +517,7 @@ impl ProgressionApp {
                     || config.workshop_content_dir != self.config.workshop_content_dir
                     || config.local_mods_dir != self.config.local_mods_dir
                     || config.rimworld_dir != self.config.rimworld_dir
-                    || config.steam_api_so_path != self.config.steam_api_so_path
+                    || config.steam_api_lib_path != self.config.steam_api_lib_path
                     || config.steam_bin != self.config.steam_bin;
                 let auto_update_changed = config.auto_update_mods != self.config.auto_update_mods;
                 self.config = config;

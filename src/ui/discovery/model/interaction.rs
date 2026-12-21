@@ -1,4 +1,12 @@
-use super::*;
+use super::motion::{
+    CarouselMetrics, ClickOutcome, Curve, DiscoveryEvent, DiscoveryTile, DragTracker, Segment,
+    TileRect, Tween,
+};
+use super::{
+    AMBIENT_SCALE, DRAG_THRESHOLD_PX, DiscoveryState, FLING_DECEL_PX_S2, FLING_MAX_PX_S,
+    IMAGE_FADE_S, PREVIEW_DWELL_S, RESUME_S, SELECTED_SCALE, SPOTLIGHT_S,
+};
+use std::collections::HashSet;
 
 impl DiscoveryState {
     pub fn hover(&mut self, tile_id: Option<u64>, t: f64) {

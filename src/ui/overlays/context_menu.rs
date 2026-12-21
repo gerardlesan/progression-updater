@@ -15,13 +15,16 @@ use std::time::Duration;
 const MENU_WIDTH: f32 = 236.;
 const MARGIN: f32 = 8.;
 
+type MenuActionFn =
+    Box<dyn Fn(&mut ProgressionApp, &mut Window, &mut Context<ProgressionApp>) + 'static>;
+
 struct MenuAction {
     id: &'static str,
     glyph: &'static str,
     label: String,
     enabled: bool,
     danger: bool,
-    run: Box<dyn Fn(&mut ProgressionApp, &mut Window, &mut Context<ProgressionApp>) + 'static>,
+    run: MenuActionFn,
 }
 
 enum MenuEntry {
@@ -30,13 +33,7 @@ enum MenuEntry {
 }
 
 impl ProgressionApp {
-    pub(crate) fn render_context_menu(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let menu = self.context_menu.as_ref()?;
-        let kind = menu.kind;
+    fn build_context_menu_grid_entries(&self, kind: GridKind) -> Vec<MenuEntry> {
         let selected_count = self.selections.get(kind).len();
         let count_suffix = |base: &str, count: usize| -> String {
             if count > 1 {
@@ -45,7 +42,6 @@ impl ProgressionApp {
                 base.to_string()
             }
         };
-
         let mut entries: Vec<MenuEntry> = Vec::new();
         let can_sync = self.guard_status.can_sync_steam() && !self.is_syncing();
         let can_edit = self.can_edit_config();
@@ -110,12 +106,7 @@ impl ProgressionApp {
                     .filter(|r| self.selections.get(GridKind::Disabled).contains(r.key.as_ref()))
                     .any(|r| r.workshop_id.is_some());
                 let can_delete = selected_count > 0
-                    && if selected_rows_have_workshop {
-                        can_sync
-                    } else {
-                        can_edit
-                    };
-
+                    && if selected_rows_have_workshop { can_sync } else { can_edit };
                 entries.push(MenuEntry::Item(MenuAction {
                     id: "ctx-enable",
                     glyph: icon::ENABLE,
@@ -147,9 +138,16 @@ impl ProgressionApp {
                 }));
             }
         }
+        entries
+    }
 
-        // Utility shortcuts for the clicked item: Open folder, Workshop page, Copy IDs.
-        let clicked_row = self.grids.get(kind).row_by_key(&menu.clicked_key);
+    fn append_context_menu_utilities(
+        &self,
+        kind: GridKind,
+        clicked_key: &str,
+        entries: &mut Vec<MenuEntry>,
+    ) {
+        let clicked_row = self.grids.get(kind).row_by_key(clicked_key);
         let clicked_wid = clicked_row.and_then(|r| r.workshop_id);
         let clicked_pkg = clicked_row.and_then(|r| r.package_id.clone());
         let clicked_folder = clicked_pkg
@@ -159,9 +157,7 @@ impl ProgressionApp {
             .map(|info| info.folder_path.clone())
             .filter(|p| p.is_dir());
 
-        let has_utilities =
-            clicked_folder.is_some() || clicked_wid.is_some() || clicked_pkg.is_some();
-        if has_utilities {
+        if clicked_folder.is_some() || clicked_wid.is_some() || clicked_pkg.is_some() {
             entries.push(MenuEntry::Separator);
         }
         if let Some(folder) = clicked_folder {
@@ -222,15 +218,20 @@ impl ProgressionApp {
                 danger: false,
                 run: Box::new(move |this, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(pkg.clone()));
-                    this.show_toast_and_wake(
-                        format!("Copied {pkg}"),
-                        Tone::Info,
-                        false,
-                        cx,
-                    );
+                    this.show_toast_and_wake(format!("Copied {pkg}"), Tone::Info, false, cx);
                 }),
             }));
         }
+    }
+
+    pub(crate) fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let mut entries = self.build_context_menu_grid_entries(menu.kind);
+        self.append_context_menu_utilities(menu.kind, &menu.clicked_key, &mut entries);
 
         let est_height = entries
             .iter()

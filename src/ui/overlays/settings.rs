@@ -91,13 +91,13 @@ impl SettingsForm {
                 cx,
             ),
             steam_so: input(
-                shown(&paths.steam_api_so_path),
-                path_text(&config.steam_api_so_path),
+                shown(&paths.steam_api_lib_path),
+                path_text(&config.steam_api_lib_path),
                 window,
                 cx,
             ),
             steam_bin: input(
-                paths.steam_bin.clone().into(),
+                paths.steam_bin.clone(),
                 config.steam_bin.clone().unwrap_or_default(),
                 window,
                 cx,
@@ -135,7 +135,7 @@ impl SettingsForm {
             workshop_content_dir: path(&self.workshop),
             local_mods_dir: path(&self.local_mods),
             rimworld_dir: path(&self.rimworld),
-            steam_api_so_path: path(&self.steam_so),
+            steam_api_lib_path: path(&self.steam_so),
             steam_bin: (!steam_bin.is_empty()).then_some(steam_bin),
             safety_save: current_safety_save,
             empty_delta_view: self.empty_delta_view,
@@ -197,139 +197,7 @@ impl ProgressionApp {
                 .child(right.flex_1())
         };
 
-        let selected_view = f.empty_delta_view;
-        let menu_open = f.empty_delta_menu_open;
-        let dropdown_field = v_flex()
-            .relative()
-            .min_w_0()
-            .gap_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_baseline()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child("When Delta is empty"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_subtle)
-                            .child("Shown when everything is synced"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .id("settings-empty-delta-trigger")
-                    .h(px(32.))
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .round(Round::ITEM)
-                    .border_1()
-                    .border_color(if menu_open { p.border_strong } else { p.border })
-                    .bg(p.surface)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.surface_hover).border_color(p.border_strong))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.settings.empty_delta_menu_open =
-                                !this.settings.empty_delta_menu_open;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.text)
-                            .truncate()
-                            .child(selected_view.label()),
-                    )
-                    .child(
-                        metal(
-                            if menu_open {
-                                icon::SORT_UP
-                            } else {
-                                icon::SORT_DOWN
-                            },
-                            px(13.),
-                        )
-                        .opacity(0.8),
-                    ),
-            );
-
-        let dropdown_menu = menu_open.then(|| {
-            v_flex()
-                .id("settings-empty-delta-menu")
-                .absolute()
-                .top(px(144.))
-                .left(px(16.))
-                .right(px(16.))
-                .p_1()
-                .round(Round::BUTTON)
-                .bg(p.surface_raised)
-                .border_1()
-                .border_color(p.border_strong)
-                .shadow_xl()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(EmptyDeltaView::ALL.into_iter().map(|opt| {
-                    let active = opt == selected_view;
-                    h_flex()
-                        .id(ElementId::Name(format!("settings-empty-opt-{opt:?}").into()))
-                        .px_2p5()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .round(Round::ITEM)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.wash_selected))
-                        .when(active, |el| el.bg(p.wash_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.empty_delta_view = opt;
-                            this.settings.empty_delta_menu_open = false;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(active, |el| el.child(metal(icon::CHECK, px(12.)))),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active { p.text } else { p.text_muted })
-                                        .child(opt.label()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(p.text_subtle)
-                                        .child(opt.hint()),
-                                ),
-                        )
-                }))
-        });
+        let dropdown_field = self.render_empty_delta_setting(cx);
 
         // Two-column layout fits all settings without needing a scrollbar while
         // the popup viewport automatically enables smooth scrolling + scrollbar
@@ -391,7 +259,7 @@ impl ProgressionApp {
                 body: PopupBody::Scrollable {
                     scroll: self.popup_scroll.clone(),
                     content,
-                    overlay: dropdown_menu.map(|m| m.into_any_element()),
+                    overlay: None,
                 },
                 footer: Some(PopupFooter {
                     note: None,
@@ -400,6 +268,109 @@ impl ProgressionApp {
             },
             cx,
         )
+    }
+
+    /// The "When Delta is empty" dropdown setting, anchored relative to its trigger.
+    fn render_empty_delta_setting(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette();
+        let selected_view = self.settings.empty_delta_view;
+        let menu_open = self.settings.empty_delta_menu_open;
+        let dropdown_menu = menu_open.then(|| {
+            v_flex()
+                .id("settings-empty-delta-menu")
+                .absolute()
+                .top_full()
+                .mt_1()
+                .left_0()
+                .right_0()
+                .p_1()
+                .round(Round::BUTTON)
+                .bg(p.surface_raised)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow_xl()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(EmptyDeltaView::ALL.into_iter().map(|opt| {
+                    let active = opt == selected_view;
+                    h_flex()
+                        .id(ElementId::Name(format!("settings-empty-opt-{opt:?}").into()))
+                        .px_2p5()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .round(Round::ITEM)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.wash_selected))
+                        .when(active, |el| el.bg(p.wash_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.empty_delta_view = opt;
+                            this.settings.empty_delta_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(active, |el| el.child(metal(icon::CHECK, px(12.)))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                        .text_color(if active { p.text } else { p.text_muted })
+                                        .child(opt.label()),
+                                )
+                                .child(div().text_size(px(10.)).text_color(p.text_subtle).child(opt.hint())),
+                        )
+                }))
+        });
+
+        v_flex()
+            .relative()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_baseline()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text).child("When Delta is empty"))
+                    .child(div().text_xs().text_color(p.text_subtle).child("Shown when everything is synced")),
+            )
+            .child(
+                h_flex()
+                    .id("settings-empty-delta-trigger")
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .round(Round::ITEM)
+                    .border_1()
+                    .border_color(if menu_open { p.border_strong } else { p.border })
+                    .bg(p.surface)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.surface_hover).border_color(p.border_strong))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.empty_delta_menu_open = !this.settings.empty_delta_menu_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().text_sm().text_color(p.text).truncate().child(selected_view.label()))
+                    .child(metal(if menu_open { icon::SORT_UP } else { icon::SORT_DOWN }, px(13.)).opacity(0.8)),
+            )
+            .when_some(dropdown_menu, |el, m| el.child(m))
     }
 
     /// The automatic mod updates toggle.

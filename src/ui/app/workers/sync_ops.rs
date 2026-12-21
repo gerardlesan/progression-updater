@@ -1,5 +1,124 @@
-use super::*;
 use super::fetch::build_known_creators;
+use super::{
+    ApplyState, DEAD_ID_TTL_HOURS, DELTA_FRESH_AGE_HOURS, ProgressionApp, RefreshPayload,
+    SyncJobKind, WorkerEvent,
+};
+use crate::core::diff::collect_removal_candidates;
+use crate::core::state_store::{MetadataCache, WorkshopItemMeta};
+use crate::core::sync::{
+    DeleteTarget, SyncActionItem, SyncOutcome, execute_permanent_delete, execute_sync,
+};
+use crate::model::progress::{self, Progress, Step, Tracker};
+use crate::platform::paths::{AppDirs, ResolvedPaths};
+use crate::rimworld::local_mods::LocalModIndex;
+use crate::rimworld::mods_config::ModsConfig;
+use crate::safety::{SaveSelection, analyze_removals};
+use crate::steam::web::SteamWebClient;
+use crate::ui::state::Tone;
+use chrono::{Duration as ChronoDuration, Utc};
+use gpui_kit::Context;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+fn collect_refresh_fetch_ids(
+    raw_upstream: &[u64],
+    raw_upstream_set: &HashSet<u64>,
+    mods_config: &ModsConfig,
+    local_index: &LocalModIndex,
+    cache: &MetadataCache,
+    now: chrono::DateTime<Utc>,
+) -> Vec<u64> {
+    let dead_cutoff = now - ChronoDuration::hours(DEAD_ID_TTL_HOURS);
+    let delta_fresh_cutoff = now - ChronoDuration::hours(DELTA_FRESH_AGE_HOURS);
+    let mut ids_to_fetch: Vec<u64> = Vec::new();
+    let mut seen_fetch: HashSet<u64> = HashSet::new();
+
+    for &wid in raw_upstream {
+        if cache.dead_ids.get(&wid).is_some_and(|ts| *ts >= dead_cutoff) {
+            continue;
+        }
+        let needs_fetch = match cache.items.get(&wid) {
+            None => true,
+            Some(m) => {
+                !local_index.by_workshop_id.contains_key(&wid) && m.fetched_at < delta_fresh_cutoff
+            }
+        };
+        if needs_fetch && seen_fetch.insert(wid) {
+            ids_to_fetch.push(wid);
+        }
+    }
+
+    let active_set: HashSet<&str> = mods_config
+        .active_mods
+        .iter()
+        .map(crate::model::ids::PackageId::as_str)
+        .collect();
+    for (&wid, info) in &local_index.by_workshop_id {
+        if !active_set.contains(info.package_id.as_str()) || raw_upstream_set.contains(&wid) {
+            continue;
+        }
+        let is_fresh_dead = cache.dead_ids.get(&wid).is_some_and(|ts| *ts >= dead_cutoff);
+        if !cache.items.contains_key(&wid) && !is_fresh_dead && seen_fetch.insert(wid) {
+            ids_to_fetch.push(wid);
+        }
+    }
+    ids_to_fetch
+}
+
+type RefreshMetaFetch = (HashMap<u64, Arc<WorkshopItemMeta>>, HashSet<u64>);
+
+fn fetch_refresh_metadata(
+    client: &SteamWebClient,
+    ids_to_fetch: &[u64],
+    cache: &mut MetadataCache,
+    now: chrono::DateTime<Utc>,
+    metadata_secs: f32,
+    tracker: &mut Tracker,
+) -> anyhow::Result<RefreshMetaFetch> {
+    let mut fetched_live: HashMap<u64, Arc<WorkshopItemMeta>> = HashMap::new();
+    let mut fetched_dead: HashSet<u64> = HashSet::new();
+    if ids_to_fetch.is_empty() {
+        return Ok((fetched_live, fetched_dead));
+    }
+    let batches = ids_to_fetch.len().div_ceil(100);
+    let fetch_step = |done: usize| {
+        let in_flight = (batches - done.min(batches)).min(4);
+        let share = in_flight as f32 / batches as f32;
+        Step {
+            ceiling: (done + in_flight) as f32 / batches as f32,
+            eta: metadata_secs * share,
+            ..Step::counted(done, batches, 0.0)
+        }
+    };
+    tracker.enter(
+        progress::REFRESH_METADATA,
+        format!("Fetching Workshop metadata (0/{batches})…"),
+    );
+    tracker.step(
+        fetch_step(0),
+        format!("Fetching Workshop metadata (0/{batches})…"),
+    );
+    let (live_map, dead_set) = client.fetch_file_details_with_progress(ids_to_fetch, |done, total| {
+        tracker.step(
+            fetch_step(done),
+            format!("Fetching Workshop metadata ({done}/{total})…"),
+        );
+    })?;
+    for (wid, meta) in live_map {
+        let arc = Arc::new(meta);
+        cache.dead_ids.remove(&wid);
+        cache.items.insert(wid, Arc::clone(&arc));
+        fetched_live.insert(wid, arc);
+    }
+    for wid in dead_set {
+        cache.items.remove(&wid);
+        cache.dead_ids.insert(wid, now);
+        fetched_dead.insert(wid);
+    }
+    Ok((fetched_live, fetched_dead))
+}
 
 impl ProgressionApp {
     pub(super) fn finish_sync(
@@ -149,7 +268,7 @@ impl ProgressionApp {
         };
 
         thread::spawn(move || {
-            let timings = progress::timings(&dirs);
+            let timings = progress::timings(&dirs.data_dir);
             let metadata_secs = timings.get(progress::REFRESH_METADATA);
             let progress_tx = tx.clone();
             let mut tracker = Tracker::new(
@@ -165,187 +284,18 @@ impl ProgressionApp {
                     let _ = progress_tx.send_blocking(WorkerEvent::RefreshProgress(p));
                 },
             );
-            let res = (|| -> anyhow::Result<RefreshPayload> {
-                tracker.enter(progress::REFRESH_SCAN, "Reading ModsConfig.xml & cache…");
-                let mods_config = ModsConfig::load(&paths.mods_config_path)?;
-                let target_ver = mods_config.major_minor();
-                let (local_index, mut cache) = std::thread::scope(|s| {
-                    let h_local = s.spawn(|| {
-                        LocalModIndex::scan_for_version(&paths, target_ver.as_deref())
-                    });
-                    let h_cache = s.spawn(|| {
-                        in_memory_cache
-                            .unwrap_or_else(|| MetadataCache::load(&dirs).unwrap_or_default())
-                    });
-                    let local = h_local
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("local scan worker panicked"))?;
-                    let cache = h_cache
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("cache load worker panicked"))?;
-                    Ok::<_, anyhow::Error>((local, cache))
-                })?;
-
-                tracker.enter(progress::REFRESH_COLLECTIONS, "Checking Steam Workshop collections…");
-                let client = match shared_client {
-                    Some(c) => c,
-                    None => SteamWebClient::new()?,
-                };
-                let raw_upstream = client.fetch_collections_recursive(&collection_ids)?;
-                let raw_upstream_set: HashSet<u64> = raw_upstream.iter().copied().collect();
-
-                let now = Utc::now();
-                let dead_cutoff = now - ChronoDuration::hours(DEAD_ID_TTL_HOURS);
-                let delta_fresh_cutoff = now - ChronoDuration::hours(DELTA_FRESH_AGE_HOURS);
-
-                // Only fetch Workshop details for:
-                // 1) Upstream IDs not yet cached as live and not freshly verified dead
-                // 2) Pending Additions whose cached metadata is > 1h old
-                // 3) Active Removal candidates not yet cached and not freshly verified dead
-                let mut ids_to_fetch: Vec<u64> = Vec::new();
-                let mut seen_fetch: HashSet<u64> = HashSet::new();
-
-                for &wid in &raw_upstream {
-                    let is_fresh_dead = cache
-                        .dead_ids
-                        .get(&wid)
-                        .is_some_and(|ts| *ts >= dead_cutoff);
-                    if is_fresh_dead {
-                        continue;
-                    }
-                    let needs_fetch = match cache.items.get(&wid) {
-                        None => true,
-                        Some(m) => {
-                            !local_index.by_workshop_id.contains_key(&wid)
-                                && m.fetched_at < delta_fresh_cutoff
-                        }
-                    };
-                    if needs_fetch && seen_fetch.insert(wid) {
-                        ids_to_fetch.push(wid);
-                    }
-                }
-
-                let active_set: HashSet<&str> =
-                    mods_config.active_mods.iter().map(String::as_str).collect();
-                for (&wid, info) in &local_index.by_workshop_id {
-                    if !active_set.contains(info.package_id.as_str())
-                        || raw_upstream_set.contains(&wid)
-                    {
-                        continue;
-                    }
-                    let is_fresh_dead = cache
-                        .dead_ids
-                        .get(&wid)
-                        .is_some_and(|ts| *ts >= dead_cutoff);
-                    if !cache.items.contains_key(&wid)
-                        && !is_fresh_dead
-                        && seen_fetch.insert(wid)
-                    {
-                        ids_to_fetch.push(wid);
-                    }
-                }
-
-                let mut fetched_live: HashMap<u64, Arc<WorkshopItemMeta>> = HashMap::new();
-                let mut fetched_dead: HashSet<u64> = HashSet::new();
-                if !ids_to_fetch.is_empty() {
-                    // Batches of 100 IDs, four fetched at a time.
-                    let batches = ids_to_fetch.len().div_ceil(100);
-                    let fetch_step = |done: usize| {
-                        let in_flight = (batches - done.min(batches)).min(4);
-                        let share = in_flight as f32 / batches as f32;
-                        Step {
-                            ceiling: (done + in_flight) as f32 / batches as f32,
-                            eta: metadata_secs * share,
-                            ..Step::counted(done, batches, 0.0)
-                        }
-                    };
-                    tracker.enter(
-                        progress::REFRESH_METADATA,
-                        format!("Fetching Workshop metadata (0/{batches})…"),
-                    );
-                    tracker.step(fetch_step(0), format!("Fetching Workshop metadata (0/{batches})…"));
-                    let (live_map, dead_set) =
-                        client.fetch_file_details_with_progress(&ids_to_fetch, |done, total| {
-                            tracker.step(
-                                fetch_step(done),
-                                format!("Fetching Workshop metadata ({done}/{total})…"),
-                            );
-                        })?;
-                    for (wid, meta) in live_map {
-                        let arc = Arc::new(meta);
-                        cache.dead_ids.remove(&wid);
-                        cache.items.insert(wid, Arc::clone(&arc));
-                        fetched_live.insert(wid, arc);
-                    }
-                    for wid in dead_set {
-                        cache.items.remove(&wid);
-                        cache.dead_ids.insert(wid, now);
-                        fetched_dead.insert(wid);
-                    }
-                }
-
-                let mut upstream_live_ids: HashSet<u64> = HashSet::with_capacity(raw_upstream.len());
-                let mut dead_upstream_count = 0usize;
-                for &wid in &raw_upstream {
-                    if cache.items.contains_key(&wid) {
-                        upstream_live_ids.insert(wid);
-                    } else if cache.dead_ids.contains_key(&wid)
-                        && !local_index.by_workshop_id.contains_key(&wid)
-                    {
-                        dead_upstream_count += 1;
-                    }
-                }
-
-                // Resolve missing author display names for pending additions (installed mods
-                // already have authors from About.xml; we seed `known_creators` from them first
-                // so known modpack authors like `ferny` resolve with zero extra network calls).
-                let addition_wids: Vec<u64> = upstream_live_ids
-                    .iter()
-                    .copied()
-                    .filter(|wid| !local_index.by_workshop_id.contains_key(wid))
-                    .collect();
-                if !addition_wids.is_empty() {
-                    tracker.enter_keep_label(progress::REFRESH_AUTHORS);
-                    let mut known_creators = build_known_creators(&local_index, &cache.items);
-                    let updated_author_wids = client.resolve_missing_authors(
-                        &mut cache.items,
-                        &addition_wids,
-                        &mut known_creators,
-                    );
-                    for wid in updated_author_wids {
-                        if let Some(meta) = cache.items.get(&wid) {
-                            fetched_live.insert(wid, meta.clone());
-                        }
-                    }
-                }
-
-                tracker.enter(progress::REFRESH_SAVE, "Computing delta…");
-                if !fetched_live.is_empty() || !fetched_dead.is_empty() {
-                    let _ = MetadataCache::update_on_disk(&dirs, |disk| {
-                        for (wid, meta) in fetched_live {
-                            disk.dead_ids.remove(&wid);
-                            disk.items.insert(wid, meta);
-                        }
-                        for wid in fetched_dead {
-                            disk.items.remove(&wid);
-                            disk.dead_ids.insert(wid, now);
-                        }
-                        true
-                    });
-                }
-
-                Ok(RefreshPayload {
-                    upstream_live_ids,
-                    raw_upstream_ids: raw_upstream_set,
-                    dead_upstream_count,
-                    mods_config,
-                    local_index,
-                    metadata_cache: cache,
-                })
-            })();
+            let res = run_refresh_worker(
+                &dirs,
+                &paths,
+                &collection_ids,
+                shared_client,
+                in_memory_cache,
+                metadata_secs,
+                &mut tracker,
+            );
             tracker.close();
             if res.is_ok() {
-                progress::learn(&dirs, &tracker.measured());
+                progress::learn(&dirs.data_dir, &tracker.measured());
             }
             let _ = tx.send_blocking(WorkerEvent::RefreshComplete(
                 res.map_err(|e| format!("{e:#}")),
@@ -385,7 +335,7 @@ impl ProgressionApp {
         let cached_meta = self.metadata_cache.items.clone();
         thread::spawn(move || {
             let tx_progress = tx.clone();
-            let timings = progress::timings(&dirs);
+            let timings = progress::timings(&dirs.data_dir);
             let mut tracker = Tracker::new(
                 &timings,
                 &crate::core::sync::sync_stages(piggyback.is_some()),
@@ -464,4 +414,117 @@ impl ProgressionApp {
         });
         cx.notify();
     }
+}
+
+fn run_refresh_worker(
+    dirs: &AppDirs,
+    paths: &ResolvedPaths,
+    collection_ids: &[u64],
+    shared_client: Option<SteamWebClient>,
+    in_memory_cache: Option<MetadataCache>,
+    metadata_secs: f32,
+    tracker: &mut Tracker,
+) -> anyhow::Result<RefreshPayload> {
+    tracker.enter(progress::REFRESH_SCAN, "Reading ModsConfig.xml & cache…");
+    let mods_config = ModsConfig::load(&paths.mods_config_path)?;
+    let target_ver = mods_config.major_minor();
+    let (local_index, mut cache) = std::thread::scope(|s| {
+        let h_local = s.spawn(|| LocalModIndex::scan_for_version(paths, target_ver.as_deref()));
+        let h_cache = s.spawn(|| {
+            in_memory_cache.unwrap_or_else(|| MetadataCache::load(dirs).unwrap_or_default())
+        });
+        let local = h_local
+            .join()
+            .map_err(|_| anyhow::anyhow!("local scan worker panicked"))?;
+        let cache = h_cache
+            .join()
+            .map_err(|_| anyhow::anyhow!("cache load worker panicked"))?;
+        Ok::<_, anyhow::Error>((local, cache))
+    })?;
+
+    tracker.enter(
+        progress::REFRESH_COLLECTIONS,
+        "Checking Steam Workshop collections…",
+    );
+    let client = match shared_client {
+        Some(c) => c,
+        None => SteamWebClient::new()?,
+    };
+    let raw_upstream = client.fetch_collections_recursive(collection_ids)?;
+    let raw_upstream_set: HashSet<u64> = raw_upstream.iter().copied().collect();
+
+    let now = Utc::now();
+    let ids_to_fetch = collect_refresh_fetch_ids(
+        &raw_upstream,
+        &raw_upstream_set,
+        &mods_config,
+        &local_index,
+        &cache,
+        now,
+    );
+
+    let (mut fetched_live, fetched_dead) = fetch_refresh_metadata(
+        &client,
+        &ids_to_fetch,
+        &mut cache,
+        now,
+        metadata_secs,
+        tracker,
+    )?;
+
+    let mut upstream_live_ids: HashSet<u64> = HashSet::with_capacity(raw_upstream.len());
+    let mut dead_upstream_count = 0usize;
+    for &wid in &raw_upstream {
+        if cache.items.contains_key(&wid) {
+            upstream_live_ids.insert(wid);
+        } else if cache.dead_ids.contains_key(&wid)
+            && !local_index.by_workshop_id.contains_key(&wid)
+        {
+            dead_upstream_count += 1;
+        }
+    }
+
+    let addition_wids: Vec<u64> = upstream_live_ids
+        .iter()
+        .copied()
+        .filter(|wid| !local_index.by_workshop_id.contains_key(wid))
+        .collect();
+    if !addition_wids.is_empty() {
+        tracker.enter_keep_label(progress::REFRESH_AUTHORS);
+        let mut known_creators = build_known_creators(&local_index, &cache.items);
+        let updated_author_wids = client.resolve_missing_authors(
+            &mut cache.items,
+            &addition_wids,
+            &mut known_creators,
+        );
+        for wid in updated_author_wids {
+            if let Some(meta) = cache.items.get(&wid) {
+                fetched_live.insert(wid, Arc::clone(meta));
+            }
+        }
+    }
+
+    tracker.enter(progress::REFRESH_SAVE, "Computing delta…");
+    if !fetched_live.is_empty() || !fetched_dead.is_empty() {
+        let _ = MetadataCache::update_on_disk(dirs, |disk| {
+            for (wid, meta) in fetched_live {
+                disk.dead_ids.remove(&wid);
+                disk.items.insert(wid, meta);
+            }
+            for wid in fetched_dead {
+                disk.items.remove(&wid);
+                disk.dead_ids.insert(wid, now);
+            }
+            true
+        });
+    }
+
+    Ok(RefreshPayload {
+        upstream_live_ids,
+        raw_upstream_ids: raw_upstream_set,
+        dead_upstream_count,
+        mods_config,
+        local_index,
+        metadata_cache: cache,
+    })
 }

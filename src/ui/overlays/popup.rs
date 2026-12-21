@@ -372,13 +372,16 @@ pub(crate) fn popup_danger_button(
 
 impl ProgressionApp {
     /// Renders an official modal popup with an occluding backdrop, standardized
-    /// header, smooth-scrollable or custom body, and standardized footer.
-    pub(crate) fn render_popup(&self, popup: PopupWindow, cx: &mut Context<Self>) -> AnyElement {
+    fn render_popup_header(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        title: &'static str,
+        subtitle: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = palette();
-        let generation = self.modal_generation as usize;
-        let id = popup.id;
-
-        let header = h_flex()
+        h_flex()
             .flex_none()
             .flush(Round::PANEL, Sides::TOP)
             .px_4()
@@ -388,30 +391,26 @@ impl ProgressionApp {
             .border_b_1()
             .border_color(p.border_subtle)
             .bg(p.surface)
-            .child(metal(popup.glyph, px(18.)))
+            .child(metal(glyph, px(18.)))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(popup.title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .truncate()
-                            .child(popup.subtitle),
-                    ),
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                    .child(div().text_xs().text_color(p.text_muted).truncate().child(subtitle)),
             )
             .child(
                 icon_button((id, 2usize), icon::CLOSE, "Close (Esc)", None, true)
                     .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-            );
+            )
+    }
+
+    /// header, smooth-scrollable or custom body, and standardized footer.
+    pub(crate) fn render_popup(&self, popup: PopupWindow, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let generation = self.modal_generation as usize;
+        let id = popup.id;
+        let header = self.render_popup_header(id, popup.glyph, popup.title, popup.subtitle, cx);
 
         let body = match popup.body {
             PopupBody::Scrollable {

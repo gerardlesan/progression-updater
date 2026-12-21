@@ -267,43 +267,4 @@ mod tests {
         assert_eq!(sweep_envelope(1.0), 0.0);
         assert_eq!(sweep_envelope(0.5), 1.0);
     }
-
-    /// GPUI cannot clip to a rounded shape, so a radius set by hand skips the
-    /// rule above. Keep every radius in the UI going through `Round`.
-    #[::core::prelude::v1::test]
-    fn ui_sets_radii_only_through_round() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
-        let mut offenders = Vec::new();
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("theme/shape.rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                for (n, line) in text.lines().enumerate() {
-                    let code = line.split("//").next().unwrap_or("");
-                    let raw_rounded = code
-                        .match_indices(".rounded")
-                        .any(|(i, _)| !code[i..].starts_with(".rounded_full()"));
-                    let raw_corners = code.contains("Corners::all(px(")
-                        || code.contains("corner_radii(px(")
-                        || (code.contains("Corners {") && !code.contains("Corners { .."));
-                    if raw_rounded || raw_corners {
-                        offenders.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
-                    }
-                }
-            }
-        }
-        assert!(
-            offenders.is_empty(),
-            "set radii with `Shape::round`/`Shape::flush` and `Round` (theme/shape.rs):\n{}",
-            offenders.join("\n")
-        );
-    }
 }

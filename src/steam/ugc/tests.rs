@@ -1,16 +1,20 @@
+    use super::elf::discover_steam_utils_symbol;
     use super::*;
     use crate::platform::paths::Config;
+    use crate::util::fs::find_about_xml;
+    use std::fs;
+    use std::time::Instant;
 
     #[test]
     fn discovers_ugc_symbol_from_installed_rimworld_if_present() {
         let paths = Config::default().resolve_paths();
-        if paths.steam_api_so_path.is_file() {
-            let sym = discover_steam_ugc_symbol(&paths.steam_api_so_path).unwrap();
+        if paths.steam_api_lib_path.is_file() {
+            let sym = discover_steam_ugc_symbol(&paths.steam_api_lib_path).unwrap();
             assert!(
                 sym.starts_with("SteamAPI_SteamUGC_v"),
                 "unexpected symbol {sym}"
             );
-            let utils_sym = discover_steam_utils_symbol(&paths.steam_api_so_path).unwrap();
+            let utils_sym = discover_steam_utils_symbol(&paths.steam_api_lib_path).unwrap();
             assert!(
                 utils_sym.starts_with("SteamAPI_SteamUtils_v"),
                 "unexpected utils symbol {utils_sym}"
@@ -421,9 +425,13 @@
         let mut w = UpdateWatch::new(t0);
         assert_eq!(w.observe(clean, None, at(0), timeout), UpdateVerdict::Waiting { retrigger: false });
         assert_eq!(w.observe(clean, None, at(4), timeout), UpdateVerdict::Waiting { retrigger: true });
+        // Rate-limited sibling not yet retriggered must NOT falsely complete as Done(false) at t=10.
+        assert_eq!(w.observe(clean, None, at(10), timeout), UpdateVerdict::Waiting { retrigger: true });
         w.mark_retriggered();
-        assert_eq!(w.observe(clean, None, at(5), timeout), UpdateVerdict::Waiting { retrigger: false });
-        assert_eq!(w.observe(clean, None, at(8), timeout), UpdateVerdict::Done(false));
+        // Quiet grace starts fresh after retrigger is sent.
+        assert_eq!(w.observe(clean, None, at(11), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(18), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(19), timeout), UpdateVerdict::Done(false));
     }
 
     #[test]
@@ -1059,7 +1067,7 @@
     /// still for long while the batch runs, and fills when the batch is done.
     #[test]
     fn shown_bar_keeps_moving_through_a_batch() {
-        use crate::core::progress::Progress;
+        use crate::model::progress::Progress;
         use crate::ui::state::Meter;
 
         let dir = std::env::temp_dir().join(format!("progressionupdt-ugc-meter-{}", uuid::Uuid::new_v4()));
@@ -1293,24 +1301,20 @@
     #[test]
     #[ignore]
     fn simulate_apply_jobs() {
-        use crate::core::progress::{
+        use crate::model::progress::{
             BATCH, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Timings, Tracker,
         };
         use crate::ui::state::Meter;
-        use std::sync::mpsc;
-
         let out = std::env::var("PU_SIM_OUT").ok().map(PathBuf::from);
         let mut rng = Lcg(0x51a1);
         for job in 0..8 {
             let dir = std::env::temp_dir().join(format!("progressionupdt-sim-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).unwrap();
-            let n_installs = 2 + rng.below(9);
-            let n_removals = rng.below(12);
+            let (n_installs, n_removals) = (2 + rng.below(9), rng.below(12));
             let mut sizes = HashMap::new();
             let installs: Vec<(u64, String)> = (0..n_installs)
                 .map(|i| {
                     let wid = 1000 + i as u64;
-                    // Mostly small mods, now and then a huge one.
                     let mb = if rng.next() < 0.15 { 40.0 + rng.next() * 160.0 } else { 0.1 + rng.next() * 12.0 };
                     sizes.insert(wid, (mb * 1024.0 * 1024.0) as u64);
                     (wid, format!("Mod {wid}"))
@@ -1318,7 +1322,6 @@
                 .collect();
             let removals: Vec<(u64, String)> =
                 (0..n_removals).map(|i| (5000 + i as u64, format!("Old {i}"))).collect();
-            // Web API sizes: right, far off or missing.
             let hints: HashMap<u64, u64> = sizes
                 .iter()
                 .filter_map(|(&w, &s)| match rng.below(5) {
@@ -1330,7 +1333,6 @@
                 .collect();
             let speed = (25.0 + rng.next() * 60.0) * 1024.0 * 1024.0;
             let ops = SimSteam::new(dir.clone(), 7 + job, sizes, speed);
-            // Learned timings that are sometimes badly off.
             let timings = Timings::default();
             let mut estimate = BatchEstimate::from_timings(&timings, hints);
             estimate.bytes_per_sec = speed * (0.4 + rng.next() * 1.5);
@@ -1338,7 +1340,7 @@
             estimate.removal_secs = 0.05 + rng.next() * 0.3;
             let open_secs = if rng.next() < 0.3 { 2.5 + rng.next() * 3.0 } else { 0.3 + rng.next() };
 
-            let (tx, rx) = mpsc::channel::<Option<Progress>>();
+            let (tx, rx) = std::sync::mpsc::channel::<Option<Progress>>();
             let display = std::thread::spawn(move || {
                 let start = Instant::now();
                 let mut meter = Meter::default();

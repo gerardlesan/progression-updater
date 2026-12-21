@@ -1,4 +1,6 @@
-use super::*;
+use anyhow::{Context, Result, bail};
+use std::fs;
+use std::path::Path;
 
 /// Discovers the exported `SteamAPI_SteamUGC_vNNN` symbol from `libsteam_api.so`
 /// by parsing the ELF64 `.dynsym` + `.dynstr` sections directly (no external `nm`).
@@ -78,10 +80,9 @@ pub(super) fn parse_elf64_dynsym_for_prefix(data: &[u8], prefix: &str) -> Option
             let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
             if let Ok(name) = std::str::from_utf8(&rest[..nul])
                 && name.starts_with(prefix)
+                && best.as_deref().is_none_or(|prev| name > prev)
             {
-                if best.as_deref().map_or(true, |prev| name > prev) {
-                    best = Some(name.to_string());
-                }
+                best = Some(name.to_string());
             }
         }
     }

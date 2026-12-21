@@ -27,9 +27,8 @@ pub mod xml_inspect;
 pub use save_scan::{SaveFileInfo, discover_saves};
 pub use active::ActiveIndex;
 
-use crate::rimworld::local_mods::{LocalModIndex, LocalModInfo, read_about_description};
+use crate::rimworld::local_mods::{LocalModIndex, read_about_description};
 use crate::rimworld::mods_config::ModsConfig;
-use crate::core::state_store::WorkshopItemMeta;
 use author_intent::{AuthorRemovalNote, detect_author_removal_note};
 use active::Leaving;
 use dotnet::{DllInspection, inspect_dll};
@@ -421,70 +420,6 @@ fn duplicate_report(
     }
 }
 
-/// Helper to build `RemovalCandidate`s from the current snapshot:
-/// - All Pending Removals in Delta
-/// - All Hidden Removals that are still active in `ModsConfig.xml`
-pub fn collect_removal_candidates(
-    snapshot: &crate::core::diff::DiffSnapshot,
-    mods_config: &ModsConfig,
-    local_index: &LocalModIndex,
-    metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
-) -> Vec<RemovalCandidate> {
-    let active_set: HashSet<&str> = mods_config.active_mods.iter().map(String::as_str).collect();
-    let mut out = Vec::new();
-    let mut seen_wids = HashSet::new();
-
-    for p in &snapshot.pending {
-        if p.kind != crate::core::state_store::ChangeKind::Remove {
-            continue;
-        }
-        if !seen_wids.insert(p.workshop_id) {
-            continue;
-        }
-        if let Some(local) = local_index.by_workshop_id.get(&p.workshop_id) {
-            out.push(candidate_from_local(local, true, metadata));
-        }
-    }
-
-    for h in &snapshot.hidden {
-        if h.kind != crate::core::state_store::ChangeKind::Remove {
-            continue;
-        }
-        let Some(local) = local_index.by_workshop_id.get(&h.workshop_id) else {
-            continue;
-        };
-        // Per user preference: in Hidden, only score removal candidates still active in ModsConfig.xml.
-        if !active_set.contains(local.package_id.as_str()) {
-            continue;
-        }
-        if !seen_wids.insert(h.workshop_id) {
-            continue;
-        }
-        out.push(candidate_from_local(local, false, metadata));
-    }
-
-    out
-}
-
-fn candidate_from_local(
-    local: &LocalModInfo,
-    is_pending_removal: bool,
-    metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
-) -> RemovalCandidate {
-    let wid = local.workshop_id.unwrap_or(0);
-    let workshop_description = metadata
-        .get(&wid)
-        .map(|m| m.description.clone())
-        .filter(|d| !d.trim().is_empty());
-    RemovalCandidate {
-        workshop_id: wid,
-        package_id: local.package_id.clone(),
-        folder_path: local.folder_path.clone(),
-        is_pending_removal,
-        workshop_description,
-    }
-}
-
 fn inspect_candidates_parallel(
     candidates: &[RemovalCandidate],
     target_version: Option<&str>,
@@ -590,6 +525,7 @@ fn active_fingerprint(mods_config: &ModsConfig, local_index: &LocalModIndex) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rimworld::local_mods::LocalModInfo;
     use crate::rimworld::local_mods::{ModDependency, ModSource};
     use std::fs;
     use tempfile::tempdir;
@@ -597,7 +533,7 @@ mod tests {
     fn make_mod(dir: &Path, pkg: &str, name: &str, wid: u64, deps: &[&str]) -> LocalModInfo {
         fs::create_dir_all(dir.join("About")).unwrap();
         LocalModInfo {
-            package_id: pkg.to_string(),
+            package_id: crate::model::ids::PackageId::new(pkg),
             name: name.to_string(),
             author: "Author".into(),
             description: String::new(),
@@ -605,7 +541,7 @@ mod tests {
             dependencies: deps
                 .iter()
                 .map(|d| ModDependency {
-                    package_id: (*d).to_string(),
+                    package_id: crate::model::ids::PackageId::new(d),
                     display_name: Some((*d).to_string()),
                     steam_workshop_url: None,
                 })
@@ -659,19 +595,19 @@ mod tests {
             let info = &self.index.by_workshop_id[&wid];
             let cand = RemovalCandidate {
                 workshop_id: wid,
-                package_id: info.package_id.clone(),
+                package_id: info.package_id.as_str().to_string(),
                 folder_path: info.folder_path.clone(),
                 is_pending_removal: true,
                 workshop_description: None,
             };
             let mods_config = ModsConfig {
                 version: "1.6.0".into(),
-                active_mods: self.active.clone(),
+                active_mods: self.active.iter().map(crate::model::ids::PackageId::new).collect(),
                 known_expansions: vec![],
             };
             let saves = self.tmp.path().join("Saves");
             let (batch, _) = analyze_removals(&[cand], &mods_config, &self.index, &saves, &SaveSelection::AutoLatest, None);
-            batch.reports[&wid].clone()
+            Arc::clone(&batch.reports[&wid])
         }
     }
 
@@ -952,7 +888,7 @@ mod tests {
                 let l = index.by_workshop_id.get(&wid).unwrap();
                 RemovalCandidate {
                     workshop_id: wid,
-                    package_id: l.package_id.clone(),
+                    package_id: l.package_id.as_str().to_string(),
                     folder_path: l.folder_path.clone(),
                     is_pending_removal: true,
                     workshop_description: None,
@@ -1076,7 +1012,7 @@ mod tests {
             .filter(|l| l.workshop_id.is_some())
             .map(|l| RemovalCandidate {
                 workshop_id: l.workshop_id.unwrap(),
-                package_id: l.package_id.clone(),
+                package_id: l.package_id.as_str().to_string(),
                 folder_path: l.folder_path.clone(),
                 is_pending_removal: false,
                 workshop_description: None,

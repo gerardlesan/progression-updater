@@ -189,18 +189,54 @@ mod tests {
 
     #[test]
     fn fuzz_random_keyvalues_never_panics() {
-        const ALPHABET: &[char] = &['"', '{', '}', '/', '\\', ' ', '\t', '\n', 'a', '1', '_'];
+        const ALPHABET: &[char] = &[
+            '"', '{', '}', '/', '\\', ' ', '\t', '\n', 'a', '1', '_', 'ñ', '★',
+        ];
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             seed
         };
-        for _ in 0..400 {
-            let len = (next() % 128) as usize;
+        for _ in 0..500 {
+            let len = (next() % 160) as usize;
             let s: String = (0..len)
                 .map(|_| ALPHABET[(next() as usize) % ALPHABET.len()])
                 .collect();
-            let _ = Vdf::parse(&s);
+            let parsed = Vdf::parse(&s);
+            assert!(matches!(parsed, Vdf::Block(_)));
+        }
+    }
+
+    #[test]
+    fn property_escaped_nested_blocks_round_trip() {
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let vals = [
+            r#"C:\Steam\steamapps\common"#,
+            r#"say "hi" // keep comment"#,
+            "plain_value_123",
+            "",
+            "unicode_café",
+        ];
+        for case in 0..80 {
+            let num_val = next();
+            let neg_val = -((next() % 10_000) as i64);
+            let raw_str = vals[(next() as usize) % vals.len()];
+            let escaped = raw_str.replace('\\', r"\\").replace('"', r#"\""#);
+            let doc = format!(
+                "// case {case}\n\"Root\"\n{{\n  \"Child_{case}\"\n  {{\n    \"u\" \"{num_val}\" // trailing\n    \"i\" \"{neg_val}\"\n    \"s\" \"{escaped}\"\n  }}\n}}\n"
+            );
+            let vdf = Vdf::parse(&doc);
+            let child_key = format!("child_{case}");
+            let child = vdf
+                .path(&["ROOT", &child_key])
+                .expect("case-insensitive nested lookup");
+            assert_eq!(child.u64("U"), Some(num_val));
+            assert_eq!(child.int("I"), Some(neg_val));
+            assert_eq!(child.str("S"), Some(raw_str));
         }
     }
 }

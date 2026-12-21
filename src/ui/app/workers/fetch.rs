@@ -1,4 +1,17 @@
-use super::*;
+use super::{
+    FETCH_POOL_THREADS, FetchJob, MAINTENANCE_RUNNING, MaintenanceGuard, PreviewSlot,
+    ProgressionApp, STALE_META_AGE_HOURS, WorkerEvent,
+};
+use crate::core::diff::ModPreviewData;
+use crate::core::state_store::{MetadataCache, WorkshopItemMeta};
+use crate::rimworld::local_mods::LocalModIndex;
+use crate::steam::web::SteamWebClient;
+use async_channel::Sender;
+use chrono::{Duration as ChronoDuration, Utc};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 pub(crate) fn spawn_fetch_pool(
     client: Option<SteamWebClient>,
@@ -10,7 +23,7 @@ pub(crate) fn spawn_fetch_pool(
         let rx = rx.clone();
         let client = client.clone();
         let event_tx = event_tx.clone();
-        let shutdown = shutdown.clone();
+        let shutdown = Arc::clone(&shutdown);
         thread::spawn(move || {
             while let Ok(job) = rx.recv_blocking() {
                 if shutdown.load(Ordering::Relaxed) {
@@ -163,7 +176,7 @@ impl ProgressionApp {
         }
         let dirs = self.dirs.clone();
         let tx = self.event_tx.clone();
-        let shutdown = self.shutdown.clone();
+        let shutdown = Arc::clone(&self.shutdown);
         let shared_client = self.web_client.clone();
 
         let mut keep_ids: HashSet<u64> = self.upstream_live_ids.clone();
@@ -186,20 +199,20 @@ impl ProgressionApp {
             //    atomically against the latest on-disk cache.
             let mut stale_ids: Vec<u64> = Vec::new();
             let stale_cutoff = Utc::now() - ChronoDuration::hours(STALE_META_AGE_HOURS);
+            let mut pruned_banners_total = 0usize;
             let _ = MetadataCache::update_on_disk(&dirs, |disk| {
                 let (pruned_meta, pruned_thumbs) =
                     disk.prune_unused(&dirs, &keep_ids, &keep_dead_ids);
                 // The carousel cycles through the whole pool, so keep about a
                 // pool's worth (~35 KB each) instead of regenerating every run.
                 let pruned_carousel =
-                    crate::ui::discovery::prune_carousel_thumb_cache(&dirs.carousel_thumbs_dir, 1600)
-                        + crate::ui::discovery::prune_carousel_thumb_cache(
-                            &dirs.banner_thumbs_dir,
-                            200,
-                        );
-                if pruned_meta > 0 || pruned_thumbs > 0 || pruned_carousel > 0 {
+                    crate::ui::discovery::prune_thumb_cache(&dirs.carousel_thumbs_dir, 1600);
+                let pruned_banners =
+                    crate::ui::discovery::prune_thumb_cache(&dirs.banner_thumbs_dir, 200);
+                pruned_banners_total = pruned_banners;
+                if pruned_meta > 0 || pruned_thumbs > 0 || pruned_carousel > 0 || pruned_banners > 0 {
                     tracing::info!(
-                        "Background cache prune: removed {pruned_meta} metadata entries, {pruned_thumbs} thumbnails, {pruned_carousel} carousel thumbnails"
+                        "Background cache prune: removed {pruned_meta} metadata entries, {pruned_thumbs} thumbnails, {pruned_carousel} carousel thumbs, {pruned_banners} preview banners"
                     );
                 }
                 stale_ids = keep_ids
@@ -214,6 +227,10 @@ impl ProgressionApp {
                     .collect();
                 pruned_meta > 0
             });
+
+            if pruned_banners_total > 0 {
+                let _ = tx.send_blocking(WorkerEvent::BannerThumbsPruned);
+            }
 
             if stale_ids.is_empty() || shutdown.load(Ordering::Relaxed) {
                 return;

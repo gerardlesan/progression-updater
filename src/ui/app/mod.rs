@@ -19,9 +19,9 @@ use crate::platform::process::RuntimeGuardStatus;
 use crate::safety::{SafetyReport, SaveFileInfo, ActiveIndex};
 use crate::core::state_store::{HiddenStore, HistoryStore, MetadataCache};
 use crate::steam::web::SteamWebClient;
-use crate::core::progress::Progress;
+use crate::model::progress::Progress;
 use crate::core::sync::DeleteTarget;
-use crate::ui::discovery::{CarouselThumbJob, DiscoveryCarousel, spawn_carousel_thumb_pool};
+use crate::ui::discovery::{DiscoveryCarousel, ThumbQueue, spawn_thumb_pool};
 use crate::ui::overlays::SettingsForm;
 use crate::ui::preview::{
     BannerThumb, BbBlock, PreviewImageCache, PreviewPane, new_preview_image_cache, parse_bbcode,
@@ -236,7 +236,7 @@ pub struct ProgressionApp {
     pub(crate) discovery_has_pool: bool,
     /// The mod the carousel last asked the preview pane to show.
     pub(crate) discovery_focus_key: Option<String>,
-    pub(crate) carousel_thumb_tx: Sender<CarouselThumbJob>,
+    pub(crate) thumb_queue: ThumbQueue,
 
     // Overlays
     pub(crate) modal: Modal,
@@ -288,79 +288,24 @@ impl ProgressionApp {
             InputState::new(window, cx).placeholder("Search by name, author, packageId or Workshop ID")
         });
         let settings = SettingsForm::new(&config, &paths, window, cx);
-
-        let mut subscriptions = vec![cx.subscribe_in(
-            &entire_search_input,
-            window,
-            |this, input, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.entire_query = input.read(cx).value().to_string();
-                    this.refilter_entire();
-                    cx.notify();
-                }
-            },
-        )];
-
         let (event_tx, event_rx) = async_channel::unbounded();
         let web_client = SteamWebClient::new().ok();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let fetch_tx = workers::spawn_fetch_pool(
-            web_client.clone(),
-            event_tx.clone(),
-            shutdown.clone(),
-        );
-        let carousel_thumb_tx = spawn_carousel_thumb_pool(event_tx.clone(), shutdown.clone());
+        let fetch_tx =
+            workers::spawn_fetch_pool(web_client.clone(), event_tx.clone(), Arc::clone(&shutdown));
+        let thumb_queue = spawn_thumb_pool(event_tx.clone(), Arc::clone(&shutdown));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let preview_image_cache = new_preview_image_cache(cx);
         let discovery = {
-            let tx = carousel_thumb_tx.clone();
+            let tx = thumb_queue.clone();
             let dir = dirs.carousel_thumbs_dir.clone();
             cx.new(|cx| DiscoveryCarousel::new(tx, dir, cx))
         };
-        subscriptions.push(cx.subscribe(&discovery, |this, _, ev, cx| {
-            this.on_discovery_event(ev, cx);
-        }));
-        // Re-render on focus changes so the carousel holds its glides while the
-        // window is in the background and resumes when it comes back.
-        subscriptions.push(cx.observe_window_activation(window, |this, _, cx| {
-            if this.is_discovery_active() {
-                this.discovery.update(cx, |carousel, cx| carousel.on_shown(cx));
-            }
-            cx.notify();
-        }));
+        let subscriptions = Self::init_subscriptions(&entire_search_input, &discovery, window, cx);
         let app_entity = cx.entity();
-        let main_preview_pane =
-            cx.new(|cx| PreviewPane::new(&app_entity, PreviewSlot::Main, cx));
-
-        // Guard normal window close during an active Steam sync; otherwise signal
-        // background maintenance threads to stop cleanly and close immediately.
-        let view_weak = cx.entity().downgrade();
-        let shutdown_close = shutdown.clone();
-        window.on_window_should_close(cx, move |_window, cx| {
-            let syncing = view_weak
-                .update(cx, |this, cx| {
-                    if this.is_syncing() {
-                        this.show_toast_and_wake(
-                            "Wait for the running Steam sync to finish before closing",
-                            crate::ui::state::Tone::Error,
-                            false,
-                            cx,
-                        );
-                        cx.notify();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if syncing {
-                false
-            } else {
-                shutdown_close.store(true, Ordering::Relaxed);
-                true
-            }
-        });
+        let main_preview_pane = cx.new(|cx| PreviewPane::new(&app_entity, PreviewSlot::Main, cx));
+        Self::install_close_guard(window, Arc::clone(&shutdown), cx);
 
         let guard_status = RuntimeGuardStatus::probe();
         let auto_update =
@@ -403,7 +348,7 @@ impl ProgressionApp {
             discovery,
             discovery_has_pool: false,
             discovery_focus_key: None,
-            carousel_thumb_tx,
+            thumb_queue,
             modal: Modal::None,
             modal_generation: 0,
             popup_scroll: crate::ui::overlays::SmoothScroll::new(),
@@ -493,6 +438,112 @@ impl ProgressionApp {
             && self.has_confirmed_delta
             && !self.is_refreshing
             && self.grids.get(GridKind::Delta).order.is_empty()
+    }
+
+    fn init_subscriptions(
+        entire_search_input: &Entity<InputState>,
+        discovery: &Entity<DiscoveryCarousel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe_in(
+                entire_search_input,
+                window,
+                |this, input, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.entire_query = input.read(cx).value().to_string();
+                        this.refilter_entire();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(discovery, |this, _, ev, cx| {
+                this.on_discovery_event(ev, cx);
+            }),
+            // Re-render on focus changes so the carousel holds its glides while the
+            // window is in the background and resumes when it comes back.
+            cx.observe_window_activation(window, |this, _, cx| {
+                if this.is_discovery_active() {
+                    this.discovery.update(cx, |carousel, cx| carousel.on_shown(cx));
+                }
+                cx.notify();
+            }),
+        ]
+    }
+
+    fn install_close_guard(
+        window: &mut Window,
+        shutdown: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let view_weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let syncing = view_weak
+                .update(cx, |this, cx| {
+                    if this.is_syncing() {
+                        this.show_toast_and_wake(
+                            "Wait for the running Steam sync to finish before closing",
+                            crate::ui::state::Tone::Error,
+                            false,
+                            cx,
+                        );
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if syncing {
+                false
+            } else {
+                shutdown.store(true, Ordering::Relaxed);
+                true
+            }
+        });
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        if key == "escape" {
+            if self.context_menu.is_some() {
+                self.close_context_menu(cx);
+            } else if self.save_picker_pos.is_some() {
+                self.save_picker_pos = None;
+                cx.notify();
+            } else if self.launch_save_menu_open {
+                self.launch_save_menu_open = false;
+                cx.notify();
+            } else if self.modal == Modal::Settings && self.settings.empty_delta_menu_open {
+                self.settings.empty_delta_menu_open = false;
+                cx.notify();
+            } else if self.modal != Modal::None {
+                self.close_modal(window, cx);
+            } else if self.is_discovery_active() && self.discovery.read(cx).has_selection() {
+                self.discovery.update(cx, |carousel, cx| carousel.unselect(cx));
+            }
+        } else if ev.keystroke.modifiers.alt && key == "left" {
+            let slot = self.active_preview_slot();
+            self.navigate_preview_back(slot, cx);
+        } else if ev.keystroke.modifiers.alt && key == "right" {
+            let slot = self.active_preview_slot();
+            self.navigate_preview_forward(slot, cx);
+        } else if self.context_menu.is_none()
+            && matches!(self.modal, Modal::None | Modal::EntireList)
+        {
+            match key {
+                "up" => self.step_grid_cursor(-1, cx),
+                "down" => self.step_grid_cursor(1, cx),
+                "space" if self.modal == Modal::None => self.toggle_focused_row(cx),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -603,40 +654,7 @@ impl Render for ProgressionApp {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let key = ev.keystroke.key.as_str();
-                if key == "escape" {
-                    if this.context_menu.is_some() {
-                        this.close_context_menu(cx);
-                    } else if this.save_picker_pos.is_some() {
-                        this.save_picker_pos = None;
-                        cx.notify();
-                    } else if this.launch_save_menu_open {
-                        this.launch_save_menu_open = false;
-                        cx.notify();
-                    } else if this.modal == Modal::Settings && this.settings.empty_delta_menu_open {
-                        this.settings.empty_delta_menu_open = false;
-                        cx.notify();
-                    } else if this.modal != Modal::None {
-                        this.close_modal(window, cx);
-                    } else if this.is_discovery_active() && this.discovery.read(cx).has_selection() {
-                        this.discovery.update(cx, |carousel, cx| carousel.unselect(cx));
-                    }
-                } else if ev.keystroke.modifiers.alt && key == "left" {
-                    let slot = this.active_preview_slot();
-                    this.navigate_preview_back(slot, cx);
-                } else if ev.keystroke.modifiers.alt && key == "right" {
-                    let slot = this.active_preview_slot();
-                    this.navigate_preview_forward(slot, cx);
-                } else if this.context_menu.is_none()
-                    && matches!(this.modal, Modal::None | Modal::EntireList)
-                {
-                    match key {
-                        "up" => this.step_grid_cursor(-1, cx),
-                        "down" => this.step_grid_cursor(1, cx),
-                        "space" if this.modal == Modal::None => this.toggle_focused_row(cx),
-                        _ => {}
-                    }
-                }
+                this.handle_root_key_down(ev, window, cx);
             }))
             .child(self.render_header(cx))
             .child(workspace)

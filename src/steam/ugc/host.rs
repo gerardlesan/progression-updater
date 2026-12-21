@@ -1,4 +1,18 @@
-use super::*;
+use super::elf::{discover_steam_ugc_symbol, discover_steam_utils_symbol};
+use super::protocol::{ApiCallKind, ApiCallStatus};
+use super::{
+    CB_SUBSCRIBE_RESULT, CB_UNSUBSCRIBE_RESULT, DownloadItemFn, ERESULT_OK, GetApiCallResultFn,
+    GetItemDownloadInfoFn, GetItemStateFn, InitFlatFn, IsApiCallCompletedFn, LOADED_LIBS,
+    PublishedFileSubResult, RunCallbacksFn, ShutdownFn, SteamUgcAccessorFn, SteamUtilsAccessorFn,
+    SubscribeFn, UnsubscribeFn,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use libloading::{Library, Symbol};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn load_library_resident(so_path: &Path) -> Result<&'static Library> {
     let key = fs::canonicalize(so_path).unwrap_or_else(|_| so_path.to_path_buf());
@@ -113,54 +127,8 @@ impl SteamworksHost {
                 .context("missing SteamAPI_Shutdown")?
         };
 
-        // Optional ISteamUtils symbols for tracking async `SteamAPICall_t` completions.
-        let utils_syms: Option<(SteamUtilsAccessorFn, IsApiCallCompletedFn, GetApiCallResultFn)> =
-            (|| {
-                let is_completed: IsApiCallCompletedFn = unsafe {
-                    *lib.get::<IsApiCallCompletedFn>(b"SteamAPI_ISteamUtils_IsAPICallCompleted\0")
-                        .ok()?
-                };
-                let get_result: GetApiCallResultFn = unsafe {
-                    *lib.get::<GetApiCallResultFn>(b"SteamAPI_ISteamUtils_GetAPICallResult\0")
-                        .ok()?
-                };
-                let mut acc: Option<SteamUtilsAccessorFn> = None;
-                if let Some(sym) = &utils_symbol
-                    && let Ok(c) = CString::new(sym.as_str())
-                    && let Ok(f) = unsafe { lib.get::<SteamUtilsAccessorFn>(c.as_bytes_with_nul()) }
-                {
-                    acc = Some(*f);
-                }
-                if acc.is_none() {
-                    for ver in (7..=20).rev() {
-                        if let Ok(c) = CString::new(format!("SteamAPI_SteamUtils_v{ver:03}"))
-                            && let Ok(f) =
-                                unsafe { lib.get::<SteamUtilsAccessorFn>(c.as_bytes_with_nul()) }
-                        {
-                            acc = Some(*f);
-                            break;
-                        }
-                    }
-                }
-                Some((acc?, is_completed, get_result))
-            })();
-
-        let mut ugc_accessor: Option<SteamUgcAccessorFn> = None;
-        let primary = CString::new(ugc_symbol.as_str())?;
-        if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(primary.as_bytes_with_nul()) } {
-            ugc_accessor = Some(*acc);
-        } else {
-            for ver in (10..=40).rev() {
-                let cand = CString::new(format!("SteamAPI_SteamUGC_v{ver:03}"))?;
-                if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(cand.as_bytes_with_nul()) }
-                {
-                    ugc_accessor = Some(*acc);
-                    break;
-                }
-            }
-        }
-        let ugc_accessor = ugc_accessor
-            .ok_or_else(|| anyhow!("could not locate ISteamUGC accessor ({ugc_symbol})"))?;
+        let utils_syms = resolve_optional_utils_syms(lib, utils_symbol.as_deref());
+        let ugc_accessor = resolve_ugc_accessor(lib, &ugc_symbol)?;
 
         let mut err_buf = [0u8; 1024];
         let rc = unsafe { init_flat(err_buf.as_mut_ptr().cast::<c_char>()) };
@@ -301,5 +269,60 @@ impl SteamworksHost {
             None
         }
     }
+}
+
+impl Drop for SteamworksHost {
+    fn drop(&mut self) {
+        self.pump_callbacks(Duration::from_millis(250));
+        unsafe {
+            (self.shutdown_fn)();
+        }
+    }
+}
+
+fn resolve_optional_utils_syms(
+    lib: &'static Library,
+    utils_symbol: Option<&str>,
+) -> Option<(SteamUtilsAccessorFn, IsApiCallCompletedFn, GetApiCallResultFn)> {
+    let is_completed: IsApiCallCompletedFn = unsafe {
+        *lib.get::<IsApiCallCompletedFn>(b"SteamAPI_ISteamUtils_IsAPICallCompleted\0")
+            .ok()?
+    };
+    let get_result: GetApiCallResultFn = unsafe {
+        *lib.get::<GetApiCallResultFn>(b"SteamAPI_ISteamUtils_GetAPICallResult\0")
+            .ok()?
+    };
+    let mut acc: Option<SteamUtilsAccessorFn> = None;
+    if let Some(sym) = utils_symbol
+        && let Ok(c) = CString::new(sym)
+        && let Ok(f) = unsafe { lib.get::<SteamUtilsAccessorFn>(c.as_bytes_with_nul()) }
+    {
+        acc = Some(*f);
+    }
+    if acc.is_none() {
+        for ver in (7..=20).rev() {
+            if let Ok(c) = CString::new(format!("SteamAPI_SteamUtils_v{ver:03}"))
+                && let Ok(f) = unsafe { lib.get::<SteamUtilsAccessorFn>(c.as_bytes_with_nul()) }
+            {
+                acc = Some(*f);
+                break;
+            }
+        }
+    }
+    Some((acc?, is_completed, get_result))
+}
+
+fn resolve_ugc_accessor(lib: &'static Library, ugc_symbol: &str) -> Result<SteamUgcAccessorFn> {
+    let primary = CString::new(ugc_symbol)?;
+    if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(primary.as_bytes_with_nul()) } {
+        return Ok(*acc);
+    }
+    for ver in (10..=40).rev() {
+        let cand = CString::new(format!("SteamAPI_SteamUGC_v{ver:03}"))?;
+        if let Ok(acc) = unsafe { lib.get::<SteamUgcAccessorFn>(cand.as_bytes_with_nul()) } {
+            return Ok(*acc);
+        }
+    }
+    Err(anyhow!("could not locate ISteamUGC accessor ({ugc_symbol})"))
 }
 

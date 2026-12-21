@@ -17,12 +17,9 @@
 //! row offsets and scroll positions are whole pixels and each row moves as one
 //! unit. Steps move several pixels per frame, never a sub-pixel crawl.
 
-use crate::core::diff::ActiveModItem;
-use crate::rimworld::local_mods::{LocalModIndex, ModSource};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of rows (reached on tall windows).
 pub const MAX_ROWS: usize = 4;
@@ -93,7 +90,7 @@ pub(super) const PREFETCH_SLOTS: i32 = 3;
 
 /// Step timing curve: gentle ease-in and ease-out without a long flat
 /// dead-zone that causes 1-pixel stepping on whole-pixel displays.
-pub(super) const STEP_CURVE: CubicBezier = CubicBezier::new(0.28, 0.0, 0.22, 1.0);
+const STEP_CURVE: CubicBezier = CubicBezier::new(0.28, 0.0, 0.22, 1.0);
 
 /// Well-known invisible libraries / plumbing mods deprioritized in discovery so
 /// the carousel favors curious, visual content mods.
@@ -152,9 +149,13 @@ mod helpers;
 mod interaction;
 mod motion;
 pub use helpers::{build_candidates, fingerprint_active};
-use helpers::*;
-pub use motion::{CarouselMetrics, DiscoveryEvent, DiscoveryRow, DiscoveryTile, TileRect, Tween};
-use motion::*;
+use helpers::{CubicBezier, Rng64, default_entropy_seed};
+pub use motion::{
+    CarouselMetrics, DiscoveryEvent, DiscoveryRow, DiscoveryTile, TileRect, Tween,
+};
+#[cfg(test)]
+use motion::ClickOutcome;
+use motion::{Curve, DragTracker, Segment};
 
 /// Pure discovery carousel state. Time is passed in as seconds (`t`) on any
 /// monotonic clock, which keeps every behavior deterministic in tests.
@@ -165,7 +166,7 @@ pub struct DiscoveryState {
     pub(super) failed_thumbs: HashSet<String>,
     pub(super) deck: Vec<usize>,
     pub(super) deck_cursor: usize,
-    pub(super) rng: Rng64,
+    rng: Rng64,
     pub(super) next_tile_id: u64,
     pub(super) pool_fingerprint: u64,
 
@@ -190,7 +191,7 @@ pub struct DiscoveryState {
     pub(super) clock: f64,
     pub(super) spotlight_until: f64,
     pub(super) preview_due: Option<(f64, u64)>,
-    pub(super) drag: Option<DragTracker>,
+    drag: Option<DragTracker>,
     pub(super) events: Vec<DiscoveryEvent>,
     pub(super) thumb_requests: Vec<(String, PathBuf)>,
 }
@@ -350,7 +351,7 @@ impl DiscoveryState {
             Some(p) => {
                 let p: Arc<Path> = Arc::from(p.as_path());
                 let key = super::thumbs::path_cache_key(&p);
-                self.known_thumbs.insert(preview_key.to_string(), p.clone());
+                self.known_thumbs.insert(preview_key.to_string(), Arc::clone(&p));
                 if let Some(i) = idx {
                     self.candidates[i].thumb_key = key;
                     self.candidates[i].thumb = Some(p);

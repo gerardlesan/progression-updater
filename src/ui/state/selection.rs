@@ -172,7 +172,7 @@ mod tests {
         s.insert_all(["c"]);
         s.press(ORDER, 0, false);
         assert!(s.paint_over("b"));
-        assert!(s.paint_over("c") == false, "c was already selected");
+        assert!(!s.paint_over("c"), "c was already selected");
         s.end_paint();
         assert!(!s.paint_over("d"));
         assert_eq!(s.len(), 3);

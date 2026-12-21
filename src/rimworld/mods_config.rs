@@ -1,4 +1,5 @@
 use crate::app_meta::is_protected_package_id;
+use crate::model::ids::PackageId;
 use crate::rimworld::local_mods::{LocalModIndex, load_last_packages};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModsConfig {
     pub version: String,
-    pub active_mods: Vec<String>,
+    pub active_mods: Vec<PackageId>,
     pub known_expansions: Vec<String>,
 }
 
@@ -54,7 +55,7 @@ impl LoadOrderContext {
             .active_mods
             .iter()
             .filter(|pkg| is_protected_package_id(pkg))
-            .cloned()
+            .map(|pkg| pkg.as_str().to_string())
             .collect();
         let mut ctx = Self {
             load_bottom,
@@ -184,7 +185,7 @@ impl LoadOrderContext {
 
     /// Computes longest-path topological depth in one left-to-right pass over the
     /// current active load order (cycles automatically break along existing order).
-    fn active_depths(&self, active_mods: &[String]) -> HashMap<String, usize> {
+    fn active_depths(&self, active_mods: &[PackageId]) -> HashMap<String, usize> {
         let mut depths: HashMap<String, usize> = HashMap::with_capacity(active_mods.len());
         for pkg in active_mods {
             let mut d = 0usize;
@@ -194,7 +195,7 @@ impl LoadOrderContext {
                     d = d.max(ad + 1);
                 }
             }
-            depths.insert(pkg.clone(), d);
+            depths.insert(pkg.as_str().to_string(), d);
         }
         depths
     }
@@ -210,7 +211,7 @@ impl ModsConfig {
     }
 
     pub fn parse_xml(raw: &str) -> Result<Self> {
-        let content = crate::util::fs_xml::strip_bom(raw);
+        let content = crate::util::xml::strip_bom(raw);
         let mut reader = Reader::from_str(content);
         reader.config_mut().trim_text(true);
 
@@ -261,7 +262,7 @@ impl ModsConfig {
                     }
                     match section {
                         Section::Version => version = trimmed.to_string(),
-                        Section::ActiveModLi => active_mods.push(trimmed.to_ascii_lowercase()),
+                        Section::ActiveModLi => active_mods.push(PackageId::new(trimmed)),
                         Section::KnownExpansionLi => {
                             known_expansions.push(trimmed.to_ascii_lowercase())
                         }
@@ -385,12 +386,12 @@ impl ModsConfig {
     }
 
     pub fn contains(&self, package_id: &str) -> bool {
-        let lower = package_id.to_ascii_lowercase();
+        let lower = PackageId::new(package_id);
         self.active_mods.iter().any(|m| m == &lower)
     }
 
     pub fn remove_package(&mut self, package_id: &str) -> Result<bool> {
-        let lower = package_id.trim().to_ascii_lowercase();
+        let lower = PackageId::new(package_id);
         if is_protected_package_id(&lower) {
             bail!("cannot remove protected Core/DLC package '{lower}'");
         }
@@ -408,7 +409,7 @@ impl ModsConfig {
         hints: &ModOrderHints,
         ctx: &mut LoadOrderContext,
     ) -> bool {
-        let pkg = hints.package_id.trim().to_ascii_lowercase();
+        let pkg = PackageId::new(&hints.package_id);
         if pkg.is_empty() || self.contains(&pkg) {
             return false;
         }
@@ -459,9 +460,8 @@ impl ModsConfig {
             let mut alpha_slot: Option<usize> = None;
             let mut first_deeper: Option<usize> = None;
 
-            for i in lo..hi {
-                let other = &self.active_mods[i];
-                let d = depths.get(other).copied().unwrap_or(0);
+            for (i, other) in self.active_mods.iter().enumerate().take(hi).skip(lo) {
+                let d = depths.get(other.as_str()).copied().unwrap_or(0);
                 if d == my_depth {
                     last_same_tier = Some(i);
                     if alpha_slot.is_none() && ctx.display_name_lower(other) > my_name.as_str() {
@@ -508,7 +508,7 @@ fn prune_old_backups(backups_dir: &Path, prefix: &str, keep: usize, protect: &Pa
     if entries.len() <= keep {
         return;
     }
-    entries.sort_by(|(a, _), (b, _)| backup_sort_key(a, prefix).cmp(&backup_sort_key(b, prefix)));
+    entries.sort_by_key(|(a, _)| backup_sort_key(a, prefix));
     let mut to_remove = entries.len().saturating_sub(keep);
     for (_, path) in entries {
         if to_remove == 0 {
@@ -526,10 +526,11 @@ fn backup_sort_key(name: &str, prefix: &str) -> (String, u32) {
     let rest = name.strip_prefix(prefix).unwrap_or(name);
     // Formats: `YYYYMMDD-HHMMSS-mmm[-N]` (19 chars) or legacy `YYYYMMDD-HHMMSS[-N]` (15 chars).
     for base_len in [19usize, 15usize] {
-        if rest.len() > base_len + 1 && rest.as_bytes().get(base_len) == Some(&b'-') {
-            if let Ok(n) = rest[base_len + 1..].parse::<u32>() {
-                return (rest[..base_len].to_string(), n);
-            }
+        if rest.len() > base_len + 1
+            && rest.as_bytes().get(base_len) == Some(&b'-')
+            && let Ok(n) = rest[base_len + 1..].parse::<u32>()
+        {
+            return (rest[..base_len].to_string(), n);
         }
     }
     (rest.to_string(), 0)
@@ -771,7 +772,7 @@ mod tests {
             }
             assert!(cfg.contains("ludeon.rimworld"));
             assert!(cfg.contains("ludeon.rimworld.biotech"));
-            let uniq: HashSet<&str> = cfg.active_mods.iter().map(String::as_str).collect();
+            let uniq: HashSet<&str> = cfg.active_mods.iter().map(PackageId::as_str).collect();
             assert_eq!(uniq.len(), cfg.active_mods.len());
         }
     }

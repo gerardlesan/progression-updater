@@ -47,7 +47,7 @@ impl LruImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        self.touch_or_insert(key, window, cx, || Resource::Path(path.clone()))
+        self.touch_or_insert(key, window, cx, || Resource::Path(Arc::clone(path)))
     }
 
     fn touch_or_insert(

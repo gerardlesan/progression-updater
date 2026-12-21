@@ -8,7 +8,7 @@ use super::{ApplyState, ProgressionApp};
 use crate::rimworld::autoload_mod;
 use crate::steam::updates::{self as mod_updates, UpdateOutcome};
 use crate::platform::process::{RuntimeGuardStatus, launch_rimworld, start_steam_silently};
-use crate::core::progress::Progress;
+use crate::model::progress::Progress;
 use crate::ui::state::Tone;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -110,13 +110,15 @@ impl AutoUpdate {
         web_ok: bool,
         had_failures: bool,
     ) {
-        for (wid, ts) in confirmed_current {
-            if ts > 0 {
-                self.confirmed_current.insert(wid, ts);
+        if web_ok {
+            for (wid, ts) in confirmed_current {
+                if ts > 0 {
+                    self.confirmed_current.insert(wid, ts);
+                }
             }
-        }
-        if web_ok && !had_failures {
-            self.last_clean_check = Some((Instant::now(), mod_updates::appworkshop_mtime(paths)));
+            if !had_failures {
+                self.last_clean_check = Some((Instant::now(), mod_updates::appworkshop_mtime(paths)));
+            }
         }
     }
 }
@@ -409,7 +411,7 @@ mod tests {
             local_mods_dir: root.join("Mods"),
             mods_config_path: root.join("ModsConfig.xml"),
             saves_dir: root.join("Saves"),
-            steam_api_so_path: root.join("libsteam_api.so"),
+            steam_api_lib_path: root.join("libsteam_api.so"),
             steam_bin: "steam".into(),
         }
     }

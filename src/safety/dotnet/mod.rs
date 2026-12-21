@@ -377,10 +377,10 @@ fn classify_type_def(
             }
             1 => {
                 // Extends an external TypeRef
-                if let Some(tr) = type_refs.get((idx - 1) as usize) {
-                    if let Some(hit) = classify_base_name(&tr.name) {
-                        return hit;
-                    }
+                if let Some(tr) = type_refs.get((idx - 1) as usize)
+                    && let Some(hit) = classify_base_name(&tr.name)
+                {
+                    return hit;
                 }
                 break;
             }

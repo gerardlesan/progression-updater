@@ -5,8 +5,8 @@
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use crate::util::fs_xml::{strip_bom, unwind_tag_stack};
-pub(crate) use crate::util::fs_xml::find_child_ci;
+pub(crate) use crate::util::fs::find_child_ci;
+use crate::util::xml::{strip_bom, unwind_tag_stack};
 use crate::util::version::{parse_version_key, pick_version_bucket};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -34,10 +34,7 @@ pub fn gates_hold(gates: &[Gate], gone: impl Fn(&str) -> bool) -> bool {
 /// The active spelling of `pkg` (lowercased), honouring RimWorld's `_steam`
 /// suffix matching, or `None` when it is not active.
 pub(crate) fn active_spelling(pkg: &str, active_packages: &HashSet<String>) -> Option<String> {
-    let base = pkg.strip_suffix("_steam").unwrap_or(pkg);
-    [pkg.to_string(), base.to_string(), format!("{base}_steam")]
-        .into_iter()
-        .find(|p| active_packages.contains(p))
+    crate::model::ids::active_spelling(pkg, active_packages).map(str::to_string)
 }
 
 /// The gate for "any of `pkgs` active", or `None` when none is.
@@ -246,7 +243,7 @@ fn rule_matches(rule: &FolderRule, active_packages: &HashSet<String>) -> bool {
 }
 
 pub(crate) fn pkg_is_active(pkg: &str, active_packages: &HashSet<String>) -> bool {
-    active_spelling(pkg, active_packages).is_some()
+    crate::model::ids::set_contains_package(active_packages, pkg)
 }
 
 fn resolve_rel_path(mod_dir: &Path, raw: &str) -> PathBuf {

@@ -108,6 +108,95 @@ impl ProgressionApp {
         )
     }
 
+    fn render_history_block_header(
+        &self,
+        index: usize,
+        block: &UpdateBlock,
+        open: &[u64],
+        block_state: CheckState,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = palette();
+        let block_id = block.id.clone();
+        let adds = block.items.iter().filter(|i| i.action == ChangeKind::Add).count();
+        let removes = block.items.len() - adds;
+        let when = block
+            .timestamp
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let (glyph, kind_label) = match block.kind {
+            BlockKind::Apply => (icon::DONE, "Applied"),
+            BlockKind::Rollback => (icon::ROLLBACK, "Rolled back"),
+            BlockKind::Delete => (icon::DELETE, "Deleted from disk"),
+        };
+        let open_vec = open.to_vec();
+        h_flex()
+            .flex_none()
+            .w_full()
+            .flush(Round::CARD, Sides::TOP)
+            .min_h(px(44.))
+            .px_4()
+            .py(px(10.))
+            .gap_3()
+            .items_center()
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(metal(glyph, px(15.)))
+            .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(kind_label))
+            .child(div().flex_none().text_xs().text_color(p.text_muted).child(when))
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_3()
+                    .pr_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .when(adds > 0, |el| {
+                        el.child(h_flex().gap_1().items_center().child(change_icon(ChangeKind::Add, px(13.))).child(adds.to_string()))
+                    })
+                    .when(removes > 0, |el| {
+                        el.child(h_flex().gap_1().items_center().child(change_icon(ChangeKind::Remove, px(13.))).child(removes.to_string()))
+                    }),
+            )
+            .child({
+                let cell = div()
+                    .id(("history-block-check", index))
+                    .flex_none()
+                    .w(px(36.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                if block.pending_rollback_count() == 0 {
+                    cell.tooltip(|window, cx| {
+                        Tooltip::new("Everything in this block is rolled back").build(window, cx)
+                    })
+                } else {
+                    cell.cursor_pointer()
+                        .child(check_box(block_state, None))
+                        .tooltip(|window, cx| Tooltip::new("Select the whole block").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let all = open_vec
+                                .iter()
+                                .all(|w| this.history_selected.contains(&(block_id.clone(), *w)));
+                            for w in &open_vec {
+                                let key = (block_id.clone(), *w);
+                                if all {
+                                    this.history_selected.remove(&key);
+                                } else {
+                                    this.history_selected.insert(key);
+                                }
+                            }
+                            cx.notify();
+                        }))
+                }
+            })
+    }
+
     fn render_history_block(&self, index: usize, block: &UpdateBlock, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let block_id = block.id.clone();
@@ -129,111 +218,8 @@ impl ProgressionApp {
         } else {
             CheckState::Off
         };
-        let adds = block.items.iter().filter(|i| i.action == ChangeKind::Add).count();
-        let removes = block.items.len() - adds;
         let item_count = block.items.len();
-        let when = block
-            .timestamp
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string();
-        let (glyph, kind_label) = match block.kind {
-            BlockKind::Apply => (icon::DONE, "Applied"),
-            BlockKind::Rollback => (icon::ROLLBACK, "Rolled back"),
-            BlockKind::Delete => (icon::DELETE, "Deleted from disk"),
-        };
-
-        let header = h_flex()
-            .flex_none()
-            .w_full()
-            .flush(Round::CARD, Sides::TOP)
-            .min_h(px(44.))
-            .px_4()
-            .py(px(10.))
-            .gap_3()
-            .items_center()
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .child(metal(glyph, px(15.)))
-            .child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(kind_label),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(when),
-            )
-            .child(div().flex_1())
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_3()
-                    .pr_1()
-                    .items_center()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .when(adds > 0, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(change_icon(ChangeKind::Add, px(13.)))
-                                .child(adds.to_string()),
-                        )
-                    })
-                    .when(removes > 0, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(change_icon(ChangeKind::Remove, px(13.)))
-                                .child(removes.to_string()),
-                        )
-                    }),
-            )
-            .child({
-                let cell = div()
-                    .id(("history-block-check", index))
-                    .flex_none()
-                    .w(px(36.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center();
-                if block.pending_rollback_count() == 0 {
-                    cell.tooltip(|window, cx| {
-                        Tooltip::new("Everything in this block is rolled back").build(window, cx)
-                    })
-                } else {
-                    let block_id = block_id.clone();
-                    let open = open.clone();
-                    cell.cursor_pointer()
-                        .child(check_box(block_state, None))
-                        .tooltip(|window, cx| Tooltip::new("Select the whole block").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let all = open
-                                .iter()
-                                .all(|w| this.history_selected.contains(&(block_id.clone(), *w)));
-                            for w in &open {
-                                let key = (block_id.clone(), *w);
-                                if all {
-                                    this.history_selected.remove(&key);
-                                } else {
-                                    this.history_selected.insert(key);
-                                }
-                            }
-                            cx.notify();
-                        }))
-                }
-            });
+        let header = self.render_history_block_header(index, block, &open, block_state, cx);
 
         v_flex()
             .w_full()

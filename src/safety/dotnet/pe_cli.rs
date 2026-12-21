@@ -52,83 +52,88 @@ pub(super) struct CliImage<'a> {
     pub(super) blob_idx_size: usize,
 }
 
+fn parse_pe_sections(data: &[u8]) -> Option<(Vec<Section>, u32)> {
+    if data.len() < 0x40 || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = read_u32(data, 0x3C)? as usize;
+    if data.get(pe_off..pe_off + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe_off + 4;
+    let num_sections = read_u16(data, coff + 2)? as usize;
+    let opt_size = read_u16(data, coff + 16)? as usize;
+    let opt = coff + 20;
+    let data_dirs_off = match read_u16(data, opt)? {
+        0x010B => opt + 96,  // PE32
+        0x020B => opt + 112, // PE32+
+        _ => return None,
+    };
+    let cli_rva = read_u32(data, data_dirs_off + 14 * 8)?;
+    if cli_rva == 0 {
+        return None;
+    }
+    let sec_start = opt + opt_size;
+    let mut sections = Vec::with_capacity(num_sections.min(64));
+    for i in 0..num_sections.min(64) {
+        let s = sec_start + i * 40;
+        if s + 40 > data.len() {
+            break;
+        }
+        sections.push(Section {
+            virtual_size: read_u32(data, s + 8)?,
+            virtual_addr: read_u32(data, s + 12)?,
+            raw_size: read_u32(data, s + 16)?,
+            raw_ptr: read_u32(data, s + 20)?,
+        });
+    }
+    Some((sections, cli_rva))
+}
+
+fn parse_cli_streams<'a>(
+    data: &'a [u8],
+    sections: &[Section],
+    cli_rva: u32,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let cli_off = rva_to_offset(sections, cli_rva)?;
+    let meta_rva = read_u32(data, cli_off + 8)?;
+    let meta_size = read_u32(data, cli_off + 12)? as usize;
+    let meta_off = rva_to_offset(sections, meta_rva)?;
+    let meta = data.get(meta_off..meta_off.checked_add(meta_size)?)?;
+    if read_u32(meta, 0)? != 0x424A_5342 {
+        return None;
+    }
+    let ver_len = read_u32(meta, 12)? as usize;
+    let streams_hdr = 16usize.checked_add(ver_len)?;
+    let num_streams = read_u16(meta, streams_hdr + 2)? as usize;
+
+    let mut pos = streams_hdr + 4;
+    let mut strings_heap: Option<&'a [u8]> = None;
+    let mut tables_stream: Option<&'a [u8]> = None;
+    for _ in 0..num_streams.min(32) {
+        let s_off = read_u32(meta, pos)? as usize;
+        let s_size = read_u32(meta, pos + 4)? as usize;
+        pos += 8;
+        let name_start = pos;
+        while pos < meta.len() && meta[pos] != 0 {
+            pos += 1;
+        }
+        let name = std::str::from_utf8(meta.get(name_start..pos)?).ok()?;
+        pos = (pos + 1 + 3) & !3;
+        let slice = meta.get(s_off..s_off.checked_add(s_size)?)?;
+        match name {
+            "#Strings" => strings_heap = Some(slice),
+            "#~" | "#-" => tables_stream = Some(slice),
+            _ => {}
+        }
+    }
+    Some((strings_heap?, tables_stream?))
+}
+
 impl<'a> CliImage<'a> {
     pub(super) fn parse(data: &'a [u8]) -> Option<Self> {
-        if data.len() < 0x40 || &data[0..2] != b"MZ" {
-            return None;
-        }
-        let pe_off = read_u32(data, 0x3C)? as usize;
-        if data.get(pe_off..pe_off + 4)? != b"PE\0\0" {
-            return None;
-        }
-        let coff = pe_off + 4;
-        let num_sections = read_u16(data, coff + 2)? as usize;
-        let opt_size = read_u16(data, coff + 16)? as usize;
-        let opt = coff + 20;
-        let magic = read_u16(data, opt)?;
-        let data_dirs_off = match magic {
-            0x010B => opt + 96,  // PE32
-            0x020B => opt + 112, // PE32+
-            _ => return None,
-        };
-        // Data directory #14 is the CLR Runtime Header
-        let cli_rva = read_u32(data, data_dirs_off + 14 * 8)?;
-        if cli_rva == 0 {
-            return None;
-        }
-
-        let sec_start = opt + opt_size;
-        let mut sections = Vec::with_capacity(num_sections.min(64));
-        for i in 0..num_sections.min(64) {
-            let s = sec_start + i * 40;
-            if s + 40 > data.len() {
-                break;
-            }
-            sections.push(Section {
-                virtual_size: read_u32(data, s + 8)?,
-                virtual_addr: read_u32(data, s + 12)?,
-                raw_size: read_u32(data, s + 16)?,
-                raw_ptr: read_u32(data, s + 20)?,
-            });
-        }
-
-        let cli_off = rva_to_offset(&sections, cli_rva)?;
-        let meta_rva = read_u32(data, cli_off + 8)?;
-        let meta_size = read_u32(data, cli_off + 12)? as usize;
-        let meta_off = rva_to_offset(&sections, meta_rva)?;
-        let meta = data.get(meta_off..meta_off.checked_add(meta_size)?)?;
-        if read_u32(meta, 0)? != 0x424A_5342 {
-            // "BSJB"
-            return None;
-        }
-        let ver_len = read_u32(meta, 12)? as usize;
-        let streams_hdr = 16usize.checked_add(ver_len)?;
-        let num_streams = read_u16(meta, streams_hdr + 2)? as usize;
-
-        let mut pos = streams_hdr + 4;
-        let mut strings_heap: Option<&'a [u8]> = None;
-        let mut tables_stream: Option<&'a [u8]> = None;
-        for _ in 0..num_streams.min(32) {
-            let s_off = read_u32(meta, pos)? as usize;
-            let s_size = read_u32(meta, pos + 4)? as usize;
-            pos += 8;
-            let name_start = pos;
-            while pos < meta.len() && meta[pos] != 0 {
-                pos += 1;
-            }
-            let name = std::str::from_utf8(meta.get(name_start..pos)?).ok()?;
-            // Advance past NUL and align to 4-byte boundary
-            pos = (pos + 1 + 3) & !3;
-            let slice = meta.get(s_off..s_off.checked_add(s_size)?)?;
-            match name {
-                "#Strings" => strings_heap = Some(slice),
-                "#~" | "#-" => tables_stream = Some(slice),
-                _ => {}
-            }
-        }
-
-        let strings_heap = strings_heap?;
-        let ts = tables_stream?;
+        let (sections, cli_rva) = parse_pe_sections(data)?;
+        let (strings_heap, ts) = parse_cli_streams(data, &sections, cli_rva)?;
         let heap_sizes = *ts.get(6)?;
         let string_idx_size = if (heap_sizes & 0x01) != 0 { 4 } else { 2 };
         let guid_idx_size = if (heap_sizes & 0x02) != 0 { 4 } else { 2 };
@@ -151,8 +156,13 @@ impl<'a> CliImage<'a> {
             if count == 0 {
                 continue;
             }
-            let row_sz =
-                compute_table_row_size(tid, &row_counts, string_idx_size, guid_idx_size, blob_idx_size)?;
+            let row_sz = compute_table_row_size(
+                tid,
+                &row_counts,
+                string_idx_size,
+                guid_idx_size,
+                blob_idx_size,
+            )?;
             table_offsets[tid] = cursor;
             table_row_sizes[tid] = row_sz;
             cursor = cursor.checked_add(count.checked_mul(row_sz)?)?;

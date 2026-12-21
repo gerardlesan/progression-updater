@@ -1,9 +1,11 @@
+use crate::model::acf::parse_installed_items;
+use crate::model::ids::{PackageId, WorkshopId};
 use crate::platform::paths::ResolvedPaths;
-use crate::steam::updates::parse_installed_items;
 use crate::rimworld::mods_config::ModOrderHints;
-use crate::util::fs_xml::{find_child_ci, read_dir_sorted, strip_bom, unwind_tag_stack};
+use crate::util::fs::{dir_size_bytes, find_about_xml, find_child_ci, read_dir_sorted};
 use crate::util::parallel::parallel_map;
 use crate::util::version::{parse_version_key, pick_version_bucket};
+use crate::util::xml::{strip_bom, unwind_tag_stack};
 use anyhow::Result;
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -25,14 +27,14 @@ pub enum ModSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModDependency {
-    pub package_id: String,
+    pub package_id: PackageId,
     pub display_name: Option<String>,
     pub steam_workshop_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalModInfo {
-    pub package_id: String,
+    pub package_id: PackageId,
     pub name: String,
     pub author: String,
     pub description: String,
@@ -52,12 +54,12 @@ impl LocalModInfo {
     pub fn order_hints(&self) -> ModOrderHints {
         let mut load_after = Vec::with_capacity(self.dependencies.len() + self.load_after.len());
         for dep in &self.dependencies {
-            load_after.push(dep.package_id.clone());
+            load_after.push(dep.package_id.as_str().to_string());
         }
         load_after.extend(self.load_after.iter().cloned());
         dedup_preserve(&mut load_after);
         ModOrderHints {
-            package_id: self.package_id.clone(),
+            package_id: self.package_id.as_str().to_string(),
             name: Some(self.name.clone()),
             load_after,
             load_before: self.load_before.clone(),
@@ -68,7 +70,7 @@ impl LocalModInfo {
 #[derive(Debug, Clone, Default)]
 pub struct LocalModIndex {
     pub by_workshop_id: HashMap<u64, Arc<LocalModInfo>>,
-    pub by_package_id: HashMap<String, Arc<LocalModInfo>>,
+    pub by_package_id: HashMap<PackageId, Arc<LocalModInfo>>,
     pub all_installed: Vec<Arc<LocalModInfo>>,
 }
 
@@ -114,7 +116,7 @@ impl LocalModIndex {
             let entries: Vec<(PathBuf, u64)> = read_dir_sorted(&paths.workshop_content_dir)
                 .into_iter()
                 .filter_map(|entry| {
-                    let wid = entry.file_name()?.to_str()?.parse::<u64>().ok()?;
+                    let wid = entry.file_name()?.to_str()?.parse::<WorkshopId>().ok()?.get();
                     Some((entry, wid))
                 })
                 .collect();
@@ -130,13 +132,11 @@ impl LocalModIndex {
                     if acf.size > 0 {
                         info.disk_size = Some(acf.size);
                     }
-                    let ts = if acf.time_updated > 0 {
-                        acf.time_updated
-                    } else {
-                        acf.latest_time_updated
-                    };
-                    if ts > 0 {
-                        info.disk_time_updated = Some(ts);
+                    // Only use installed `timeupdated` for on-disk freshness;
+                    // `latest_time_updated` is Steam's remote version and must
+                    // not mask an outdated copy on disk.
+                    if acf.time_updated > 0 {
+                        info.disk_time_updated = Some(acf.time_updated);
                     }
                 }
                 // Descriptions are loaded lazily from Steam cache or About.xml
@@ -164,6 +164,24 @@ impl LocalModIndex {
         self.all_installed.push(arc);
     }
 
+    /// Replaces any existing local entry with the same `package_id` across all three maps.
+    pub fn upsert_local(&mut self, info: LocalModInfo) {
+        self.remove_by_package_id(&info.package_id);
+        let arc = Arc::new(info);
+        if let Some(wid) = arc.workshop_id {
+            self.by_workshop_id.insert(wid, Arc::clone(&arc));
+        }
+        self.by_package_id.insert(arc.package_id.clone(), Arc::clone(&arc));
+        self.all_installed.push(arc);
+    }
+
+    /// Removes every entry matching `package_id` from all index maps so `all_installed` stays in sync.
+    pub fn remove_by_package_id(&mut self, package_id: &PackageId) {
+        self.by_package_id.remove(package_id);
+        self.all_installed.retain(|m| &m.package_id != package_id);
+        self.by_workshop_id.retain(|_, m| &m.package_id != package_id);
+    }
+
     /// Another installed copy of `info`'s package ID that stays installed, i.e. is
     /// not a Workshop item for which `leaving` returns true. While one exists,
     /// removing `info` must not take the package ID out of `ModsConfig.xml`:
@@ -176,7 +194,8 @@ impl LocalModIndex {
         self.all_installed.iter().find(|other| {
             !std::ptr::eq(other.as_ref(), info)
                 && other.package_id == info.package_id
-                && other.workshop_id.is_none_or(|w| w != info.workshop_id.unwrap_or(0) && !leaving(w))
+                && other.workshop_id != info.workshop_id
+                && other.workshop_id.is_none_or(|w| !leaving(w))
         })
     }
 }
@@ -193,16 +212,6 @@ pub fn read_about_description(mod_dir: &Path) -> String {
     parse_about_xml_for_version(&raw, ModSource::Local, None, mod_dir, None)
         .map(|info| info.description)
         .unwrap_or_default()
-}
-
-pub fn find_about_xml(mod_dir: &Path) -> Option<PathBuf> {
-    // Fast path for standard capitalization
-    let fast = mod_dir.join("About").join("About.xml");
-    if fast.is_file() {
-        return Some(fast);
-    }
-    let about_dir = find_child_ci(mod_dir, "about")?;
-    find_child_ci(&about_dir, "about.xml").filter(|p| p.is_file())
 }
 
 pub fn find_preview_image(mod_dir: &Path) -> Option<PathBuf> {
@@ -247,25 +256,173 @@ fn file_mtime_unix(path: &Path) -> Option<i64> {
     Some(dur.as_secs() as i64)
 }
 
-fn dir_size_bytes(dir: &Path) -> Option<u64> {
-    let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                stack.push(entry.path());
+#[derive(Default)]
+struct AboutXmlAcc {
+    path_stack: Vec<String>,
+    package_id: String,
+    name: String,
+    author: String,
+    description: String,
+    supported_versions: Vec<String>,
+    load_after: Vec<String>,
+    load_before: Vec<String>,
+    versioned_load_after: BTreeMap<String, Vec<String>>,
+    versioned_load_before: BTreeMap<String, Vec<String>>,
+    dependencies: Vec<ModDependency>,
+    versioned_dependencies: BTreeMap<String, Vec<ModDependency>>,
+    cur_dep_pkg: String,
+    cur_dep_name: String,
+    cur_dep_url: String,
+    in_dep_li: bool,
+    cur_dep_version: Option<String>,
+}
+
+impl AboutXmlAcc {
+    fn on_start(&mut self, tag: String) {
+        if tag == "li"
+            && let Some(ver) = dep_container_version(&self.path_stack)
+        {
+            self.in_dep_li = true;
+            self.cur_dep_version = ver;
+            self.cur_dep_pkg.clear();
+            self.cur_dep_name.clear();
+            self.cur_dep_url.clear();
+        }
+        self.path_stack.push(tag);
+    }
+
+    fn on_end(&mut self, tag: &str) {
+        if tag == "li" && self.in_dep_li {
+            self.in_dep_li = false;
+            if let Some(pkg) = PackageId::try_new(&self.cur_dep_pkg) {
+                let dep = ModDependency {
+                    package_id: pkg,
+                    display_name: (!self.cur_dep_name.trim().is_empty())
+                        .then(|| self.cur_dep_name.trim().to_string()),
+                    steam_workshop_url: (!self.cur_dep_url.trim().is_empty())
+                        .then(|| self.cur_dep_url.trim().to_string()),
+                };
+                let target_list = match self.cur_dep_version.take() {
+                    Some(ver) => self.versioned_dependencies.entry(ver).or_default(),
+                    None => &mut self.dependencies,
+                };
+                if !target_list.iter().any(|d| d.package_id == dep.package_id) {
+                    target_list.push(dep);
+                }
+            } else {
+                self.cur_dep_version = None;
             }
         }
+        unwind_tag_stack(&mut self.path_stack, tag);
     }
-    (total > 0).then_some(total)
+
+    fn on_text(&mut self, trimmed: &str) {
+        if self.in_dep_li {
+            if let Some(last) = self.path_stack.last().map(String::as_str) {
+                match last {
+                    "packageid" => self.cur_dep_pkg.push_str(trimmed),
+                    "displayname" => self.cur_dep_name.push_str(trimmed),
+                    "steamworkshopurl" => self.cur_dep_url.push_str(trimmed),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.path_stack.len() == 2 && self.path_stack[0] == "modmetadata" {
+            match self.path_stack[1].as_str() {
+                "packageid" if self.package_id.is_empty() => {
+                    self.package_id = trimmed.to_ascii_lowercase();
+                }
+                "name" if self.name.is_empty() => self.name = trimmed.to_string(),
+                "author" if self.author.is_empty() => self.author = trimmed.to_string(),
+                "description" if self.description.is_empty() => {
+                    self.description = trimmed.to_string();
+                }
+                _ => {}
+            }
+        } else if self.path_stack.last().map(String::as_str) == Some("li") {
+            self.on_list_item(trimmed);
+        }
+    }
+
+    fn on_list_item(&mut self, trimmed: &str) {
+        if has_ancestor(&self.path_stack, "supportedversions") {
+            self.supported_versions.push(trimmed.to_string());
+        } else if has_ancestor(&self.path_stack, "loadafter")
+            || has_ancestor(&self.path_stack, "forceloadafter")
+        {
+            self.load_after.push(trimmed.to_ascii_lowercase());
+        } else if let Some(ver) = version_child_of(&self.path_stack, "loadafterbyversion")
+            .or_else(|| version_child_of(&self.path_stack, "forceloadafterbyversion"))
+        {
+            self.versioned_load_after
+                .entry(ver)
+                .or_default()
+                .push(trimmed.to_ascii_lowercase());
+        } else if has_ancestor(&self.path_stack, "loadbefore")
+            || has_ancestor(&self.path_stack, "forceloadbefore")
+        {
+            self.load_before.push(trimmed.to_ascii_lowercase());
+        } else if let Some(ver) = version_child_of(&self.path_stack, "loadbeforebyversion")
+            .or_else(|| version_child_of(&self.path_stack, "forceloadbeforebyversion"))
+        {
+            self.versioned_load_before
+                .entry(ver)
+                .or_default()
+                .push(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    fn into_mod_info(
+        mut self,
+        source: ModSource,
+        workshop_id: Option<u64>,
+        folder_path: &Path,
+        target_version: Option<&str>,
+    ) -> LocalModInfo {
+        if let Some(ver_deps) = pick_version_bucket(&self.versioned_dependencies, target_version) {
+            for dep in ver_deps {
+                if !self.dependencies.iter().any(|d| d.package_id == dep.package_id) {
+                    self.dependencies.push(dep.clone());
+                }
+            }
+        }
+        if let Some(ver_after) = pick_version_bucket(&self.versioned_load_after, target_version) {
+            self.load_after.extend(ver_after.iter().cloned());
+        }
+        if let Some(ver_before) = pick_version_bucket(&self.versioned_load_before, target_version) {
+            self.load_before.extend(ver_before.iter().cloned());
+        }
+        if self.package_id.is_empty() {
+            self.package_id = folder_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+        }
+        if self.name.is_empty() {
+            self.name = self.package_id.clone();
+        }
+        dedup_preserve(&mut self.supported_versions);
+        dedup_preserve(&mut self.load_after);
+        dedup_preserve(&mut self.load_before);
+        LocalModInfo {
+            package_id: PackageId::new(self.package_id),
+            name: self.name,
+            author: self.author,
+            description: self.description,
+            supported_versions: self.supported_versions,
+            dependencies: self.dependencies,
+            load_after: self.load_after,
+            load_before: self.load_before,
+            source,
+            workshop_id,
+            folder_path: folder_path.to_path_buf(),
+            preview_image_path: None,
+            disk_size: None,
+            disk_time_updated: None,
+        }
+    }
 }
 
 pub fn parse_about_xml_for_version(
@@ -280,67 +437,16 @@ pub fn parse_about_xml_for_version(
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = false;
 
-    let mut path_stack: Vec<String> = Vec::new();
-    let mut package_id = String::new();
-    let mut name = String::new();
-    let mut author = String::new();
-    let mut description = String::new();
-    let mut supported_versions = Vec::new();
-    let mut load_after = Vec::new();
-    let mut load_before = Vec::new();
-    let mut versioned_load_after: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut versioned_load_before: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut dependencies: Vec<ModDependency> = Vec::new();
-    let mut versioned_dependencies: BTreeMap<String, Vec<ModDependency>> = BTreeMap::new();
-
-    let mut cur_dep_pkg = String::new();
-    let mut cur_dep_name = String::new();
-    let mut cur_dep_url = String::new();
-    let mut in_dep_li = false;
-    let mut cur_dep_version: Option<String> = None;
-
+    let mut acc = AboutXmlAcc::default();
     let mut buf = Vec::new();
-
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "li" {
-                    if let Some(ver) = dep_container_version(&path_stack) {
-                        in_dep_li = true;
-                        cur_dep_version = ver;
-                        cur_dep_pkg.clear();
-                        cur_dep_name.clear();
-                        cur_dep_url.clear();
-                    }
-                }
-                path_stack.push(tag);
+                acc.on_start(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "li" && in_dep_li {
-                    in_dep_li = false;
-                    let pkg = cur_dep_pkg.trim().to_ascii_lowercase();
-                    if !pkg.is_empty() {
-                        let dep = ModDependency {
-                            package_id: pkg,
-                            display_name: (!cur_dep_name.trim().is_empty())
-                                .then(|| cur_dep_name.trim().to_string()),
-                            steam_workshop_url: (!cur_dep_url.trim().is_empty())
-                                .then(|| cur_dep_url.trim().to_string()),
-                        };
-                        let target_list = match cur_dep_version.take() {
-                            Some(ver) => versioned_dependencies.entry(ver).or_default(),
-                            None => &mut dependencies,
-                        };
-                        if !target_list.iter().any(|d| d.package_id == dep.package_id) {
-                            target_list.push(dep);
-                        }
-                    } else {
-                        cur_dep_version = None;
-                    }
-                }
-                unwind_tag_stack(&mut path_stack, &tag);
+                acc.on_end(&tag);
             }
             Ok(Event::Text(e)) => {
                 let text = match e.unescape() {
@@ -348,126 +454,28 @@ pub fn parse_about_xml_for_version(
                     Err(_) => String::from_utf8_lossy(e.as_ref()).into_owned(),
                 };
                 let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let depth = path_stack.len();
-                if in_dep_li {
-                    if let Some(last) = path_stack.last().map(String::as_str) {
-                        match last {
-                            "packageid" => cur_dep_pkg.push_str(trimmed),
-                            "displayname" => cur_dep_name.push_str(trimmed),
-                            "steamworkshopurl" => cur_dep_url.push_str(trimmed),
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-
-                if depth == 2 && path_stack[0] == "modmetadata" {
-                    match path_stack[1].as_str() {
-                        "packageid" if package_id.is_empty() => {
-                            package_id = trimmed.to_ascii_lowercase();
-                        }
-                        "name" if name.is_empty() => name = trimmed.to_string(),
-                        "author" if author.is_empty() => author = trimmed.to_string(),
-                        "description" if description.is_empty() => {
-                            description = trimmed.to_string()
-                        }
-                        _ => {}
-                    }
-                } else if path_stack.last().map(String::as_str) == Some("li") {
-                    if has_ancestor(&path_stack, "supportedversions") {
-                        supported_versions.push(trimmed.to_string());
-                    } else if has_ancestor(&path_stack, "loadafter")
-                        || has_ancestor(&path_stack, "forceloadafter")
-                    {
-                        load_after.push(trimmed.to_ascii_lowercase());
-                    } else if let Some(ver) =
-                        version_child_of(&path_stack, "loadafterbyversion")
-                            .or_else(|| version_child_of(&path_stack, "forceloadafterbyversion"))
-                    {
-                        versioned_load_after
-                            .entry(ver)
-                            .or_default()
-                            .push(trimmed.to_ascii_lowercase());
-                    } else if has_ancestor(&path_stack, "loadbefore")
-                        || has_ancestor(&path_stack, "forceloadbefore")
-                    {
-                        load_before.push(trimmed.to_ascii_lowercase());
-                    } else if let Some(ver) =
-                        version_child_of(&path_stack, "loadbeforebyversion")
-                            .or_else(|| version_child_of(&path_stack, "forceloadbeforebyversion"))
-                    {
-                        versioned_load_before
-                            .entry(ver)
-                            .or_default()
-                            .push(trimmed.to_ascii_lowercase());
-                    }
+                if !trimmed.is_empty() {
+                    acc.on_text(trimmed);
                 }
             }
             Ok(Event::CData(e)) => {
                 let text = String::from_utf8_lossy(e.as_ref()).into_owned();
                 let trimmed = text.trim();
-                if !trimmed.is_empty() && path_stack.len() == 2 && path_stack[0] == "modmetadata" {
-                    if path_stack[1] == "description" && description.is_empty() {
-                        description = trimmed.to_string();
-                    }
+                if !trimmed.is_empty()
+                    && acc.path_stack.len() == 2
+                    && acc.path_stack[0] == "modmetadata"
+                    && acc.path_stack[1] == "description"
+                    && acc.description.is_empty()
+                {
+                    acc.description = trimmed.to_string();
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-
-    if let Some(ver_deps) = pick_version_bucket(&versioned_dependencies, target_version) {
-        for dep in ver_deps {
-            if !dependencies.iter().any(|d| d.package_id == dep.package_id) {
-                dependencies.push(dep.clone());
-            }
-        }
-    }
-    if let Some(ver_after) = pick_version_bucket(&versioned_load_after, target_version) {
-        load_after.extend(ver_after.iter().cloned());
-    }
-    if let Some(ver_before) = pick_version_bucket(&versioned_load_before, target_version) {
-        load_before.extend(ver_before.iter().cloned());
-    }
-
-    if package_id.is_empty() {
-        // Fallback to folder name if malformed About.xml omits packageId
-        package_id = folder_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
-    }
-    if name.is_empty() {
-        name = package_id.clone();
-    }
-
-    dedup_preserve(&mut supported_versions);
-    dedup_preserve(&mut load_after);
-    dedup_preserve(&mut load_before);
-
-    Ok(LocalModInfo {
-        package_id,
-        name,
-        author,
-        description,
-        supported_versions,
-        dependencies,
-        load_after,
-        load_before,
-        source,
-        workshop_id,
-        folder_path: folder_path.to_path_buf(),
-        preview_image_path: None,
-        disk_size: None,
-        disk_time_updated: None,
-    })
+    Ok(acc.into_mod_info(source, workshop_id, folder_path, target_version))
 }
 
 /// Returns `Some(None)` inside `<modDependencies>`, `Some(Some("v1.7"))` inside
@@ -512,13 +520,12 @@ pub fn load_last_packages(
     .map(String::from)
     .collect();
 
-    if let Some(ltl) = local_index.by_package_id.get("ferny.loadthemlast") {
-        if let Some(settings_path) = find_load_them_last_settings(&ltl.folder_path, target_version)
-            && let Ok(raw) = fs::read_to_string(&settings_path)
-        {
-            for pkg in parse_load_last_xml(&raw) {
-                bottom.insert(pkg);
-            }
+    if let Some(ltl) = local_index.by_package_id.get("ferny.loadthemlast")
+        && let Some(settings_path) = find_load_them_last_settings(&ltl.folder_path, target_version)
+        && let Ok(raw) = fs::read_to_string(&settings_path)
+    {
+        for pkg in parse_load_last_xml(&raw) {
+            bottom.insert(pkg);
         }
     }
 
@@ -805,7 +812,7 @@ mod tests {
             local_mods_dir: mods_dir,
             rimworld_data_dir: tmp.path().join("Data"),
             rimworld_dir: tmp.path().to_path_buf(),
-            steam_api_so_path: tmp.path().join("libsteam_api.so"),
+            steam_api_lib_path: tmp.path().join("libsteam_api.so"),
             steam_bin: "steam".into(),
         };
         let index = LocalModIndex::scan_for_version(&paths, Some("1.7"));

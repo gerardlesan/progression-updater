@@ -131,7 +131,6 @@ impl ProgressionApp {
                 p.border
             })
             .bg(p.surface_raised)
-            .overflow_hidden()
             .when(can_launch, |el| {
                 el.on_mouse_down(
                     MouseButton::Right,

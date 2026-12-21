@@ -88,18 +88,12 @@ impl ProgressionApp {
         };
         let bump = self.fx.tab_bump(index);
 
-        let badge = div()
-            .min_w(px(20.))
-            .h(px(18.))
-            .px_1p5()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .text_xs()
-            .bg(p.wash_selected)
-            .text_color(if active { p.text } else { p.text_muted })
-            .child(count.to_string());
+        let badge = crate::ui::widgets::count_badge_styled(
+            count,
+            px(20.),
+            p.wash_selected,
+            Some(if active { p.text } else { p.text_muted }),
+        );
         let badge = if bump > 0 {
             let base_a = p.wash_selected.a;
             badge

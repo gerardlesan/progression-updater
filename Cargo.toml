@@ -35,3 +35,19 @@ winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unreachable_code = "deny"
+unexpected_cfgs = "deny"
+
+[lints.clippy]
+all = "warn"
+too_many_lines = "warn"
+too_many_arguments = "warn"
+cognitive_complexity = "warn"
+clone_on_ref_ptr = "warn"
+dbg_macro = "deny"
+todo = "deny"

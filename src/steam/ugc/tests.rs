@@ -502,6 +502,28 @@
         assert_eq!(parse_elf64_dynsym_for_ugc(&buf), None);
     }
 
+    #[test]
+    fn fuzz_elf64_symbol_parser_never_panics() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for i in 0..400 {
+            let len = (next() % 256) as usize;
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = (next() >> 56) as u8;
+            }
+            if i % 2 == 0 && buf.len() >= 6 {
+                buf[0..4].copy_from_slice(b"\x7fELF");
+                buf[4] = 2;
+                buf[5] = 1;
+            }
+            let _ = parse_elf64_dynsym_for_ugc(&buf);
+        }
+    }
+
     /// Models Steam's real serial Workshop downloader: only the active front-of-queue
     /// item reports `ITEM_STATE_DOWNLOADING` and advancing byte counts while queued
     /// siblings wait in `DOWNLOAD_PENDING` with `download: None`.

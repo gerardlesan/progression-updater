@@ -13,7 +13,6 @@
 //! reading `appmanifest_294100.acf` to say when that will happen, and whether
 //! the selected branch is a beta rather than stable.
 
-use crate::app_meta::RIMWORLD_APP_ID;
 use crate::platform::paths::{AppDirs, ResolvedPaths};
 use crate::core::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH};
 use crate::core::state_store::WorkshopItemMeta;
@@ -443,6 +442,7 @@ pub fn read_game_build(paths: &ResolvedPaths) -> Option<GameBuild> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_meta::RIMWORLD_APP_ID;
 
     const WORKSHOP_ACF: &str = r#"
 "AppWorkshop"

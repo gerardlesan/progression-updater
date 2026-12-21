@@ -186,4 +186,21 @@ mod tests {
         assert_eq!(a.u64("b"), Some(42));
         assert_eq!(a.str("c"), Some("ok//keep"));
     }
+
+    #[test]
+    fn fuzz_random_keyvalues_never_panics() {
+        const ALPHABET: &[char] = &['"', '{', '}', '/', '\\', ' ', '\t', '\n', 'a', '1', '_'];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for _ in 0..400 {
+            let len = (next() % 128) as usize;
+            let s: String = (0..len)
+                .map(|_| ALPHABET[(next() as usize) % ALPHABET.len()])
+                .collect();
+            let _ = Vdf::parse(&s);
+        }
+    }
 }

@@ -6,7 +6,7 @@ use crate::platform::paths::{AppDirs, ResolvedPaths};
 use crate::rimworld::local_mods::{ModSource, parse_mod_folder, parse_mod_folder_for_version};
 use crate::rimworld::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
 use crate::platform::process::RuntimeGuardStatus;
-use crate::core::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Tracker};
+use crate::core::progress::{self, BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Tracker};
 use crate::core::state_store::{ChangeKind, HistoryItem, HistoryStore};
 use crate::steam::ugc::{SteamUgcSession, SyncBatchEvent, SyncBatchSpec};
 use anyhow::{Context, Result, bail};

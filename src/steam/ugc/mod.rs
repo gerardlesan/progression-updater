@@ -47,7 +47,9 @@ use elf::discover_steam_utils_symbol;
 use host::SteamworksHost;
 use progress::*;
 pub use protocol::{HOST_FLAG, run_host};
-use protocol::{ApiCallKind, ApiCallStatus, HostLink, ItemPoll, UgcBackend, parse_reply, serve};
+use protocol::{ApiCallKind, ApiCallStatus, HostLink, ItemPoll};
+#[cfg(test)]
+use protocol::{UgcBackend, parse_reply, serve};
 #[cfg(test)]
 use elf::parse_elf64_dynsym_for_ugc;
 use batch::*;

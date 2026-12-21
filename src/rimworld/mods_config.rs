@@ -732,4 +732,47 @@ mod tests {
         assert!(!reloaded.contains("vanillaexpanded.backgrounds"));
         assert!(reloaded.contains("ludeon.rimworld"));
     }
+
+    #[test]
+    fn property_mutations_preserve_core_and_uniqueness() {
+        let mut seed: u64 = 0xa076_1d64_78bd_642f;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let pool = [
+            "ludeon.rimworld",
+            "ludeon.rimworld.biotech",
+            "brrainz.harmony",
+            "mod.alpha",
+            "mod.beta",
+            "mod.gamma",
+            "mod.delta",
+        ];
+        let mut cfg = ModsConfig {
+            version: "1.6.4400".into(),
+            active_mods: vec!["ludeon.rimworld".into(), "ludeon.rimworld.biotech".into()],
+            known_expansions: vec!["ludeon.rimworld.biotech".into()],
+        };
+        let mut ctx = LoadOrderContext::build(&cfg, &LocalModIndex::default());
+        for _ in 0..300 {
+            let pkg = pool[(next() as usize) % pool.len()];
+            if next() % 2 == 0 {
+                let after = pool[(next() as usize) % pool.len()];
+                let hints = ModOrderHints {
+                    package_id: pkg.into(),
+                    name: Some(pkg.into()),
+                    load_after: vec![after.into()],
+                    load_before: vec![],
+                };
+                cfg.insert_with_context(&hints, &mut ctx);
+            } else {
+                let _ = cfg.remove_package(pkg);
+            }
+            assert!(cfg.contains("ludeon.rimworld"));
+            assert!(cfg.contains("ludeon.rimworld.biotech"));
+            let uniq: HashSet<&str> = cfg.active_mods.iter().map(String::as_str).collect();
+            assert_eq!(uniq.len(), cfg.active_mods.len());
+        }
+    }
 }

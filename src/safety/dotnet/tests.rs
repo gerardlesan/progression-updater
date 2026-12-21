@@ -7,6 +7,27 @@
     }
 
     #[test]
+    fn fuzz_random_and_truncated_pe_headers_never_panic() {
+        let mut seed: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for i in 0..400 {
+            let len = (next() % 512) as usize;
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = (next() >> 56) as u8;
+            }
+            if i % 2 == 0 && buf.len() >= 2 {
+                buf[0] = b'M';
+                buf[1] = b'Z';
+            }
+            let _ = inspect_dll_bytes(&buf);
+        }
+    }
+
+    #[test]
     fn cil_scanner_detects_call_token_and_ignores_immediate_integers() {
         let mut targets = HashSet::new();
         targets.insert(0x0000_0042);

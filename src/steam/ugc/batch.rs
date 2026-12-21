@@ -133,39 +133,8 @@ where
     let est = &spec.estimate;
 
     let start = Instant::now();
-    let mut pending_removals: Vec<PendingRemoval> = spec
-        .removals
-        .iter()
-        .map(|(wid, title)| PendingRemoval {
-            workshop_id: *wid,
-            title: title.clone(),
-            weight: est.removal_secs,
-            dispatched_at: None,
-            retried_in_settle: false,
-            phase: RemovalPhase::Queued { ready_at: start, attempts: 0 },
-        })
-        .collect();
-    let mut pending_installs: Vec<PendingInstall> = spec
-        .installs
-        .iter()
-        .map(|(wid, title)| PendingInstall {
-            workshop_id: *wid,
-            title: title.clone(),
-            retried_subscribe: false,
-            phase: InstallPhase::Queued { ready_at: start, attempts: 0 },
-            load: DownloadLoad::new(est, est.bytes_for(*wid, false)),
-        })
-        .collect();
-    let mut pending_updates: Vec<PendingUpdate> = spec
-        .updates
-        .iter()
-        .map(|(wid, title)| PendingUpdate {
-            workshop_id: *wid,
-            title: title.clone(),
-            watch: UpdateWatch::new(start),
-            load: DownloadLoad::new(est, est.bytes_for(*wid, true)),
-        })
-        .collect();
+    let (mut pending_removals, mut pending_installs, mut pending_updates) =
+        init_pending_queues(spec, start);
     let mut scale = BatchScale::new(batch_load(&pending_removals, &pending_installs, &pending_updates, est).0);
     let mut prev_tick = start;
 
@@ -271,73 +240,13 @@ where
         let mut spotlight_dl: Option<(bool, String, u64, u64)> = None;
 
         // 3a. Evaluate settling removals.
-        let mut rem_done: Vec<(usize, Result<()>)> = Vec::new();
-        for (pos, &idx) in poll_rem_indices.iter().enumerate() {
-            let poll = polls.get(pos).copied().unwrap_or_default();
-            let wid = pending_removals[idx].workshop_id;
-            let dispatched_at = pending_removals[idx].dispatched_at.unwrap_or(now);
-            let retried = pending_removals[idx].retried_in_settle;
-            let state = poll.state;
-            let still_subscribed = (state & ITEM_STATE_SUBSCRIBED) != 0;
-
-            let mut requeue = false;
-            if let RemovalPhase::Settling {
-                started_at,
-                unsubscribed_since,
-                rpc_confirmed,
-                fail_if_subscribed,
-            } = &mut pending_removals[idx].phase
-            {
-                if !still_subscribed {
-                    let dir_missing = spec
-                        .workshop_content_dir
-                        .is_none_or(|d| !d.join(wid.to_string()).exists());
-                    let settle_needed = if *rpc_confirmed {
-                        CONFIRMED_UNSUB_SETTLE
-                    } else {
-                        FALLBACK_UNSUB_SETTLE
-                    };
-                    let ready = dir_missing
-                        || now.duration_since(*unsubscribed_since.get_or_insert(now))
-                            >= settle_needed;
-                    if ready {
-                        rem_done.push((idx, Ok(())));
-                        continue;
-                    }
-                } else if let Some(code) = *fail_if_subscribed {
-                    rem_done.push((
-                        idx,
-                        Err(anyhow!(
-                            "Steam UnsubscribeItem failed for Workshop item {wid} (EResult={code}, state=0x{state:x})"
-                        )),
-                    ));
-                    continue;
-                } else {
-                    *unsubscribed_since = None;
-                    if !retried && now.duration_since(*started_at) > Duration::from_secs(4) {
-                        requeue = true;
-                    }
-                }
-
-                if now.duration_since(dispatched_at) > spec.uninstall_timeout {
-                    rem_done.push((
-                        idx,
-                        if !still_subscribed {
-                            Ok(())
-                        } else {
-                            Err(anyhow!(
-                                "timed out waiting for Steam to unsubscribe Workshop item {wid} (state=0x{state:x})"
-                            ))
-                        },
-                    ));
-                    continue;
-                }
-            }
-            if requeue {
-                pending_removals[idx].retried_in_settle = true;
-                pending_removals[idx].phase = RemovalPhase::Queued { ready_at: now, attempts: 1 };
-            }
-        }
+        let rem_done = eval_settling_removals(
+            &mut pending_removals,
+            &poll_rem_indices,
+            &polls,
+            spec,
+            now,
+        );
         for (idx, res) in rem_done.into_iter().rev() {
             let done_item = pending_removals.remove(idx);
             if res.is_ok() {
@@ -352,42 +261,14 @@ where
         // Pre-scan download/update polls so queue-wide progress and active-download
         // state are known before checking any individual item's timeout or retrigger.
         let ins_poll_offset = poll_rem_indices.len();
-        let mut any_download_active = false;
-        let mut any_byte_progress = false;
-        for (pos, &idx) in poll_ins_indices.iter().enumerate() {
-            let poll = polls.get(ins_poll_offset + pos).copied().unwrap_or_default();
-            let active_now = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
-            if active_now {
-                any_download_active = true;
-            }
-            if let InstallPhase::Downloading { last_bytes, was_downloading, .. } =
-                &pending_installs[idx].phase
-            {
-                if active_now && !*was_downloading {
-                    any_byte_progress = true;
-                }
-                if let Some((got, _)) = poll.download
-                    && got > *last_bytes
-                {
-                    any_byte_progress = true;
-                }
-            }
-        }
-        for (pos, u) in pending_updates.iter().enumerate() {
-            let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
-            let active_now = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
-            if active_now {
-                any_download_active = true;
-                if !u.watch.was_downloading {
-                    any_byte_progress = true;
-                }
-            }
-            if let Some((got, _)) = poll.download
-                && got > u.watch.last_bytes
-            {
-                any_byte_progress = true;
-            }
-        }
+        let (any_download_active, any_byte_progress) = prescan_downloads(
+            &pending_installs,
+            &poll_ins_indices,
+            ins_poll_offset,
+            &pending_updates,
+            update_poll_offset,
+            &polls,
+        );
         if any_byte_progress {
             batch_dl_progress_at = now;
         }
@@ -519,16 +400,7 @@ where
             }
         }
         if active_dl_timed_out {
-            // Give queued siblings a fresh timeout window now that the stuck front
-            // item is being dropped.
-            for item in &mut pending_installs {
-                if let InstallPhase::Downloading { last_progress_at, .. } = &mut item.phase {
-                    *last_progress_at = (*last_progress_at).max(batch_dl_progress_at);
-                }
-            }
-            for u in &mut pending_updates {
-                u.watch.last_progress_at = u.watch.last_progress_at.max(batch_dl_progress_at);
-            }
+            bump_sibling_clocks(&mut pending_installs, &mut pending_updates, batch_dl_progress_at);
         }
         if let Some((idx, _)) = retrigger_candidate
             && !ins_done.iter().any(|(done_idx, _)| *done_idx == idx)
@@ -556,82 +428,24 @@ where
         }
 
         // 3c. Evaluate updates.
-        let mut upd_done: Vec<(usize, Result<bool>)> = Vec::new();
-        let mut update_active_timed_out = false;
-        let update_queue_busy = any_download_active || active_dl_timed_out;
-        for (pos, u) in pending_updates.iter_mut().enumerate() {
-            let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
-            let is_actively_downloading = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
-            match u.watch.observe_in_queue(
-                poll.state,
-                poll.download,
-                now,
-                spec.update_timeout,
-                batch_dl_progress_at,
-                update_queue_busy,
-            ) {
-                UpdateVerdict::Waiting { retrigger } => {
-                    if retrigger
-                        && !any_download_active
-                        && retrigger_dls.is_empty()
-                        && now.duration_since(last_retrigger_at) >= retrigger_interval
-                    {
-                        u.watch.mark_retriggered();
-                        last_retrigger_at = now;
-                        retrigger_dls.push(u.workshop_id);
-                    }
-                    u.load.active = is_actively_downloading;
-                    u.load.byte_frac = u.load.byte_frac.max(u.watch.fraction);
-                    let step = if u.watch.saw_busy && u.watch.clean_since.is_some() {
-                        u.load.byte_frac = 1.0;
-                        DL_STEP_UNPACKING
-                    } else if u.watch.saw_busy {
-                        DL_STEP_QUEUED
-                    } else {
-                        DL_STEP_REQUESTED
-                    };
-                    u.load.step_frac = u.load.step_frac.max(step);
-                    if let Some((got, tot)) = poll.download {
-                        if u.load.observe_total(est, tot) != 0.0 {
-                            scale.resized();
-                        }
-                        active_downloads += 1;
-                        if spotlight_dl.is_none() {
-                            spotlight_dl = Some((true, u.title.clone(), got, tot));
-                        }
-                    }
-                }
-                UpdateVerdict::Done(downloaded) => {
-                    if downloaded {
-                        batch_dl_progress_at = now;
-                    }
-                    upd_done.push((pos, Ok(downloaded)));
-                }
-                UpdateVerdict::Stalled => {
-                    if is_actively_downloading {
-                        update_active_timed_out = true;
-                        batch_dl_progress_at = now;
-                    }
-                    upd_done.push((
-                        pos,
-                        Err(anyhow!(
-                            "Steam did not download Workshop item {} (state=0x{:x})",
-                            u.workshop_id,
-                            poll.state
-                        )),
-                    ));
-                }
-            }
-        }
+        let mut update_ctx = UpdateTickCtx {
+            polls: &polls[update_poll_offset..],
+            est,
+            scale: &mut scale,
+            spec,
+            now,
+            any_download_active,
+            queue_busy: any_download_active || active_dl_timed_out,
+            retrigger_interval,
+            batch_dl_progress_at: &mut batch_dl_progress_at,
+            last_retrigger_at: &mut last_retrigger_at,
+            retrigger_dls: &mut retrigger_dls,
+            active_downloads: &mut active_downloads,
+            spotlight_dl: &mut spotlight_dl,
+        };
+        let (upd_done, update_active_timed_out) = eval_updates(&mut pending_updates, &mut update_ctx);
         if update_active_timed_out {
-            for item in &mut pending_installs {
-                if let InstallPhase::Downloading { last_progress_at, .. } = &mut item.phase {
-                    *last_progress_at = (*last_progress_at).max(batch_dl_progress_at);
-                }
-            }
-            for u in &mut pending_updates {
-                u.watch.last_progress_at = u.watch.last_progress_at.max(batch_dl_progress_at);
-            }
+            bump_sibling_clocks(&mut pending_installs, &mut pending_updates, batch_dl_progress_at);
         }
         for (idx, res) in upd_done.into_iter().rev() {
             let done_item = pending_updates.remove(idx);
@@ -674,5 +488,273 @@ where
         }
     }
     stats
+}
+
+fn init_pending_queues(
+    spec: &SyncBatchSpec<'_>,
+    start: Instant,
+) -> (Vec<PendingRemoval>, Vec<PendingInstall>, Vec<PendingUpdate>) {
+    let est = &spec.estimate;
+    let removals = spec
+        .removals
+        .iter()
+        .map(|(wid, title)| PendingRemoval {
+            workshop_id: *wid,
+            title: title.clone(),
+            weight: est.removal_secs,
+            dispatched_at: None,
+            retried_in_settle: false,
+            phase: RemovalPhase::Queued { ready_at: start, attempts: 0 },
+        })
+        .collect();
+    let installs = spec
+        .installs
+        .iter()
+        .map(|(wid, title)| PendingInstall {
+            workshop_id: *wid,
+            title: title.clone(),
+            retried_subscribe: false,
+            phase: InstallPhase::Queued { ready_at: start, attempts: 0 },
+            load: DownloadLoad::new(est, est.bytes_for(*wid, false)),
+        })
+        .collect();
+    let updates = spec
+        .updates
+        .iter()
+        .map(|(wid, title)| PendingUpdate {
+            workshop_id: *wid,
+            title: title.clone(),
+            watch: UpdateWatch::new(start),
+            load: DownloadLoad::new(est, est.bytes_for(*wid, true)),
+        })
+        .collect();
+    (removals, installs, updates)
+}
+
+fn eval_settling_removals(
+    pending_removals: &mut [PendingRemoval],
+    poll_rem_indices: &[usize],
+    polls: &[ItemPoll],
+    spec: &SyncBatchSpec<'_>,
+    now: Instant,
+) -> Vec<(usize, Result<()>)> {
+    let mut rem_done = Vec::new();
+    for (pos, &idx) in poll_rem_indices.iter().enumerate() {
+        let poll = polls.get(pos).copied().unwrap_or_default();
+        let wid = pending_removals[idx].workshop_id;
+        let dispatched_at = pending_removals[idx].dispatched_at.unwrap_or(now);
+        let retried = pending_removals[idx].retried_in_settle;
+        let state = poll.state;
+        let still_subscribed = (state & ITEM_STATE_SUBSCRIBED) != 0;
+
+        let mut requeue = false;
+        if let RemovalPhase::Settling {
+            started_at,
+            unsubscribed_since,
+            rpc_confirmed,
+            fail_if_subscribed,
+        } = &mut pending_removals[idx].phase
+        {
+            if !still_subscribed {
+                let dir_missing = spec
+                    .workshop_content_dir
+                    .is_none_or(|d| !d.join(wid.to_string()).exists());
+                let settle_needed = if *rpc_confirmed {
+                    CONFIRMED_UNSUB_SETTLE
+                } else {
+                    FALLBACK_UNSUB_SETTLE
+                };
+                let ready = dir_missing
+                    || now.duration_since(*unsubscribed_since.get_or_insert(now)) >= settle_needed;
+                if ready {
+                    rem_done.push((idx, Ok(())));
+                    continue;
+                }
+            } else if let Some(code) = *fail_if_subscribed {
+                rem_done.push((
+                    idx,
+                    Err(anyhow!(
+                        "Steam UnsubscribeItem failed for Workshop item {wid} (EResult={code}, state=0x{state:x})"
+                    )),
+                ));
+                continue;
+            } else {
+                *unsubscribed_since = None;
+                if !retried && now.duration_since(*started_at) > Duration::from_secs(4) {
+                    requeue = true;
+                }
+            }
+
+            if now.duration_since(dispatched_at) > spec.uninstall_timeout {
+                rem_done.push((
+                    idx,
+                    if !still_subscribed {
+                        Ok(())
+                    } else {
+                        Err(anyhow!(
+                            "timed out waiting for Steam to unsubscribe Workshop item {wid} (state=0x{state:x})"
+                        ))
+                    },
+                ));
+                continue;
+            }
+        }
+        if requeue {
+            pending_removals[idx].retried_in_settle = true;
+            pending_removals[idx].phase = RemovalPhase::Queued { ready_at: now, attempts: 1 };
+        }
+    }
+    rem_done
+}
+
+fn prescan_downloads(
+    pending_installs: &[PendingInstall],
+    poll_ins_indices: &[usize],
+    ins_poll_offset: usize,
+    pending_updates: &[PendingUpdate],
+    update_poll_offset: usize,
+    polls: &[ItemPoll],
+) -> (bool, bool) {
+    let mut any_download_active = false;
+    let mut any_progress = false;
+    for (pos, &idx) in poll_ins_indices.iter().enumerate() {
+        let poll = polls.get(ins_poll_offset + pos).copied().unwrap_or_default();
+        let active_now = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
+        if active_now {
+            any_download_active = true;
+        }
+        if let InstallPhase::Downloading { last_bytes, was_downloading, .. } =
+            &pending_installs[idx].phase
+        {
+            if active_now && !*was_downloading {
+                any_progress = true;
+            }
+            if let Some((got, _)) = poll.download
+                && got > *last_bytes
+            {
+                any_progress = true;
+            }
+        }
+    }
+    for (pos, u) in pending_updates.iter().enumerate() {
+        let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
+        let active_now = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
+        if active_now {
+            any_download_active = true;
+            if !u.watch.was_downloading {
+                any_progress = true;
+            }
+        }
+        if let Some((got, _)) = poll.download
+            && got > u.watch.last_bytes
+        {
+            any_progress = true;
+        }
+    }
+    (any_download_active, any_progress)
+}
+
+fn bump_sibling_clocks(
+    pending_installs: &mut [PendingInstall],
+    pending_updates: &mut [PendingUpdate],
+    at: Instant,
+) {
+    for item in pending_installs {
+        if let InstallPhase::Downloading { last_progress_at, .. } = &mut item.phase {
+            *last_progress_at = (*last_progress_at).max(at);
+        }
+    }
+    for u in pending_updates {
+        u.watch.last_progress_at = u.watch.last_progress_at.max(at);
+    }
+}
+
+struct UpdateTickCtx<'a> {
+    polls: &'a [ItemPoll],
+    est: &'a BatchEstimate,
+    scale: &'a mut BatchScale,
+    spec: &'a SyncBatchSpec<'a>,
+    now: Instant,
+    any_download_active: bool,
+    queue_busy: bool,
+    retrigger_interval: Duration,
+    batch_dl_progress_at: &'a mut Instant,
+    last_retrigger_at: &'a mut Instant,
+    retrigger_dls: &'a mut Vec<u64>,
+    active_downloads: &'a mut usize,
+    spotlight_dl: &'a mut Option<(bool, String, u64, u64)>,
+}
+
+fn eval_updates(
+    pending_updates: &mut [PendingUpdate],
+    ctx: &mut UpdateTickCtx<'_>,
+) -> (Vec<(usize, Result<bool>)>, bool) {
+    let mut upd_done: Vec<(usize, Result<bool>)> = Vec::new();
+    let mut update_active_timed_out = false;
+    for (pos, u) in pending_updates.iter_mut().enumerate() {
+        let poll = ctx.polls.get(pos).copied().unwrap_or_default();
+        let is_actively_downloading = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
+        match u.watch.observe_in_queue(
+            poll.state,
+            poll.download,
+            ctx.now,
+            ctx.spec.update_timeout,
+            *ctx.batch_dl_progress_at,
+            ctx.queue_busy,
+        ) {
+            UpdateVerdict::Waiting { retrigger } => {
+                if retrigger
+                    && !ctx.any_download_active
+                    && ctx.retrigger_dls.is_empty()
+                    && ctx.now.duration_since(*ctx.last_retrigger_at) >= ctx.retrigger_interval
+                {
+                    u.watch.mark_retriggered();
+                    *ctx.last_retrigger_at = ctx.now;
+                    ctx.retrigger_dls.push(u.workshop_id);
+                }
+                u.load.active = is_actively_downloading;
+                u.load.byte_frac = u.load.byte_frac.max(u.watch.fraction);
+                let step = if u.watch.saw_busy && u.watch.clean_since.is_some() {
+                    u.load.byte_frac = 1.0;
+                    DL_STEP_UNPACKING
+                } else if u.watch.saw_busy {
+                    DL_STEP_QUEUED
+                } else {
+                    DL_STEP_REQUESTED
+                };
+                u.load.step_frac = u.load.step_frac.max(step);
+                if let Some((got, tot)) = poll.download {
+                    if u.load.observe_total(ctx.est, tot) != 0.0 {
+                        ctx.scale.resized();
+                    }
+                    *ctx.active_downloads += 1;
+                    if ctx.spotlight_dl.is_none() {
+                        *ctx.spotlight_dl = Some((true, u.title.clone(), got, tot));
+                    }
+                }
+            }
+            UpdateVerdict::Done(downloaded) => {
+                if downloaded {
+                    *ctx.batch_dl_progress_at = ctx.now;
+                }
+                upd_done.push((pos, Ok(downloaded)));
+            }
+            UpdateVerdict::Stalled => {
+                if is_actively_downloading {
+                    update_active_timed_out = true;
+                    *ctx.batch_dl_progress_at = ctx.now;
+                }
+                upd_done.push((
+                    pos,
+                    Err(anyhow!(
+                        "Steam did not download Workshop item {} (state=0x{:x})",
+                        u.workshop_id,
+                        poll.state
+                    )),
+                ));
+            }
+        }
+    }
+    (upd_done, update_active_timed_out)
 }
 

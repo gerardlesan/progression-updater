@@ -1,5 +1,5 @@
 use crate::app_meta::is_protected_package_id;
-use crate::local_mods::{LocalModIndex, load_last_packages};
+use crate::rimworld::local_mods::{LocalModIndex, load_last_packages};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use quick_xml::Reader;
@@ -370,7 +370,7 @@ impl ModsConfig {
     /// (used for incremental checkpoints inside a sync that already created a backup).
     pub fn save_without_backup(&self, path: &Path) -> Result<()> {
         let xml = self.to_xml();
-        crate::atomic_fs::atomic_write(path, xml.as_bytes(), true)
+        crate::util::atomic_fs::atomic_write(path, xml.as_bytes(), true)
             .with_context(|| format!("failed writing ModsConfig at {}", path.display()))?;
         Ok(())
     }

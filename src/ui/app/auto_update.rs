@@ -5,10 +5,10 @@
 
 use super::workers::WorkerEvent;
 use super::{ApplyState, ProgressionApp};
-use crate::autoload_mod;
-use crate::mod_updates::{self, UpdateOutcome};
-use crate::process_guard::{RuntimeGuardStatus, launch_rimworld, start_steam_silently};
-use crate::progress::Progress;
+use crate::rimworld::autoload_mod;
+use crate::steam::updates::{self as mod_updates, UpdateOutcome};
+use crate::platform::process::{RuntimeGuardStatus, launch_rimworld, start_steam_silently};
+use crate::core::progress::Progress;
 use crate::ui::state::Tone;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -80,7 +80,7 @@ impl AutoUpdate {
         self.steam_ready_at.is_some_and(|t| Instant::now() >= t)
     }
 
-    fn has_fresh_clean_check(&self, paths: &crate::config::ResolvedPaths) -> bool {
+    fn has_fresh_clean_check(&self, paths: &crate::platform::paths::ResolvedPaths) -> bool {
         let Some((at, prev_mtime)) = self.last_clean_check else {
             return false;
         };
@@ -105,7 +105,7 @@ impl AutoUpdate {
 
     pub(crate) fn record_update_outcome(
         &mut self,
-        paths: &crate::config::ResolvedPaths,
+        paths: &crate::platform::paths::ResolvedPaths,
         confirmed_current: impl IntoIterator<Item = (u64, i64)>,
         web_ok: bool,
         had_failures: bool,
@@ -398,7 +398,7 @@ impl ProgressionApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ResolvedPaths;
+    use crate::platform::paths::ResolvedPaths;
 
     fn dummy_paths() -> ResolvedPaths {
         let root = std::env::temp_dir().join("progressionupdt-autoupdate-test");

@@ -1,10 +1,10 @@
 use crate::app_meta::{is_protected_package_id, workshop_url};
-use crate::local_mods::{
+use crate::rimworld::local_mods::{
     LocalModIndex, LocalModInfo, ModDependency, ModSource, read_about_description,
 };
-use crate::mods_config::ModsConfig;
+use crate::rimworld::mods_config::ModsConfig;
 use crate::safety::SafetyReport;
-use crate::state_store::{ChangeKind, HiddenStore, WorkshopItemMeta};
+use crate::core::state_store::{ChangeKind, HiddenStore, WorkshopItemMeta};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

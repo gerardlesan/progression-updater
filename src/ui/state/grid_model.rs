@@ -1,7 +1,7 @@
-use crate::diff::DiffSnapshot;
-use crate::local_mods::ModSource;
+use crate::core::diff::DiffSnapshot;
+use crate::rimworld::local_mods::ModSource;
 use crate::safety::{SafetyReport, SafetyTier};
-use crate::state_store::ChangeKind;
+use crate::core::state_store::ChangeKind;
 use gpui_kit::SharedString;
 use std::cmp::Ordering;
 use std::collections::HashMap;

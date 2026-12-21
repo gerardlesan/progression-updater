@@ -11,7 +11,7 @@ pub use palette::{
 };
 pub use shape::{Round, Shape, Sides, sweep_band, sweep_to};
 
-use crate::state_store::ChangeKind;
+use crate::core::state_store::ChangeKind;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     App, Corners, Div, ParentElement, Pixels, Styled, Svg, div, hsla, linear_color_stop,

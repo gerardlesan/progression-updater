@@ -3,18 +3,18 @@
 //! with zero polling and zero idle CPU.
 
 use super::{ApplyState, PreviewSlot, ProgressionApp, SyncJobKind};
-use crate::diff::ModPreviewData;
-use crate::local_mods::LocalModIndex;
-use crate::mods_config::ModsConfig;
-use crate::process_guard::RuntimeGuardStatus;
+use crate::core::diff::ModPreviewData;
+use crate::rimworld::local_mods::LocalModIndex;
+use crate::rimworld::mods_config::ModsConfig;
+use crate::platform::process::RuntimeGuardStatus;
 use crate::safety::{
     SafetyBatchResult, SaveSelection, ActiveIndex, analyze_removals,
     collect_removal_candidates,
 };
-use crate::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
-use crate::progress::{self, Progress, Step, Tracker};
-use crate::steam_web::SteamWebClient;
-use crate::sync::{
+use crate::core::state_store::{HistoryStore, MetadataCache, WorkshopItemMeta};
+use crate::core::progress::{self, Progress, Step, Tracker};
+use crate::steam::web::SteamWebClient;
+use crate::core::sync::{
     DeleteTarget, SyncActionItem, SyncOutcome, execute_permanent_delete,
     execute_sync,
 };
@@ -97,7 +97,7 @@ pub(crate) enum WorkerEvent {
     },
     ModUpdateFinished {
         trigger: super::auto_update::UpdateTrigger,
-        result: Result<crate::mod_updates::UpdateOutcome, String>,
+        result: Result<crate::steam::updates::UpdateOutcome, String>,
     },
 }
 

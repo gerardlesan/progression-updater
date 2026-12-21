@@ -1,5 +1,5 @@
     use super::*;
-    use crate::mods_config::ModOrderHints;
+    use crate::rimworld::mods_config::ModOrderHints;
     use std::fs;
     use tempfile::tempdir;
 

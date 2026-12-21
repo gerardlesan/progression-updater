@@ -10,8 +10,8 @@
 use super::dotnet::read_assembly_header;
 use super::load_folders::{Gate, gates_hold, resolve_active_load_folders};
 use super::xml_inspect::{Gated, def_family, def_key, inspect_active_folders};
-use crate::local_mods::{LocalModIndex, LocalModInfo};
-use crate::mods_config::ModsConfig;
+use crate::rimworld::local_mods::{LocalModIndex, LocalModInfo};
+use crate::rimworld::mods_config::ModsConfig;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

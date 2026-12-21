@@ -175,7 +175,7 @@ impl Config {
         dirs.ensure_all()?;
         let path = dirs.config_file();
         let json = serde_json::to_string_pretty(self)?;
-        crate::atomic_fs::atomic_write(&path, json.as_bytes(), true)
+        crate::util::atomic_fs::atomic_write(&path, json.as_bytes(), true)
             .with_context(|| format!("failed writing config at {}", path.display()))?;
         Ok(())
     }
@@ -283,7 +283,7 @@ fn steam_root_candidates(home: &Path) -> Vec<PathBuf> {
 #[cfg(windows)]
 fn steam_root_candidates(_home: &Path) -> Vec<PathBuf> {
     // Steam writes its own install path to the registry; `reg` ships with Windows.
-    let registry = crate::process_guard::hidden_command("reg")
+    let registry = crate::platform::process::hidden_command("reg")
         .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
         .output()
         .ok()
@@ -324,7 +324,7 @@ fn find_rimworld_dir(steam_root: &Path) -> PathBuf {
 
 /// The `"path"` values listed under `libraryfolders` entries in `libraryfolders.vdf`.
 fn library_paths(vdf: &str) -> Vec<PathBuf> {
-    let root = crate::vdf::Vdf::parse(vdf);
+    let root = crate::steam::vdf::Vdf::parse(vdf);
     let Some(folders) = root.get("libraryfolders") else {
         return Vec::new();
     };

@@ -1,6 +1,6 @@
-use crate::config::ResolvedPaths;
-use crate::mod_updates::parse_installed_items;
-use crate::mods_config::ModOrderHints;
+use crate::platform::paths::ResolvedPaths;
+use crate::steam::updates::parse_installed_items;
+use crate::rimworld::mods_config::ModOrderHints;
 use crate::util::fs_xml::{find_child_ci, read_dir_sorted, strip_bom, unwind_tag_stack};
 use crate::util::parallel::parallel_map;
 use crate::util::version::{parse_version_key, pick_version_bucket};

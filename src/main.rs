@@ -2,23 +2,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app_meta;
-mod atomic_fs;
-mod autoload_mod;
-mod config;
-mod diff;
-mod local_mods;
-mod mod_updates;
-mod mods_config;
-mod process_guard;
-mod progress;
+mod core;
+mod platform;
+mod rimworld;
 mod safety;
-mod state_store;
-mod steam_ugc;
-mod steam_web;
-mod sync;
+mod steam;
 mod ui;
 mod util;
-mod vdf;
 
 use app_meta::APP_NAME;
 use gpui_kit::*;
@@ -26,20 +16,20 @@ use ui::ProgressionApp;
 use ui::theme::{MetalAssets, apply_theme};
 
 fn run_readonly_check() -> anyhow::Result<()> {
-    let dirs = config::AppDirs::discover()?;
-    let cfg = config::Config::load(&dirs)?;
+    let dirs = platform::paths::AppDirs::discover()?;
+    let cfg = platform::paths::Config::load(&dirs)?;
     let paths = cfg.resolve_paths();
-    let hidden = state_store::HiddenStore::load(&dirs).unwrap_or_default();
-    let mods_cfg = mods_config::ModsConfig::load(&paths.mods_config_path)?;
+    let hidden = core::state_store::HiddenStore::load(&dirs).unwrap_or_default();
+    let mods_cfg = rimworld::mods_config::ModsConfig::load(&paths.mods_config_path)?;
     let target_ver = mods_cfg.major_minor();
-    let local_index = local_mods::LocalModIndex::scan_for_version(&paths, target_ver.as_deref());
-    let guard = process_guard::RuntimeGuardStatus::probe();
+    let local_index = rimworld::local_mods::LocalModIndex::scan_for_version(&paths, target_ver.as_deref());
+    let guard = platform::process::RuntimeGuardStatus::probe();
 
-    let client = steam_web::SteamWebClient::new()?;
+    let client = steam::web::SteamWebClient::new()?;
     let raw_upstream = client.fetch_collections_recursive(&cfg.collection_ids)?;
     let raw_upstream_ids: std::collections::HashSet<u64> = raw_upstream.iter().copied().collect();
     let (live_map, dead_set) = client.fetch_file_details(&raw_upstream)?;
-    let live_arc_map: std::collections::HashMap<u64, std::sync::Arc<state_store::WorkshopItemMeta>> =
+    let live_arc_map: std::collections::HashMap<u64, std::sync::Arc<core::state_store::WorkshopItemMeta>> =
         live_map
             .into_iter()
             .map(|(wid, m)| (wid, std::sync::Arc::new(m)))
@@ -51,7 +41,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
         .count();
     let dead_unreachable = dead_set.len().saturating_sub(unlisted_installed);
 
-    let snap = diff::compute_snapshot(
+    let snap = core::diff::compute_snapshot(
         &upstream_live_ids,
         &raw_upstream_ids,
         dead_unreachable,
@@ -63,7 +53,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
     let missing_active = snap
         .active
         .iter()
-        .filter(|a| a.source == local_mods::ModSource::Missing)
+        .filter(|a| a.source == rimworld::local_mods::ModSource::Missing)
         .count();
 
     println!(
@@ -114,7 +104,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
     } else {
         println!("Removal safety mode: static only");
     }
-    match mod_updates::read_game_build(&paths) {
+    match steam::updates::read_game_build(&paths) {
         Some(build) => println!(
             "RimWorld: build {} on branch `{}`{}",
             build.build_id,
@@ -130,7 +120,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
         "Automatic mod updates: {}",
         if cfg.auto_update_mods { "on" } else { "off" }
     );
-    match mod_updates::check_outdated(&paths, Some(&client), Some(&live_arc_map)) {
+    match steam::updates::check_outdated(&paths, Some(&client), Some(&live_arc_map)) {
         Ok(check) => {
             println!(
                 "Workshop mods: {} installed, {} with a newer version{}",
@@ -150,8 +140,8 @@ fn run_readonly_check() -> anyhow::Result<()> {
     }
     for item in &snap.pending {
         let sym = match item.kind {
-            state_store::ChangeKind::Add => "+",
-            state_store::ChangeKind::Remove => "-",
+            core::state_store::ChangeKind::Add => "+",
+            core::state_store::ChangeKind::Remove => "-",
         };
         if let Some(rep) = safety_batch.reports.get(&item.workshop_id) {
             println!(
@@ -178,14 +168,14 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 
 fn main() {
     // Must run before `tracing` or GPUI spawns threads (POSIX `setenv` data-race safety).
-    steam_ugc::init_steam_app_id_env();
+    steam::ugc::init_steam_app_id_env();
 
-    // The Steamworks helper (see `steam_ugc::run_host`) talks over stdout, so it
+    // The Steamworks helper (see `steam::ugc::run_host`) talks over stdout, so it
     // starts before `tracing`, which logs there.
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some(steam_ugc::HOST_FLAG) {
+    if args.get(1).map(String::as_str) == Some(steam::ugc::HOST_FLAG) {
         let so_path = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
-        std::process::exit(steam_ugc::run_host(&so_path));
+        std::process::exit(steam::ugc::run_host(&so_path));
     }
     tracing_subscriber::fmt()
         .with_env_filter(

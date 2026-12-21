@@ -3,13 +3,13 @@
 
 use super::{Modal, ProgressionApp};
 use crate::app_meta::is_protected_package_id;
-use crate::autoload_mod;
-use crate::local_mods::{ModSource, parse_mod_folder};
-use crate::mods_config::ModsConfig;
-use crate::process_guard::open_url;
+use crate::rimworld::autoload_mod;
+use crate::rimworld::local_mods::{ModSource, parse_mod_folder};
+use crate::rimworld::mods_config::ModsConfig;
+use crate::platform::process::open_url;
 use crate::safety::{SaveSelection, discover_saves};
-use crate::state_store::HiddenEntry;
-use crate::sync::{
+use crate::core::state_store::HiddenEntry;
+use crate::core::sync::{
     DeleteTarget, SyncActionItem, disable_mods_in_config, reenable_mods_in_config,
 };
 use crate::ui::overlays::build_rollback_plan;

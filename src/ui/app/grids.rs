@@ -2,8 +2,8 @@
 //! interactions every grid shares: selection, sorting, hover and pin.
 
 use super::{ContextMenuState, Modal, PreviewSlot, PreviewState, ProgressionApp};
-use crate::diff::{ModPreviewData, compute_snapshot};
-use crate::local_mods::ModDependency;
+use crate::core::diff::{ModPreviewData, compute_snapshot};
+use crate::rimworld::local_mods::ModDependency;
 use crate::ui::overlays::fuzzy_filter_active_mods;
 use crate::ui::state::{Column, GridKind, Tab, build_rows};
 use gpui_kit::*;
@@ -137,7 +137,7 @@ impl ProgressionApp {
         src_idx: usize,
         preview: &mut ModPreviewData,
     ) {
-        use crate::state_store::ChangeKind;
+        use crate::core::state_store::ChangeKind;
         let eligible_wid = match kind {
             GridKind::Delta => self
                 .snapshot
@@ -159,7 +159,7 @@ impl ProgressionApp {
     }
 
     pub(crate) fn find_preview(&self, key: &str) -> Option<ModPreviewData> {
-        use crate::state_store::ChangeKind;
+        use crate::core::state_store::ChangeKind;
         let mut preview = self.snapshot.build_preview_by_key(
             key,
             &self.local_index,
@@ -685,7 +685,7 @@ pub(crate) fn normalize_workshop_url(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::normalize_workshop_url;
-    use crate::diff::ModPreviewData;
+    use crate::core::diff::ModPreviewData;
     use crate::ui::app::PreviewState;
 
     fn sample_preview(key: &str) -> ModPreviewData {

@@ -3,7 +3,7 @@
 //! and Open on Steam Workshop.
 
 use crate::app_meta::workshop_url;
-use crate::process_guard::open_local_folder;
+use crate::platform::process::open_local_folder;
 use crate::ui::app::ProgressionApp;
 use crate::ui::state::{GridKind, Tone};
 use crate::ui::theme::{Round, Shape, flat, icon, metal, palette};

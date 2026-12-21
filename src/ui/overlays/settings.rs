@@ -3,8 +3,8 @@
 use super::{
     PopupBody, PopupFooter, PopupWindow, popup_ghost_button, popup_primary_button,
 };
-use crate::autoload_mod;
-use crate::config::{Config, EmptyDeltaView, ResolvedPaths};
+use crate::rimworld::autoload_mod;
+use crate::platform::paths::{Config, EmptyDeltaView, ResolvedPaths};
 use crate::ui::app::ProgressionApp;
 use crate::ui::theme::{Round, Shape, icon, metal, palette};
 use gpui_kit::component::input::{Input, InputState};
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// `libsteam_api.so` or `steam_api64.dll`, whichever this platform loads.
 fn steam_api_label() -> &'static str {
-    Path::new(crate::config::STEAM_API_REL[0])
+    Path::new(crate::platform::paths::STEAM_API_REL[0])
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Steamworks library")

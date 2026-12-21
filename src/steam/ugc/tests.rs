@@ -1,5 +1,5 @@
     use super::*;
-    use crate::config::Config;
+    use crate::platform::paths::Config;
 
     #[test]
     fn discovers_ugc_symbol_from_installed_rimworld_if_present() {
@@ -1037,7 +1037,7 @@
     /// still for long while the batch runs, and fills when the batch is done.
     #[test]
     fn shown_bar_keeps_moving_through_a_batch() {
-        use crate::progress::Progress;
+        use crate::core::progress::Progress;
         use crate::ui::state::Meter;
 
         let dir = std::env::temp_dir().join(format!("progressionupdt-ugc-meter-{}", uuid::Uuid::new_v4()));
@@ -1271,7 +1271,7 @@
     #[test]
     #[ignore]
     fn simulate_apply_jobs() {
-        use crate::progress::{
+        use crate::core::progress::{
             BATCH, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Timings, Tracker,
         };
         use crate::ui::state::Meter;

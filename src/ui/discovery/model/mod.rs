@@ -17,8 +17,8 @@
 //! row offsets and scroll positions are whole pixels and each row moves as one
 //! unit. Steps move several pixels per frame, never a sub-pixel crawl.
 
-use crate::diff::ActiveModItem;
-use crate::local_mods::{LocalModIndex, ModSource};
+use crate::core::diff::ActiveModItem;
+use crate::rimworld::local_mods::{LocalModIndex, ModSource};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

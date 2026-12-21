@@ -2,7 +2,7 @@
 //! the selection command plus undo and redo on the right.
 
 use crate::safety::SaveSelection;
-use crate::state_store::ChangeKind;
+use crate::core::state_store::ChangeKind;
 use crate::ui::app::{ProgressionApp, Redo, Undo};
 use crate::ui::preview::format_bytes;
 use crate::ui::state::GridKind;

@@ -2,13 +2,13 @@ use super::{
     SyncActionItem, SyncOutcome, build_order_context, record_sync_history,
     shared_removal_package_ids, spawn_scoped_pool, sync_batch_secs,
 };
-use crate::config::{AppDirs, ResolvedPaths};
-use crate::local_mods::{ModSource, parse_mod_folder, parse_mod_folder_for_version};
-use crate::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
-use crate::process_guard::RuntimeGuardStatus;
-use crate::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Tracker};
-use crate::state_store::{ChangeKind, HistoryItem, HistoryStore};
-use crate::steam_ugc::{SteamUgcSession, SyncBatchEvent, SyncBatchSpec};
+use crate::platform::paths::{AppDirs, ResolvedPaths};
+use crate::rimworld::local_mods::{ModSource, parse_mod_folder, parse_mod_folder_for_version};
+use crate::rimworld::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
+use crate::platform::process::RuntimeGuardStatus;
+use crate::core::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Tracker};
+use crate::core::state_store::{ChangeKind, HistoryItem, HistoryStore};
+use crate::steam::ugc::{SteamUgcSession, SyncBatchEvent, SyncBatchSpec};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

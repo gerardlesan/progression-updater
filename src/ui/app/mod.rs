@@ -11,16 +11,16 @@ pub(crate) use keys::{
     OpenEntireList, OpenRecent, Redo, Refresh, SelectAll, ShowDelta, ShowDisabled, ShowHidden, Undo,
 };
 
-use crate::config::{AppDirs, Config, ResolvedPaths};
-use crate::diff::{DiffSnapshot, ModPreviewData};
-use crate::local_mods::LocalModIndex;
-use crate::mods_config::ModsConfig;
-use crate::process_guard::RuntimeGuardStatus;
+use crate::platform::paths::{AppDirs, Config, ResolvedPaths};
+use crate::core::diff::{DiffSnapshot, ModPreviewData};
+use crate::rimworld::local_mods::LocalModIndex;
+use crate::rimworld::mods_config::ModsConfig;
+use crate::platform::process::RuntimeGuardStatus;
 use crate::safety::{SafetyReport, SaveFileInfo, ActiveIndex};
-use crate::state_store::{HiddenStore, HistoryStore, MetadataCache};
-use crate::steam_web::SteamWebClient;
-use crate::progress::Progress;
-use crate::sync::DeleteTarget;
+use crate::core::state_store::{HiddenStore, HistoryStore, MetadataCache};
+use crate::steam::web::SteamWebClient;
+use crate::core::progress::Progress;
+use crate::core::sync::DeleteTarget;
 use crate::ui::discovery::{CarouselThumbJob, DiscoveryCarousel, spawn_carousel_thumb_pool};
 use crate::ui::overlays::SettingsForm;
 use crate::ui::preview::{
@@ -483,7 +483,7 @@ impl ProgressionApp {
     }
 
     pub(crate) fn autoload_mod_installed(&self) -> bool {
-        crate::autoload_mod::is_installed(&self.paths, self.mods_config.as_ref())
+        crate::rimworld::autoload_mod::is_installed(&self.paths, self.mods_config.as_ref())
     }
 
     /// True when the Delta tab is active, refresh has finished, and 0 changes are pending.

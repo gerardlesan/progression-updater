@@ -7,7 +7,7 @@
 //! banner uses a copy fitted inside `768×432`, so hovering mods never uploads
 //! full-size textures on the UI thread.
 
-use crate::atomic_fs::{atomic_write_with, sweep_orphaned_tmps};
+use crate::util::atomic_fs::{atomic_write_with, sweep_orphaned_tmps};
 use crate::ui::app::WorkerEvent;
 use async_channel::Sender;
 use gpui_kit::*;

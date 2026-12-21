@@ -6,10 +6,10 @@
 //! (`Config/ProgressionUpdaterAutoload.txt`) beside `ModsConfig.xml`; the helper
 //! mod reads and deletes it on startup and queues `PreLoadUtility.CheckVersionAndLoad`.
 
-use crate::atomic_fs::atomic_write;
-use crate::config::{AppDirs, ResolvedPaths};
-use crate::local_mods::LocalModIndex;
-use crate::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
+use crate::util::atomic_fs::atomic_write;
+use crate::platform::paths::{AppDirs, ResolvedPaths};
+use crate::rimworld::local_mods::LocalModIndex;
+use crate::rimworld::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ const AUTOLOAD_DLL_NAME: &str = "ProgressionUpdaterAutoload.dll";
 const AUTOLOAD_TRIGGER_FILE: &str = "ProgressionUpdaterAutoload.txt";
 
 const AUTOLOAD_DLL_BYTES: &[u8] =
-    include_bytes!("../assets/autoload-mod/ProgressionUpdaterAutoload.dll");
+    include_bytes!("../../assets/autoload-mod/ProgressionUpdaterAutoload.dll");
 
 const ABOUT_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <ModMetaData>

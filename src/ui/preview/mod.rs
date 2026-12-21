@@ -7,7 +7,7 @@ mod pane;
 pub use bbcode::{BbBlock, parse_bbcode};
 pub(crate) use pane::PreviewPane;
 
-use crate::diff::ModPreviewData;
+use crate::core::diff::ModPreviewData;
 use crate::safety::{EvidenceTone, SafetyReport};
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::grid::render_safety_indicator;

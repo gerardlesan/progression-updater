@@ -3,7 +3,7 @@
 //! go, slowing as it nears the end of it), never passes the work under way and
 //! never goes back. Only a finished job takes it to 100%.
 
-use crate::progress::Progress;
+use crate::core::progress::Progress;
 use std::time::Instant;
 
 /// Seconds per e-fold while closing on the target.

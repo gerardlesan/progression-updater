@@ -1,7 +1,7 @@
 use crate::app_meta::RIMWORLD_APP_ID;
-use crate::local_mods::find_about_xml;
-use crate::process_guard::{hidden_command, own_exe};
-use crate::progress::{BatchEstimate, BatchStats, Step};
+use crate::rimworld::local_mods::find_about_xml;
+use crate::platform::process::{hidden_command, own_exe};
+use crate::core::progress::{BatchEstimate, BatchStats, Step};
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::{Library, Symbol};
 use std::collections::HashMap;

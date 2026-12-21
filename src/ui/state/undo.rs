@@ -1,4 +1,4 @@
-use crate::state_store::HiddenEntry;
+use crate::core::state_store::HiddenEntry;
 
 /// A reversible change the user made from the grids.
 #[derive(Debug, Clone)]

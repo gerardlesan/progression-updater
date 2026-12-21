@@ -3,7 +3,7 @@
 //! the row has just arrived.
 
 use super::{CHECK_COLUMN_WIDTH, DraggedRows, ROW_HEIGHT, cell};
-use crate::local_mods::ModSource;
+use crate::rimworld::local_mods::ModSource;
 use crate::safety::{EvidenceTone, SafetyReport, SafetyTier};
 use crate::ui::app::ProgressionApp;
 use crate::ui::preview::{format_bytes, format_date};

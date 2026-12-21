@@ -14,12 +14,12 @@
 //! the selected branch is a beta rather than stable.
 
 use crate::app_meta::RIMWORLD_APP_ID;
-use crate::config::{AppDirs, ResolvedPaths};
-use crate::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH};
-use crate::state_store::WorkshopItemMeta;
-use crate::steam_ugc::SteamUgcSession;
-use crate::steam_web::SteamWebClient;
-use crate::vdf::Vdf;
+use crate::platform::paths::{AppDirs, ResolvedPaths};
+use crate::core::progress::{self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH};
+use crate::core::state_store::WorkshopItemMeta;
+use crate::steam::ugc::SteamUgcSession;
+use crate::steam::web::SteamWebClient;
+use crate::steam::vdf::Vdf;
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use std::collections::HashMap;
@@ -246,7 +246,7 @@ pub fn check_outdated_filtered(
                 .filter(|t| !t.trim().is_empty())
                 .or_else(|| {
                     let dir = paths.workshop_content_dir.join(wid.to_string());
-                    crate::local_mods::parse_mod_folder(&dir, crate::local_mods::ModSource::Workshop, Some(wid))
+                    crate::rimworld::local_mods::parse_mod_folder(&dir, crate::rimworld::local_mods::ModSource::Workshop, Some(wid))
                         .map(|info| info.name)
                 })
                 .unwrap_or_else(|| wid.to_string());
@@ -322,7 +322,7 @@ pub fn update_mods(
 
     let n = check.outdated.len();
     let wids: Vec<u64> = check.outdated.iter().map(|(w, _)| *w).collect();
-    let sizes = cached.map(|c| crate::sync::known_sizes(c, wids.iter().copied())).unwrap_or_default();
+    let sizes = cached.map(|c| crate::core::sync::known_sizes(c, wids.iter().copied())).unwrap_or_default();
     let estimate = BatchEstimate::from_timings(&timings, sizes);
     tracker.set_secs(BATCH, estimate.batch_secs(0, &[], &wids));
     tracker.enter(

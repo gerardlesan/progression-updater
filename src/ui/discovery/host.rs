@@ -108,7 +108,7 @@ impl ProgressionApp {
 
     pub(crate) fn is_discovery_active(&self) -> bool {
         self.is_confirmed_empty_delta()
-            && self.config.empty_delta_view == crate::config::EmptyDeltaView::Discovery
+            && self.config.empty_delta_view == crate::platform::paths::EmptyDeltaView::Discovery
             && self.discovery_has_pool
     }
 

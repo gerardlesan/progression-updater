@@ -1,5 +1,5 @@
 use crate::app_meta::APP_VERSION;
-use crate::state_store::WorkshopItemMeta;
+use crate::core::state_store::WorkshopItemMeta;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use reqwest::blocking::Client;
@@ -198,7 +198,7 @@ impl SteamWebClient {
             bail!("thumbnail stream exceeded 10 MiB limit");
         }
 
-        crate::atomic_fs::atomic_write(dest, &bytes, false)
+        crate::util::atomic_fs::atomic_write(dest, &bytes, false)
             .with_context(|| format!("failed saving thumbnail to {}", dest.display()))?;
         Ok(())
     }

@@ -1,4 +1,4 @@
-use crate::diff::ActiveModItem;
+use crate::core::diff::ActiveModItem;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 
@@ -52,7 +52,7 @@ pub fn fuzzy_filter_active_mods(active: &[ActiveModItem], query: &str) -> Vec<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_mods::ModSource;
+    use crate::rimworld::local_mods::ModSource;
 
     fn dummy_active(idx: usize, title: &str, pkg: &str, author: &str, wid: Option<u64>) -> ActiveModItem {
         ActiveModItem {

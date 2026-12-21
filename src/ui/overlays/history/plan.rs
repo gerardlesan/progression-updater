@@ -1,5 +1,5 @@
-use crate::state_store::{BlockKind, ChangeKind, HistoryStore};
-use crate::sync::SyncActionItem;
+use crate::core::state_store::{BlockKind, ChangeKind, HistoryStore};
+use crate::core::sync::SyncActionItem;
 use std::collections::HashSet;
 
 /// Builds the inverse `SyncActionItem` list for a selected set of `(block_id, workshop_id)` keys.
@@ -42,7 +42,7 @@ pub fn build_rollback_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state_store::HistoryItem;
+    use crate::core::state_store::HistoryItem;
 
     #[test]
     fn builds_inverse_rollback_actions_skipping_already_rolled_back() {

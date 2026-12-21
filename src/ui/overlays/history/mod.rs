@@ -7,7 +7,7 @@ mod plan;
 pub use plan::build_rollback_plan;
 
 use super::{PopupBody, PopupFooter, PopupWindow, popup_primary_button};
-use crate::state_store::{BlockKind, ChangeKind, UpdateBlock};
+use crate::core::state_store::{BlockKind, ChangeKind, UpdateBlock};
 use crate::ui::app::ProgressionApp;
 use crate::ui::theme::{Round, Shape, Sides, change_glow, change_icon, icon, metal, palette};
 use crate::ui::widgets::{CheckState, check_box};

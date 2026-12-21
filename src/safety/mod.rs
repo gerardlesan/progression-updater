@@ -27,9 +27,9 @@ pub mod xml_inspect;
 pub use save_scan::{SaveFileInfo, discover_saves};
 pub use active::ActiveIndex;
 
-use crate::local_mods::{LocalModIndex, LocalModInfo, read_about_description};
-use crate::mods_config::ModsConfig;
-use crate::state_store::WorkshopItemMeta;
+use crate::rimworld::local_mods::{LocalModIndex, LocalModInfo, read_about_description};
+use crate::rimworld::mods_config::ModsConfig;
+use crate::core::state_store::WorkshopItemMeta;
 use author_intent::{AuthorRemovalNote, detect_author_removal_note};
 use active::Leaving;
 use dotnet::{DllInspection, inspect_dll};
@@ -425,7 +425,7 @@ fn duplicate_report(
 /// - All Pending Removals in Delta
 /// - All Hidden Removals that are still active in `ModsConfig.xml`
 pub fn collect_removal_candidates(
-    snapshot: &crate::diff::DiffSnapshot,
+    snapshot: &crate::core::diff::DiffSnapshot,
     mods_config: &ModsConfig,
     local_index: &LocalModIndex,
     metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
@@ -435,7 +435,7 @@ pub fn collect_removal_candidates(
     let mut seen_wids = HashSet::new();
 
     for p in &snapshot.pending {
-        if p.kind != crate::state_store::ChangeKind::Remove {
+        if p.kind != crate::core::state_store::ChangeKind::Remove {
             continue;
         }
         if !seen_wids.insert(p.workshop_id) {
@@ -447,7 +447,7 @@ pub fn collect_removal_candidates(
     }
 
     for h in &snapshot.hidden {
-        if h.kind != crate::state_store::ChangeKind::Remove {
+        if h.kind != crate::core::state_store::ChangeKind::Remove {
             continue;
         }
         let Some(local) = local_index.by_workshop_id.get(&h.workshop_id) else {
@@ -590,7 +590,7 @@ fn active_fingerprint(mods_config: &ModsConfig, local_index: &LocalModIndex) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_mods::{ModDependency, ModSource};
+    use crate::rimworld::local_mods::{ModDependency, ModSource};
     use std::fs;
     use tempfile::tempdir;
 
@@ -1064,7 +1064,7 @@ mod tests {
     #[ignore = "Manual audit: PU_AUDIT_OUT=<file> cargo test --release audit_all_active -- --ignored"]
     fn audit_all_active_mods() {
         use std::fmt::Write as _;
-        let cfg = crate::config::Config::default();
+        let cfg = crate::platform::paths::Config::default();
         let paths = cfg.resolve_paths();
         let mods_cfg = ModsConfig::load(&paths.mods_config_path).unwrap();
         let target_ver = mods_cfg.major_minor();

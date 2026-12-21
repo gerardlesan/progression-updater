@@ -6,7 +6,7 @@ mod fuzzy;
 pub use fuzzy::fuzzy_filter_active_mods;
 
 use super::{PopupBody, PopupWindow};
-use crate::local_mods::ModSource;
+use crate::rimworld::local_mods::ModSource;
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::state::GridKind;
 use crate::ui::theme::{icon, metal, palette};

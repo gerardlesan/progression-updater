@@ -388,14 +388,14 @@ impl ProgressionApp {
             let timings = progress::timings(&dirs);
             let mut tracker = Tracker::new(
                 &timings,
-                &crate::sync::sync_stages(piggyback.is_some()),
+                &crate::core::sync::sync_stages(piggyback.is_some()),
                 move |p| {
                     let _ = tx_progress.send_blocking(WorkerEvent::SyncProgress(p));
                 },
             );
-            let item_sizes = crate::sync::known_sizes(&cached_meta, items.iter().map(|i| i.workshop_id));
+            let item_sizes = crate::core::sync::known_sizes(&cached_meta, items.iter().map(|i| i.workshop_id));
             let estimate = progress::BatchEstimate::from_timings(&timings, item_sizes);
-            tracker.set_secs(progress::BATCH, crate::sync::sync_batch_secs(&estimate, &items, &[]));
+            tracker.set_secs(progress::BATCH, crate::core::sync::sync_batch_secs(&estimate, &items, &[]));
             let mut extra_updates = Vec::new();
             let mut update_web_times = HashMap::new();
             let mut update_web_ok = false;
@@ -403,7 +403,7 @@ impl ProgressionApp {
             if let Some((trigger, skip_current)) = piggyback {
                 piggyback_trigger = Some(trigger);
                 tracker.enter(progress::UPDATE_CHECK, "Checking Workshop mods for updates…");
-                if let Ok(check) = crate::mod_updates::check_outdated_filtered(
+                if let Ok(check) = crate::steam::updates::check_outdated_filtered(
                     &paths,
                     client.as_ref(),
                     Some(&cached_meta),
@@ -415,7 +415,7 @@ impl ProgressionApp {
                 }
             }
             let mut estimate = estimate;
-            estimate.sizes.extend(crate::sync::known_sizes(
+            estimate.sizes.extend(crate::core::sync::known_sizes(
                 &cached_meta,
                 extra_updates.iter().map(|(w, _)| *w),
             ));

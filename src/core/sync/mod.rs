@@ -1,9 +1,9 @@
-use crate::config::{AppDirs, ResolvedPaths};
-use crate::local_mods::LocalModIndex;
-use crate::mods_config::{LoadOrderContext, ModsConfig};
-use crate::process_guard::RuntimeGuardStatus;
-use crate::progress::{BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, UPDATE_CHECK};
-use crate::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore, WorkshopItemMeta};
+use crate::platform::paths::{AppDirs, ResolvedPaths};
+use crate::rimworld::local_mods::LocalModIndex;
+use crate::rimworld::mods_config::{LoadOrderContext, ModsConfig};
+use crate::platform::process::RuntimeGuardStatus;
+use crate::core::progress::{BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, UPDATE_CHECK};
+use crate::core::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore, WorkshopItemMeta};
 use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -208,7 +208,7 @@ pub fn disable_mods_in_config(
 pub fn reenable_mods_in_config(
     paths: &ResolvedPaths,
     dirs: &AppDirs,
-    hints: &[crate::mods_config::ModOrderHints],
+    hints: &[crate::rimworld::mods_config::ModOrderHints],
     local_index: &LocalModIndex,
 ) -> Result<()> {
     let guard = RuntimeGuardStatus::probe();

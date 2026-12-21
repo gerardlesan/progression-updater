@@ -8,8 +8,8 @@
 //! ceiling. Stage durations are learned: after each successful job a moving
 //! average per stage goes into one small `timings.json`.
 
-use crate::atomic_fs::atomic_write;
-use crate::config::AppDirs;
+use crate::util::atomic_fs::atomic_write;
+use crate::platform::paths::AppDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;

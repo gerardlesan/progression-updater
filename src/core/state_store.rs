@@ -1,5 +1,5 @@
-use crate::atomic_fs::{atomic_write, atomic_write_with, sweep_orphaned_tmps};
-use crate::config::AppDirs;
+use crate::util::atomic_fs::{atomic_write, atomic_write_with, sweep_orphaned_tmps};
+use crate::platform::paths::AppDirs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use flate2::Compression;

@@ -8,8 +8,9 @@ All notable user-facing changes to Progression Updater are documented here.
 - Multi-mod Steam updates no longer falsely mark rate-limited queued mods as already current (and suppress them for the session) before Steam gets a chance to retrigger them, and an active download timing out no longer cascades to siblings earlier in the batch.
 - Corrupt `hidden.json`, `history.json`, or metadata cache files are now quarantined to `*.corrupt-<timestamp>` instead of being silently overwritten, and filesystem read errors stop sync/delete instead of wiping history.
 - Preview banners load ahead of background carousel thumbnails, refresh cleanly after disk cache pruning, keep removal safety reports when jumping via a dependency pill, and no longer stutter on synchronous disk checks.
-- Right-clicking an unselected row now targets that row consistently for both utility and bulk actions, and the **Settings** empty-delta dropdown stays anchored to its button regardless of layout changes.
-- Installing or removing the built-in autoload helper mod keeps the Disabled list in sync immediately without needing a full refresh, and two distinct mods sharing a display name no longer hide each other's dependency warnings.
+- Right-clicking an unselected row now replaces the selection with that row instead of adding to the previous selection, and the **Settings** empty-delta dropdown stays anchored to its button regardless of layout changes.
+- Installing or removing the built-in autoload helper mod keeps the Disabled list in sync immediately without needing a full refresh, two distinct mods sharing a display name no longer hide each other's dependency warnings, and mods whose `ModsConfig.xml` entry uses a `_steam` suffix variant now match their installed `About.xml` and dependency checks cleanly.
+- Removal safety reports now surface exact filenames for unreadable `.dll` assemblies and non-UTF-8 `LoadFolders.xml` / `Defs/` / `Patches/` XML files consistently across both save-scanned and static-only modes, and XML comments inside `ModsConfig.xml` or `About.xml` tags no longer split mod IDs or names.
 
 ## 1.12 - 2026-12-20
 

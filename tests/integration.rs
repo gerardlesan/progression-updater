@@ -2,10 +2,14 @@
 
 use progressionupdt::core::diff::compute_snapshot;
 use progressionupdt::core::state_store::{HiddenStore, HistoryStore};
+use progressionupdt::core::sync::SyncOutcome;
 use progressionupdt::model::ids::{PackageId, WorkshopId};
+use progressionupdt::model::meta::WorkshopItemMeta;
 use progressionupdt::platform::paths::AppDirs;
 use progressionupdt::rimworld::local_mods::{LocalModIndex, LocalModInfo, ModDependency, ModSource};
 use progressionupdt::rimworld::mods_config::ModsConfig;
+use progressionupdt::steam::updates::UpdateOutcome;
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,4 +175,145 @@ fn workshop_id_rejects_zero_in_json() {
     assert!(serde_json::from_str::<WorkshopId>("0").is_err());
     let wid: WorkshopId = serde_json::from_str("2009463077").unwrap();
     assert_eq!(wid.get(), 2009463077);
+}
+
+#[test]
+fn steam_suffix_variant_resolves_local_mod_and_reverse_deps() {
+    let xml = r#"<ModsConfigData>
+  <version>1.6.4400</version>
+  <activeMods>
+    <li>ludeon.rimworld</li>
+    <li>Author.Lib_Steam</li>
+    <li>author.consumer</li>
+  </activeMods>
+</ModsConfigData>"#;
+    let cfg = ModsConfig::parse_xml(xml).unwrap();
+    let mut index = LocalModIndex::default();
+    index.insert(make_mod("author.lib", "Core Lib", ModSource::Workshop, Some(101), &[]));
+    index.insert(make_mod(
+        "author.consumer",
+        "Consumer Mod",
+        ModSource::Workshop,
+        Some(202),
+        &["author.lib"],
+    ));
+
+    let upstream: HashSet<u64> = [202].into_iter().collect();
+    let snap = compute_snapshot(
+        &upstream,
+        &upstream,
+        0,
+        &cfg,
+        &index,
+        &HiddenStore::default(),
+        &HashMap::new(),
+    );
+
+    let lib_active = snap
+        .active
+        .iter()
+        .find(|a| a.package_id == "author.lib_steam")
+        .expect("lib active row");
+    assert_eq!(
+        lib_active.source,
+        ModSource::Workshop,
+        "_steam variant in ModsConfig must resolve installed About.xml instead of ModSource::Missing"
+    );
+    assert_eq!(lib_active.workshop_id, Some(101));
+
+    let lib_remove = snap
+        .pending
+        .iter()
+        .find(|p| p.workshop_id == 101)
+        .expect("lib pending removal");
+    assert!(
+        lib_remove
+            .warnings
+            .iter()
+            .any(|w| w.contains("Consumer Mod")),
+        "reverse deps must match across _steam suffix variants: {:?}",
+        lib_remove.warnings
+    );
+}
+
+#[test]
+fn property_diff_keeps_disk_metadata_separate_from_remote_web_metadata() {
+    let mut seed: u64 = 0x4242_1337_9999_0001;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    let cfg = ModsConfig::parse_xml(
+        "<ModsConfigData><version>1.6</version><activeMods><li>ludeon.rimworld</li><li>author.test</li></activeMods></ModsConfigData>",
+    )
+    .unwrap();
+    for _ in 0..50 {
+        let disk_size = 1024 + (next() % 1_000_000);
+        let disk_ts = 1_600_000_000i64 + (next() % 100_000) as i64;
+        let remote_size = disk_size + 50_000;
+        let remote_ts = disk_ts + 86_400;
+
+        let mut local = make_mod("author.test", "Test", ModSource::Workshop, Some(777), &[]);
+        local.disk_size = Some(disk_size);
+        local.disk_time_updated = Some(disk_ts);
+        let mut index = LocalModIndex::default();
+        index.insert(local);
+
+        let mut meta_map = HashMap::new();
+        meta_map.insert(
+            777,
+            Arc::new(WorkshopItemMeta {
+                workshop_id: 777,
+                title: "Test".into(),
+                description: String::new(),
+                creator_steam_id: None,
+                creator_name: None,
+                file_size: remote_size,
+                time_created: 0,
+                time_updated: remote_ts,
+                subscriptions: 10,
+                preview_url: None,
+                tags: vec![],
+                content_manifest: None,
+                fetched_at: Utc::now(),
+            }),
+        );
+        let upstream: HashSet<u64> = [777].into_iter().collect();
+        let snap = compute_snapshot(
+            &upstream,
+            &upstream,
+            0,
+            &cfg,
+            &index,
+            &HiddenStore::default(),
+            &meta_map,
+        );
+        let row = snap.active.iter().find(|a| a.package_id == "author.test").unwrap();
+        assert_eq!(row.disk_size, Some(disk_size));
+        assert_eq!(row.disk_time_updated, Some(disk_ts));
+        assert_eq!(row.time_updated, Some(remote_ts));
+    }
+}
+
+#[test]
+fn sync_outcome_embeds_unified_update_outcome() {
+    let outcome = SyncOutcome {
+        mod_updates: UpdateOutcome {
+            updated: vec![(1, "A".into()), (2, "B".into())],
+            already_current: vec![(3, 1_700_000_000)],
+            failed: vec![],
+            web_ok: true,
+            opened_steamworks: true,
+        },
+        ..SyncOutcome::default()
+    };
+    assert!(outcome.mod_updates.opened_steamworks);
+    assert_eq!(
+        outcome.mod_updates.summary().as_deref(),
+        Some("Updated 2 mods to the newest version")
+    );
+    assert_eq!(
+        outcome.mod_updates.summary_clause().as_deref(),
+        Some("and updated 2 mods")
+    );
 }

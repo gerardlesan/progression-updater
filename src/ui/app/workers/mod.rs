@@ -73,8 +73,6 @@ pub(crate) enum WorkerEvent {
         job: SyncJobKind,
         result: Result<SyncOutcome, String>,
         piggyback_trigger: Option<super::auto_update::UpdateTrigger>,
-        update_web_ok: bool,
-        update_web_times: HashMap<u64, i64>,
     },
     SafetyComplete {
         generation: u64,
@@ -298,7 +296,9 @@ impl ProgressionApp {
                 }
             },
             WorkerEvent::BannerThumbsPruned => {
-                self.banner_thumbs.borrow_mut().clear();
+                self.banner_thumbs
+                    .borrow_mut()
+                    .retain(|_, v| matches!(v, crate::ui::preview::BannerThumb::Pending));
             }
             WorkerEvent::SyncProgress(progress) => {
                 // A late report from a job already finished must not revive its bar.
@@ -310,23 +310,20 @@ impl ProgressionApp {
                 job,
                 result,
                 piggyback_trigger,
-                update_web_ok,
-                update_web_times,
             } => {
                 self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
                 if let Some(trigger) = piggyback_trigger {
                     match &result {
                         Ok(outcome) => {
-                            let had_failures = !outcome.failed_updates.is_empty();
+                            let upd = &outcome.mod_updates;
+                            let had_failures = !upd.failed.is_empty();
                             self.auto_update.record_update_outcome(
                                 &self.paths,
-                                outcome.already_current_updates.iter().filter_map(|wid| {
-                                    update_web_times.get(wid).map(|&ts| (*wid, ts))
-                                }),
-                                update_web_ok,
+                                upd.already_current.iter().copied(),
+                                upd.web_ok,
                                 had_failures,
                             );
-                            if !update_web_ok || had_failures {
+                            if !upd.web_ok || had_failures {
                                 self.auto_update.restore_pending(trigger);
                             }
                         }

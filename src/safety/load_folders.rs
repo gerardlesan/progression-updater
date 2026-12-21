@@ -3,11 +3,12 @@
 //! `LoadFolders.xml` (`IfModActive`, `IfModActiveAll`, `IfModNotActive`) and
 //! RimWorld's default fallback layout (`Common/`, `<version>/`, root).
 
+use crate::model::ids::PackageSet;
+pub(crate) use crate::util::fs::find_child_ci;
+use crate::util::version::{parse_version_key, pick_version_bucket};
+use crate::util::xml::{strip_bom, unwind_tag_stack};
 use quick_xml::Reader;
 use quick_xml::events::Event;
-pub(crate) use crate::util::fs::find_child_ci;
-use crate::util::xml::{strip_bom, unwind_tag_stack};
-use crate::util::version::{parse_version_key, pick_version_bucket};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,13 +34,16 @@ pub fn gates_hold(gates: &[Gate], gone: impl Fn(&str) -> bool) -> bool {
 
 /// The active spelling of `pkg` (lowercased), honouring RimWorld's `_steam`
 /// suffix matching, or `None` when it is not active.
-pub(crate) fn active_spelling(pkg: &str, active_packages: &HashSet<String>) -> Option<String> {
-    crate::model::ids::active_spelling(pkg, active_packages).map(str::to_string)
+pub(crate) fn active_spelling(pkg: &str, active_packages: &PackageSet) -> Option<String> {
+    active_packages.active_spelling(pkg).map(str::to_string)
 }
 
 /// The gate for "any of `pkgs` active", or `None` when none is.
-pub(crate) fn any_of_gate(pkgs: &[String], active_packages: &HashSet<String>) -> Option<Gate> {
-    let active: Vec<String> = pkgs.iter().filter_map(|p| active_spelling(p, active_packages)).collect();
+pub(crate) fn any_of_gate(pkgs: &[String], active_packages: &PackageSet) -> Option<Gate> {
+    let active: Vec<String> = pkgs
+        .iter()
+        .filter_map(|p| active_spelling(p, active_packages))
+        .collect();
     (!active.is_empty()).then(|| Gate::from(active))
 }
 
@@ -52,34 +56,61 @@ struct FolderRule {
 }
 
 /// Returns the ordered list of existing content directories RimWorld loads for
-/// `mod_dir` under `target_version` (e.g. `Some("1.6")`) and `active_packages`
-/// (lowercased package IDs), each with the conditions it loads under.
+/// `mod_dir` under `target_version` (e.g. `Some("1.6")`) and `active_packages`,
+/// plus the filename of `LoadFolders.xml` if it existed on disk but could not
+/// be read as UTF-8.
+pub fn resolve_active_load_folders_checked(
+    mod_dir: &Path,
+    target_version: Option<&str>,
+    active_packages: &PackageSet,
+) -> (Vec<LoadFolder>, Option<String>) {
+    let mut unreadable_lf = None;
+    if let Some(lf_path) = find_child_ci(mod_dir, "loadfolders.xml")
+        && lf_path.is_file()
+    {
+        match fs::read_to_string(&lf_path) {
+            Ok(raw) => {
+                let resolved =
+                    parse_load_folders_xml(&raw, mod_dir, target_version, active_packages);
+                if !resolved.is_empty() {
+                    return (resolved, None);
+                }
+            }
+            Err(_) => {
+                unreadable_lf = Some(
+                    lf_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "LoadFolders.xml".to_string()),
+                );
+            }
+        }
+    }
+    let fallback = default_load_folders(mod_dir, target_version)
+        .into_iter()
+        .map(|path| LoadFolder {
+            path,
+            gates: Vec::new(),
+        })
+        .collect();
+    (fallback, unreadable_lf)
+}
+
+/// Returns the ordered list of existing content directories RimWorld loads for
+/// `mod_dir` under `target_version` (e.g. `Some("1.6")`) and `active_packages`.
 pub fn resolve_active_load_folders(
     mod_dir: &Path,
     target_version: Option<&str>,
-    active_packages: &HashSet<String>,
+    active_packages: &PackageSet,
 ) -> Vec<LoadFolder> {
-    if let Some(lf_path) = find_child_ci(mod_dir, "loadfolders.xml")
-        && lf_path.is_file()
-        && let Ok(raw) = fs::read_to_string(&lf_path)
-    {
-        let resolved =
-            parse_load_folders_xml(&raw, mod_dir, target_version, active_packages);
-        if !resolved.is_empty() {
-            return resolved;
-        }
-    }
-    default_load_folders(mod_dir, target_version)
-        .into_iter()
-        .map(|path| LoadFolder { path, gates: Vec::new() })
-        .collect()
+    resolve_active_load_folders_checked(mod_dir, target_version, active_packages).0
 }
 
 fn parse_load_folders_xml(
     raw: &str,
     mod_dir: &Path,
     target_version: Option<&str>,
-    active_packages: &HashSet<String>,
+    active_packages: &PackageSet,
 ) -> Vec<LoadFolder> {
     let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
@@ -162,7 +193,7 @@ fn parse_load_folders_xml(
 
 /// The positive conditions of a matched rule (`IfModNotActive` was already
 /// decided against the active set).
-fn rule_gates(rule: &FolderRule, active_packages: &HashSet<String>) -> Vec<Gate> {
+fn rule_gates(rule: &FolderRule, active_packages: &PackageSet) -> Vec<Gate> {
     let any = (!rule.if_mod_active.is_empty())
         .then(|| any_of_gate(&rule.if_mod_active, active_packages))
         .flatten();
@@ -214,12 +245,12 @@ fn extract_rule_attrs(e: &quick_xml::events::BytesStart<'_>) -> FolderRule {
     rule
 }
 
-fn rule_matches(rule: &FolderRule, active_packages: &HashSet<String>) -> bool {
+fn rule_matches(rule: &FolderRule, active_packages: &PackageSet) -> bool {
     if !rule.if_mod_active.is_empty()
         && !rule
             .if_mod_active
             .iter()
-            .any(|p| pkg_is_active(p, active_packages))
+            .any(|p| active_packages.contains_str(p))
     {
         return false;
     }
@@ -227,7 +258,7 @@ fn rule_matches(rule: &FolderRule, active_packages: &HashSet<String>) -> bool {
         && !rule
             .if_mod_active_all
             .iter()
-            .all(|p| pkg_is_active(p, active_packages))
+            .all(|p| active_packages.contains_str(p))
     {
         return false;
     }
@@ -235,15 +266,11 @@ fn rule_matches(rule: &FolderRule, active_packages: &HashSet<String>) -> bool {
         && rule
             .if_mod_not_active
             .iter()
-            .any(|p| pkg_is_active(p, active_packages))
+            .any(|p| active_packages.contains_str(p))
     {
         return false;
     }
     true
-}
-
-pub(crate) fn pkg_is_active(pkg: &str, active_packages: &HashSet<String>) -> bool {
-    crate::model::ids::set_contains_package(active_packages, pkg)
 }
 
 fn resolve_rel_path(mod_dir: &Path, raw: &str) -> PathBuf {
@@ -358,9 +385,9 @@ mod tests {
         )
         .unwrap();
 
-        let active: HashSet<String> = ["ludeon.rimworld", "ludeon.rimworld.biotech"]
+        let active: PackageSet = ["ludeon.rimworld", "ludeon.rimworld.biotech"]
             .into_iter()
-            .map(String::from)
+            .map(crate::model::ids::PackageId::new)
             .collect();
 
         let resolved = resolve_active_load_folders(root, Some("1.6"), &active);
@@ -388,13 +415,27 @@ mod tests {
         fs::create_dir_all(root.join("1.4")).unwrap();
         fs::create_dir_all(root.join("1.6")).unwrap();
 
-        let folders: Vec<PathBuf> = resolve_active_load_folders(root, Some("1.6"), &HashSet::new())
-            .into_iter()
-            .map(|f| f.path)
-            .collect();
+        let folders: Vec<PathBuf> =
+            resolve_active_load_folders(root, Some("1.6"), &PackageSet::new())
+                .into_iter()
+                .map(|f| f.path)
+                .collect();
         assert!(folders.contains(&root.join("Common")));
         assert!(folders.contains(&root.join("1.6")));
         assert!(folders.contains(&root.to_path_buf()));
         assert!(!folders.contains(&root.join("1.4")));
+    }
+
+    #[test]
+    fn non_utf8_load_folders_xml_reports_unreadable_and_falls_back() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("Common")).unwrap();
+        fs::write(root.join("LoadFolders.xml"), [0xff, 0xfe, b'<', b'x']).unwrap();
+
+        let (folders, unreadable) =
+            resolve_active_load_folders_checked(root, Some("1.6"), &PackageSet::new());
+        assert_eq!(unreadable.as_deref(), Some("LoadFolders.xml"));
+        assert!(folders.iter().any(|f| f.path == root.join("Common")));
     }
 }

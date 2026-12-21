@@ -3,14 +3,14 @@
 
 mod bbcode;
 mod pane;
+mod safety;
 
 pub use bbcode::{BbBlock, parse_bbcode};
 pub(crate) use pane::PreviewPane;
+pub(crate) use safety::{render_safety_evidence_list, safety_scope_label};
 
 use crate::core::diff::ModPreviewData;
-use crate::safety::{EvidenceTone, SafetyReport};
 use crate::ui::app::{PreviewSlot, ProgressionApp};
-use crate::ui::grid::render_safety_indicator;
 use crate::ui::theme::{Round, Shape, Sides, change_icon, flat, icon, metal, palette};
 use crate::ui::widgets::{LruImageCache, icon_button};
 use chrono::{DateTime, Utc};
@@ -18,6 +18,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use safety::render_safety_card;
 use std::time::Duration;
 
 const MAX_CACHED_BANNERS: usize = 8;
@@ -356,7 +357,7 @@ impl ProgressionApp {
         };
         let mut map = self.banner_thumbs.borrow_mut();
         if map.len() > MAX_BANNER_MAP_ENTRIES {
-            map.clear();
+            map.retain(|_, v| matches!(v, BannerThumb::Pending));
         }
         match map.get(src) {
             Some(BannerThumb::Ready(path)) => BannerImage::Ready(path.clone()),
@@ -439,79 +440,6 @@ fn render_banner(
     }
 }
 
-fn render_safety_card(report: Option<&SafetyReport>) -> Option<impl IntoElement> {
-    let report = report?;
-    let p = palette();
-    let scope_text = match &report.checked_save {
-        Some(name) => format!("Checked against {name}"),
-        None => "Static analysis only".to_string(),
-    };
-    Some(
-        v_flex()
-            .gap_2()
-            .p_3()
-            .round(Round::BUTTON)
-            .border_1()
-            .border_color(p.border)
-            .bg(p.surface_raised)
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(section_title(icon::SHIELD, "Removal safety"))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(p.text_subtle)
-                                    .child(scope_text),
-                            ),
-                    )
-                    .child(render_safety_indicator(report.tier)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(relative(1.4))
-                    .text_color(p.text)
-                    .child(report.why.clone()),
-            )
-            .child(
-                v_flex().gap_1().children(report.evidence.iter().map(move |item| {
-                    let (dot_color, text_color) = match item.tone {
-                        EvidenceTone::Good => (p.safety_safe, p.text_muted),
-                        EvidenceTone::Note => (p.text_subtle, p.text_muted),
-                        EvidenceTone::Warn => (p.safety_risky, p.text),
-                        EvidenceTone::Danger => (p.safety_unsafe, p.text),
-                    };
-                    h_flex()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .mt(px(5.))
-                                .size(px(4.))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .line_height(relative(1.4))
-                                .text_color(text_color)
-                                .child(item.text.clone()),
-                        )
-                })),
-            ),
-    )
-}
-
 fn render_warnings(data: &ModPreviewData) -> Option<impl IntoElement> {
     if data.warnings.is_empty() {
         return None;
@@ -562,7 +490,7 @@ fn render_properties(data: &ModPreviewData) -> impl IntoElement {
         props.push((icon::ID, "Workshop ID", wid.to_string()));
     }
     if let Some(pkg) = &data.package_id {
-        props.push((icon::WORKSHOP, "Package", pkg.clone()));
+        props.push((icon::WORKSHOP, "Package", pkg.to_string()));
     }
     if !data.tags.is_empty() {
         let tags: Vec<&str> = data.tags.iter().take(6).map(String::as_str).collect();

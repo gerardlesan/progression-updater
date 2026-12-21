@@ -1,7 +1,9 @@
+use super::Selection;
 use crate::core::diff::DiffSnapshot;
+use crate::core::state_store::ChangeKind;
+use crate::model::ids::PackageId;
 use crate::rimworld::local_mods::ModSource;
 use crate::safety::{SafetyReport, SafetyTier};
-use crate::core::state_store::ChangeKind;
 use gpui_kit::SharedString;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -248,7 +250,13 @@ pub struct GridRow {
     /// Core and DLC rows in the Entire List cannot be disabled.
     pub locked: bool,
     pub workshop_id: Option<u64>,
-    pub package_id: Option<String>,
+    pub package_id: Option<PackageId>,
+}
+
+/// Canonical rule deciding whether a row/preview receives a removal safety score:
+/// Delta removals, or Hidden removals that are still active in `ModsConfig.xml`.
+pub fn is_removal_safety_eligible(kind: ChangeKind, is_active: bool) -> bool {
+    kind == ChangeKind::Remove && is_active
 }
 
 /// Rows of one grid plus the visible order (sorted, and filtered for the Entire List).
@@ -270,6 +278,22 @@ impl GridData {
 
     pub fn visible_row(&self, pos: usize) -> Option<&GridRow> {
         self.order.get(pos).and_then(|&i| self.rows.get(i))
+    }
+
+    pub fn visible_rows(&self) -> impl Iterator<Item = &GridRow> {
+        self.order.iter().filter_map(|&i| self.rows.get(i))
+    }
+
+    pub fn selected_visible_rows<'a>(
+        &'a self,
+        selection: &'a Selection,
+    ) -> impl Iterator<Item = &'a GridRow> {
+        self.visible_rows()
+            .filter(move |r| selection.contains(r.key.as_ref()))
+    }
+
+    pub fn has_any_rows(&self) -> bool {
+        !self.rows.is_empty()
     }
 
     pub fn visible_keys(&self) -> Vec<&str> {
@@ -366,7 +390,7 @@ pub fn build_rows(
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let eligible = p.kind == ChangeKind::Remove;
+                let eligible = is_removal_safety_eligible(p.kind, true);
                 let safety = eligible
                     .then(|| safety_reports.get(&p.workshop_id).map(|r| r.tier))
                     .flatten();
@@ -399,7 +423,7 @@ pub fn build_rows(
             .enumerate()
             .map(|(i, h)| {
                 // Only still-active hidden removals receive a removal safety score.
-                let eligible = h.kind == ChangeKind::Remove && h.is_active;
+                let eligible = is_removal_safety_eligible(h.kind, h.is_active);
                 let safety = eligible
                     .then(|| safety_reports.get(&h.workshop_id).map(|r| r.tier))
                     .flatten();
@@ -431,7 +455,7 @@ pub fn build_rows(
             .iter()
             .enumerate()
             .map(|(i, d)| GridRow {
-                key: SharedString::from(d.package_id.clone()),
+                key: SharedString::from(d.package_id.as_str().to_string()),
                 preview_key: SharedString::from(d.preview_key.clone()),
                 src_idx: i,
                 title: SharedString::from(d.title.clone()),
@@ -457,7 +481,7 @@ pub fn build_rows(
             .iter()
             .enumerate()
             .map(|(i, a)| GridRow {
-                key: SharedString::from(a.package_id.clone()),
+                key: SharedString::from(a.package_id.as_str().to_string()),
                 preview_key: SharedString::from(a.preview_key.clone()),
                 src_idx: i,
                 title: SharedString::from(a.title.clone()),

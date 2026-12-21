@@ -4,9 +4,11 @@
 
 use super::{CHECK_COLUMN_WIDTH, DraggedRows, ROW_HEIGHT, cell};
 use crate::rimworld::local_mods::ModSource;
-use crate::safety::{EvidenceTone, SafetyReport, SafetyTier};
+use crate::safety::{SafetyReport, SafetyTier};
 use crate::ui::app::ProgressionApp;
-use crate::ui::preview::{format_bytes, format_date};
+use crate::ui::preview::{
+    format_bytes, format_date, render_safety_evidence_list, safety_scope_label,
+};
 use crate::ui::state::{Column, GridKind, GridRow};
 use crate::ui::theme::{change_glow, change_icon, flat, icon, metal, metallic_red_fill, palette};
 use crate::ui::widgets::{CheckState, check_box};
@@ -342,10 +344,6 @@ fn render_safety_tooltip(
     let report = std::sync::Arc::clone(report);
     Tooltip::element(move |_, _| {
         let p = palette();
-        let scope = match &report.checked_save {
-            Some(name) => format!("Checked against {name}"),
-            None => "Static analysis only".to_string(),
-        };
         v_flex()
             .w(px(330.))
             .gap_2()
@@ -360,7 +358,7 @@ fn render_safety_tooltip(
                         div()
                             .text_size(px(10.))
                             .text_color(p.text_subtle)
-                            .child(scope),
+                            .child(safety_scope_label(&report)),
                     ),
             )
             .child(
@@ -372,36 +370,8 @@ fn render_safety_tooltip(
                     .child(report.why.clone()),
             )
             .when(!report.evidence.is_empty(), |el| {
-                el.child(div().h(px(1.)).bg(p.border_subtle)).child(
-                    v_flex().gap_1().children(report.evidence.iter().map(move |item| {
-                        let (dot_color, text_color) = match item.tone {
-                            EvidenceTone::Good => (p.safety_safe, p.text_muted),
-                            EvidenceTone::Note => (p.text_subtle, p.text_muted),
-                            EvidenceTone::Warn => (p.safety_risky, p.text),
-                            EvidenceTone::Danger => (p.safety_unsafe, p.text),
-                        };
-                        h_flex()
-                            .items_start()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .mt(px(5.))
-                                    .size(px(4.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(dot_color),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .line_height(relative(1.35))
-                                    .text_color(text_color)
-                                    .child(item.text.clone()),
-                            )
-                    })),
-                )
+                el.child(div().h(px(1.)).bg(p.border_subtle))
+                    .child(render_safety_evidence_list(&report.evidence, 1.35))
             })
     })
     .build(window, cx)

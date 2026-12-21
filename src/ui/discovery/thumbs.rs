@@ -69,8 +69,16 @@ impl ThumbQueue {
         }
         let (lock, cv) = &*self.inner;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        match job.target {
-            ThumbTarget::Banner(_) => q.banners.push_back(job),
+        match &job.target {
+            ThumbTarget::Banner(src) => {
+                if q.banners
+                    .iter()
+                    .any(|j| matches!(&j.target, ThumbTarget::Banner(existing) if existing == src))
+                {
+                    return true;
+                }
+                q.banners.push_back(job);
+            }
             ThumbTarget::Carousel(_) => {
                 if q.carousel.len() >= MAX_QUEUED_CAROUSEL_JOBS {
                     return false;

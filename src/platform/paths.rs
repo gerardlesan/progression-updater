@@ -350,20 +350,18 @@ pub struct ResolvedPaths {
 }
 
 impl ResolvedPaths {
-    pub fn appworkshop_acf_path(&self) -> PathBuf {
+    pub fn appworkshop_acf_path(&self) -> Option<PathBuf> {
         self.workshop_content_dir
             .parent()
             .and_then(Path::parent)
             .map(|w| w.join(format!("appworkshop_{RIMWORLD_APP_ID}.acf")))
-            .unwrap_or_default()
     }
 
-    pub fn appmanifest_path(&self) -> PathBuf {
+    pub fn appmanifest_path(&self) -> Option<PathBuf> {
         self.rimworld_dir
             .parent()
             .and_then(Path::parent)
             .map(|steamapps| steamapps.join(format!("appmanifest_{RIMWORLD_APP_ID}.acf")))
-            .unwrap_or_default()
     }
 }
 

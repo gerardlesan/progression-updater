@@ -53,6 +53,8 @@ pub struct ClassifiedType {
 
 #[derive(Debug, Clone, Default)]
 pub struct DllInspection {
+    /// File name of the inspected `.dll` (e.g. `"MyMod.dll"`), when read from disk.
+    pub file_name: Option<String>,
     pub assembly_name: Option<String>,
     pub referenced_assemblies: Vec<String>,
     /// `MapComponent` / `GameComponent` / `WorldComponent` subclasses.
@@ -169,13 +171,19 @@ pub fn read_assembly_header(path: &Path) -> Option<AssemblyHeaderInfo> {
 
 /// Full Layer 2 static analysis of a candidate mod's `.dll` file.
 pub fn inspect_dll(path: &Path) -> DllInspection {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
     let Ok(data) = fs::read(path) else {
         return DllInspection {
+            file_name,
             unreadable: true,
             ..Default::default()
         };
     };
-    inspect_dll_bytes(&data)
+    let mut out = inspect_dll_bytes(&data);
+    out.file_name = file_name;
+    out
 }
 
 pub fn inspect_dll_bytes(data: &[u8]) -> DllInspection {

@@ -29,8 +29,10 @@ pub fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Recursively walks `dir`, invoking `on_file` for every file matching `ext_lower`.
+/// Recursively walks `dir`, invoking `on_file` in sorted path order for every
+/// file matching `ext_lower`.
 pub fn collect_files_by_ext(dir: &Path, ext_lower: &str, on_file: &mut impl FnMut(PathBuf)) {
+    let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let Ok(rd) = fs::read_dir(&cur) else {
@@ -44,9 +46,13 @@ pub fn collect_files_by_ext(dir: &Path, ext_lower: &str, on_file: &mut impl FnMu
                 .extension()
                 .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(ext_lower))
             {
-                on_file(path);
+                found.push(path);
             }
         }
+    }
+    found.sort();
+    for path in found {
+        on_file(path);
     }
 }
 

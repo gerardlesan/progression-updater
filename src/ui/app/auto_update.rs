@@ -257,20 +257,20 @@ impl ProgressionApp {
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let result = mod_updates::update_mods(
-                &paths,
-                &dirs,
-                client.as_ref(),
-                Some(&cached_meta),
-                &skip_current,
-                label,
+                mod_updates::UpdateModsRequest {
+                    paths: &paths,
+                    dirs: &dirs,
+                    client: client.as_ref(),
+                    cached: Some(&cached_meta),
+                    skip_current: &skip_current,
+                    first_label: label,
+                },
                 move |p| {
                     let _ = progress_tx.send_blocking(WorkerEvent::SyncProgress(p));
                 },
             )
             .map_err(|e| format!("{e:#}"));
-            let opened_steamworks = result.as_ref().map_or(true, |o| {
-                !o.updated.is_empty() || !o.already_current.is_empty() || !o.failed.is_empty()
-            });
+            let opened_steamworks = result.as_ref().map_or(true, |o| o.opened_steamworks);
             if matches!(trigger, UpdateTrigger::Launch(_)) && opened_steamworks {
                 thread::sleep(HELPER_EXIT_GRACE);
             }

@@ -1,17 +1,21 @@
+use crate::core::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
+use crate::model::ids::{PackageId, PackageSet};
+pub use crate::model::meta::known_sizes;
+use crate::model::progress::{
+    BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, UPDATE_CHECK,
+};
 use crate::platform::paths::{AppDirs, ResolvedPaths};
+use crate::platform::process::RuntimeGuardStatus;
 use crate::rimworld::local_mods::LocalModIndex;
 use crate::rimworld::mods_config::{LoadOrderContext, ModsConfig};
-use crate::platform::process::RuntimeGuardStatus;
-pub use crate::model::meta::known_sizes;
-use crate::model::progress::{BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, UPDATE_CHECK};
-use crate::core::state_store::{BlockKind, ChangeKind, HistoryItem, HistoryStore};
+use crate::steam::updates::UpdateOutcome;
 use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 
 mod apply;
 mod delete;
-pub use apply::execute_sync;
+pub use apply::{SyncRequest, execute_sync};
 pub use delete::execute_permanent_delete;
 
 const DELETE_POOL_THREADS: usize = 4;
@@ -30,7 +34,7 @@ pub struct SyncActionItem {
 
 #[derive(Debug, Clone)]
 pub struct DeleteTarget {
-    pub package_id: String,
+    pub package_id: PackageId,
     pub title: String,
     pub workshop_id: Option<u64>,
     pub folder_path: std::path::PathBuf,
@@ -62,12 +66,9 @@ pub struct SyncOutcome {
     pub succeeded: Vec<HistoryItem>,
     pub failed: HashMap<u64, String>,
     pub backup_path: Option<String>,
-    /// Outdated Workshop mods updated inside the same Steamworks session (when
-    /// an automatic update piggybacked on Apply).
-    pub updated_mods: Vec<(u64, String)>,
-    /// Workshop IDs that Steam reported as already current during a piggybacked update.
-    pub already_current_updates: Vec<u64>,
-    pub failed_updates: Vec<(u64, String, String)>,
+    /// Outcome of outdated Workshop mods updated inside the same Steamworks
+    /// session (when an automatic update piggybacked on Apply).
+    pub mod_updates: UpdateOutcome,
 }
 
 /// Spawns up to `DELETE_POOL_THREADS` scoped workers pulling tasks from one channel.
@@ -131,10 +132,10 @@ pub(super) fn build_order_context(
 pub(super) fn shared_removal_package_ids(
     index: &LocalModIndex,
     items: &[SyncActionItem],
-    removal_pkg_ids: &HashMap<u64, String>,
-) -> HashSet<String> {
+    removal_pkg_ids: &HashMap<u64, PackageId>,
+) -> PackageSet {
     if removal_pkg_ids.is_empty() {
-        return HashSet::new();
+        return PackageSet::new();
     }
     let removing: HashSet<u64> = items
         .iter()
@@ -158,7 +159,7 @@ pub(super) fn record_sync_history(
     is_rollback: bool,
     run_block_id: &str,
     item: &SyncActionItem,
-    package_id: Option<String>,
+    package_id: Option<PackageId>,
     action: ChangeKind,
 ) -> (HistoryItem, bool) {
     let hist_item = HistoryItem {

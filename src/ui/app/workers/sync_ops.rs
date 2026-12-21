@@ -6,7 +6,7 @@ use super::{
 use crate::core::diff::collect_removal_candidates;
 use crate::core::state_store::{MetadataCache, WorkshopItemMeta};
 use crate::core::sync::{
-    DeleteTarget, SyncActionItem, SyncOutcome, execute_permanent_delete, execute_sync,
+    DeleteTarget, SyncActionItem, SyncOutcome, SyncRequest, execute_permanent_delete, execute_sync,
 };
 use crate::model::progress::{self, Progress, Step, Tracker};
 use crate::platform::paths::{AppDirs, ResolvedPaths};
@@ -158,25 +158,16 @@ impl ProgressionApp {
                         SyncJobKind::Delete => "Deleted from disk".into(),
                         _ => {
                             let noun = if n == 1 { "change" } else { "changes" };
-                            let upd = outcome.updated_mods.len();
-                            let upd_fail = outcome.failed_updates.len();
-                            match (upd, upd_fail) {
-                                (0, 0) => format!("{verb} {n} {noun}"),
-                                (u, 0) => {
-                                    let unoun = if u == 1 { "mod" } else { "mods" };
-                                    format!("{verb} {n} {noun} and updated {u} {unoun}")
+                            match outcome.mod_updates.summary_clause() {
+                                None => format!("{verb} {n} {noun}"),
+                                Some(clause) if clause.starts_with("updated ") => {
+                                    format!("{verb} {n} {noun}, {clause}")
                                 }
-                                (0, f) => {
-                                    let fnoun = if f == 1 { "mod" } else { "mods" };
-                                    format!("{verb} {n} {noun} ({f} {fnoun} failed to update)")
-                                }
-                                (u, f) => {
-                                    format!("{verb} {n} {noun}, updated {u} ({f} failed to update)")
-                                }
+                                Some(clause) => format!("{verb} {n} {noun} {clause}"),
                             }
                         }
                     };
-                    let tone = if outcome.failed_updates.is_empty() {
+                    let tone = if outcome.mod_updates.failed.is_empty() {
                         Tone::Success
                     } else {
                         Tone::Error
@@ -353,15 +344,20 @@ impl ProgressionApp {
             if let Some((trigger, skip_current)) = piggyback {
                 piggyback_trigger = Some(trigger);
                 tracker.enter(progress::UPDATE_CHECK, "Checking Workshop mods for updates…");
-                if let Ok(check) = crate::steam::updates::check_outdated_filtered(
+                match crate::steam::updates::check_outdated_filtered(
                     &paths,
                     client.as_ref(),
                     Some(&cached_meta),
                     &skip_current,
                 ) {
-                    extra_updates = check.outdated;
-                    update_web_times = check.web_times;
-                    update_web_ok = check.web_error.is_none();
+                    Ok(check) => {
+                        extra_updates = check.outdated;
+                        update_web_times = check.web_times;
+                        update_web_ok = check.web_error.is_none();
+                    }
+                    Err(e) => {
+                        tracing::warn!("Piggybacked Workshop update check failed: {e:#}");
+                    }
                 }
             }
             let mut estimate = estimate;
@@ -370,20 +366,22 @@ impl ProgressionApp {
                 extra_updates.iter().map(|(w, _)| *w),
             ));
             let res = execute_sync(
-                &paths,
-                &dirs,
-                &items,
-                &extra_updates,
-                is_rollback,
-                estimate,
+                SyncRequest {
+                    paths: &paths,
+                    dirs: &dirs,
+                    items: &items,
+                    extra_updates: &extra_updates,
+                    update_web_times: &update_web_times,
+                    update_web_ok,
+                    is_rollback,
+                    estimate,
+                },
                 &mut tracker,
             );
             let _ = tx.send_blocking(WorkerEvent::SyncFinished {
                 job,
                 result: res.map_err(|e| format!("{e:#}")),
                 piggyback_trigger,
-                update_web_ok,
-                update_web_times,
             });
         });
         cx.notify();
@@ -408,8 +406,6 @@ impl ProgressionApp {
                 job: SyncJobKind::Delete,
                 result: res.map_err(|e| format!("{e:#}")),
                 piggyback_trigger: None,
-                update_web_ok: false,
-                update_web_times: HashMap::new(),
             });
         });
         cx.notify();

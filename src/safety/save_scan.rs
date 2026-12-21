@@ -11,6 +11,7 @@
 //! the world keep them in compressed grids of def short hashes ([`Grid`]).
 //! Those grids are decoded too, so their use is evidence like any other.
 
+use crate::model::ids::{PackageId, PackageSet};
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -151,8 +152,8 @@ fn decode_grid(text: &[u8]) -> Option<HashMap<u16, usize>> {
 #[derive(Debug, Clone, Default)]
 pub struct SaveScanOutput {
     pub save_name: String,
-    /// Lowercased `packageId`s listed in the save's `<meta><modIds>`.
-    pub meta_mod_ids: HashSet<String>,
+    /// Normalized `packageId`s listed in the save's `<meta><modIds>`.
+    pub meta_mod_ids: PackageSet,
     /// `defName` references inside `<game>` (`<x>Name</x>` and `defName="Name"`).
     pub def_hits: HashMap<String, HitCounts>,
     /// `Class="Name"` attributes inside `<game>`.
@@ -452,8 +453,8 @@ fn skip_past(haystack: &[u8], from: usize, terminator: &[u8]) -> usize {
     find_subslice(&haystack[from..], terminator).map_or(haystack.len(), |p| from + p + terminator.len())
 }
 
-fn extract_meta_mod_ids(meta: &[u8]) -> HashSet<String> {
-    let mut ids = HashSet::new();
+fn extract_meta_mod_ids(meta: &[u8]) -> PackageSet {
+    let mut ids = PackageSet::new();
     let Some(start) = find_subslice(meta, b"<modIds>") else {
         return ids;
     };
@@ -465,11 +466,10 @@ fn extract_meta_mod_ids(meta: &[u8]) -> HashSet<String> {
         let val_start = pos + li_open + 4;
         if let Some(li_close) = find_subslice(&slice[val_start..], b"</li>") {
             let raw = &slice[val_start..val_start + li_close];
-            if let Ok(s) = std::str::from_utf8(raw) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    ids.insert(trimmed.to_ascii_lowercase());
-                }
+            if let Ok(s) = std::str::from_utf8(raw)
+                && let Some(id) = PackageId::try_new(s)
+            {
+                ids.insert(id);
             }
             pos = val_start + li_close + 5;
         } else {
@@ -521,7 +521,7 @@ mod tests {
             &names(&["Skunk", "Meat_Skunk", "HaulingUrgent", "UnusedDef"]),
             &names(&["AllowTool.Settings.WorldSettings", "NoSuch.Class"]),
         );
-        assert!(out.meta_mod_ids.contains("mlie.skunks"));
+        assert!(out.meta_mod_ids.contains_str("mlie.skunks"));
         assert_eq!(out.def_hits.get("Skunk").copied(), counts(1, 0, 0));
         assert_eq!(out.def_hits.get("Meat_Skunk").copied(), counts(2, 0, 0));
         assert_eq!(out.def_hits.get("HaulingUrgent").copied(), counts(1, 0, 0));

@@ -3,7 +3,7 @@ pub use preview::ModPreviewData;
 
 use crate::app_meta::is_protected_package_id;
 use crate::core::state_store::{ChangeKind, HiddenStore, WorkshopItemMeta};
-use crate::model::ids::PackageId;
+use crate::model::ids::{PackageId, PackageSet};
 use crate::rimworld::local_mods::{LocalModIndex, LocalModInfo, ModSource};
 use crate::rimworld::mods_config::ModsConfig;
 use crate::safety::RemovalCandidate;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct PendingChange {
     pub workshop_id: u64,
-    pub package_id: Option<String>,
+    pub package_id: Option<PackageId>,
     pub preview_key: String,
     pub title: String,
     pub author: String,
@@ -26,7 +26,7 @@ pub struct PendingChange {
 #[derive(Debug, Clone)]
 pub struct HiddenDisplayItem {
     pub workshop_id: u64,
-    pub package_id: Option<String>,
+    pub package_id: Option<PackageId>,
     pub preview_key: String,
     pub title: String,
     pub author: String,
@@ -39,21 +39,24 @@ pub struct HiddenDisplayItem {
 
 #[derive(Debug, Clone)]
 pub struct DisabledModItem {
-    pub package_id: String,
+    pub package_id: PackageId,
     pub preview_key: String,
     pub title: String,
     pub author: String,
     pub source: ModSource,
     pub workshop_id: Option<u64>,
     pub in_upstream_pack: bool,
+    /// Display timestamp (remote Workshop update time if cached, else on-disk timestamp).
     pub time_updated: Option<i64>,
+    pub disk_size: Option<u64>,
+    pub disk_time_updated: Option<i64>,
     pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveModItem {
     pub load_order_index: usize,
-    pub package_id: String,
+    pub package_id: PackageId,
     pub preview_key: String,
     pub title: String,
     pub author: String,
@@ -61,7 +64,10 @@ pub struct ActiveModItem {
     pub workshop_id: Option<u64>,
     pub can_disable: bool,
     pub in_upstream_pack: bool,
+    /// Display timestamp (remote Workshop update time if cached, else on-disk timestamp).
     pub time_updated: Option<i64>,
+    pub disk_size: Option<u64>,
+    pub disk_time_updated: Option<i64>,
     pub warnings: Vec<String>,
 }
 
@@ -200,9 +206,11 @@ struct SnapshotCtx<'a> {
     local_index: &'a LocalModIndex,
     hidden_store: &'a HiddenStore,
     metadata: &'a HashMap<u64, Arc<WorkshopItemMeta>>,
-    active_pkg_set: HashSet<&'a str>,
+    active_pkg_set: PackageSet,
 }
 
+/// Keyed by canonical `_steam`-stripped package ID so `author.mod` and `author.mod_steam`
+/// match consistently when checking reverse dependencies.
 type ReverseDeps<'a> = HashMap<&'a str, Vec<(&'a PackageId, &'a str)>>;
 
 fn build_reverse_deps<'a>(
@@ -211,10 +219,10 @@ fn build_reverse_deps<'a>(
 ) -> ReverseDeps<'a> {
     let mut reverse_deps: ReverseDeps<'a> = HashMap::new();
     for pkg in &mods_config.active_mods {
-        if let Some(info) = local_index.by_package_id.get(pkg) {
+        if let Some(info) = local_index.get_by_package(pkg) {
             for dep in &info.dependencies {
                 reverse_deps
-                    .entry(dep.package_id.as_str())
+                    .entry(dep.package_id.base_without_steam())
                     .or_default()
                     .push((&info.package_id, info.name.as_str()));
             }
@@ -257,7 +265,7 @@ fn build_pending_changes(ctx: &SnapshotCtx<'_>, reverse_deps: &ReverseDeps<'_>) 
 
     for (wid, local_arc) in &ctx.local_index.by_workshop_id {
         let local_info = local_arc.as_ref();
-        if !ctx.active_pkg_set.contains(local_info.package_id.as_str())
+        if !ctx.active_pkg_set.contains(&local_info.package_id)
             || ctx.raw_upstream_ids.contains(wid)
             || ctx.upstream_live_ids.contains(wid)
         {
@@ -276,7 +284,7 @@ fn build_pending_changes(ctx: &SnapshotCtx<'_>, reverse_deps: &ReverseDeps<'_>) 
         let preview_key = make_preview_key(Some(*wid), Some(&local_info.package_id), &title);
         pending_removes.push(PendingChange {
             workshop_id: *wid,
-            package_id: Some(local_info.package_id.as_str().to_string()),
+            package_id: Some(local_info.package_id.clone()),
             preview_key,
             title,
             author: resolve_author(Some(local_info), meta),
@@ -309,10 +317,10 @@ fn removal_warnings(
         warnings.push(format!(
             "Duplicate of {name} (same package ID): removing this copy keeps {name} enabled"
         ));
-    } else if let Some(dependents) = reverse_deps.get(local_info.package_id.as_str()) {
+    } else if let Some(dependents) = reverse_deps.get(local_info.package_id.base_without_steam()) {
         let staying_dependents: Vec<&str> = dependents
             .iter()
-            .filter(|(dep_pkg, _)| *dep_pkg != &local_info.package_id)
+            .filter(|(dep_pkg, _)| !dep_pkg.matches_steam_variant(&local_info.package_id))
             .map(|(_, dep_name)| *dep_name)
             .collect();
         if !staying_dependents.is_empty() {
@@ -342,9 +350,10 @@ fn build_hidden_items(ctx: &SnapshotCtx<'_>, hidden_in_delta: &HashSet<u64>) -> 
                 .or_else(|| local_info.map(|l| l.name.clone()))
                 .unwrap_or_else(|| entry.title.clone());
             let still_in_delta = hidden_in_delta.contains(&entry.workshop_id);
-            let pkg = local_info.map(|l| l.package_id.as_str().to_string());
-            let is_active = pkg.as_deref().is_some_and(|p| ctx.active_pkg_set.contains(p));
-            let preview_key = make_preview_key(Some(entry.workshop_id), pkg.as_deref(), &title);
+            let pkg = local_info.map(|l| l.package_id.clone());
+            let is_active = pkg.as_ref().is_some_and(|p| ctx.active_pkg_set.contains(p));
+            let preview_key =
+                make_preview_key(Some(entry.workshop_id), pkg.as_deref(), &title);
             HiddenDisplayItem {
                 workshop_id: entry.workshop_id,
                 package_id: pkg,
@@ -368,7 +377,7 @@ fn build_disabled_items(ctx: &SnapshotCtx<'_>) -> Vec<DisabledModItem> {
     for info_arc in &ctx.local_index.all_installed {
         let info = info_arc.as_ref();
         if info.source == ModSource::Dlc
-            || ctx.active_pkg_set.contains(info.package_id.as_str())
+            || ctx.active_pkg_set.contains(&info.package_id)
             || !seen_disabled_pkg.insert(info.package_id.as_str())
         {
             continue;
@@ -384,7 +393,7 @@ fn build_disabled_items(ctx: &SnapshotCtx<'_>) -> Vec<DisabledModItem> {
         let warnings = info
             .dependencies
             .iter()
-            .filter(|dep| !ctx.active_pkg_set.contains(dep.package_id.as_str()))
+            .filter(|dep| !ctx.active_pkg_set.contains(&dep.package_id))
             .map(|dep| {
                 let dep_label = dep.display_name.as_deref().unwrap_or(&dep.package_id);
                 format!("Requires inactive dependency: {dep_label}")
@@ -392,7 +401,7 @@ fn build_disabled_items(ctx: &SnapshotCtx<'_>) -> Vec<DisabledModItem> {
             .collect();
         let preview_key = make_preview_key(info.workshop_id, Some(&info.package_id), &title);
         disabled.push(DisabledModItem {
-            package_id: info.package_id.as_str().to_string(),
+            package_id: info.package_id.clone(),
             preview_key,
             title,
             author: resolve_author(Some(info), meta),
@@ -400,6 +409,8 @@ fn build_disabled_items(ctx: &SnapshotCtx<'_>) -> Vec<DisabledModItem> {
             workshop_id: info.workshop_id,
             in_upstream_pack,
             time_updated: resolve_time_updated(Some(info), meta),
+            disk_size: info.disk_size,
+            disk_time_updated: info.disk_time_updated,
             warnings,
         });
     }
@@ -410,7 +421,7 @@ fn build_disabled_items(ctx: &SnapshotCtx<'_>) -> Vec<DisabledModItem> {
 fn build_active_items(ctx: &SnapshotCtx<'_>) -> Vec<ActiveModItem> {
     let mut active: Vec<ActiveModItem> = Vec::with_capacity(ctx.mods_config.active_mods.len());
     for (idx, pkg) in ctx.mods_config.active_mods.iter().enumerate() {
-        let local_info = ctx.local_index.by_package_id.get(pkg).map(Arc::as_ref);
+        let local_info = ctx.local_index.get_by_package(pkg).map(Arc::as_ref);
         let workshop_id = local_info.and_then(|l| l.workshop_id);
         let meta = workshop_id.and_then(|wid| ctx.metadata.get(&wid)).map(Arc::as_ref);
         let source = local_info.map(|l| l.source).unwrap_or_else(|| {
@@ -430,7 +441,7 @@ fn build_active_items(ctx: &SnapshotCtx<'_>) -> Vec<ActiveModItem> {
         let warnings = if let Some(info) = local_info {
             info.dependencies
                 .iter()
-                .filter(|dep| !ctx.active_pkg_set.contains(dep.package_id.as_str()))
+                .filter(|dep| !ctx.active_pkg_set.contains(&dep.package_id))
                 .map(|dep| {
                     let dep_label = dep.display_name.as_deref().unwrap_or(&dep.package_id);
                     format!("Missing dependency: {dep_label}")
@@ -447,7 +458,7 @@ fn build_active_items(ctx: &SnapshotCtx<'_>) -> Vec<ActiveModItem> {
         let preview_key = make_preview_key(workshop_id, Some(pkg), &title);
         active.push(ActiveModItem {
             load_order_index: idx + 1,
-            package_id: pkg.as_str().to_string(),
+            package_id: pkg.clone(),
             preview_key,
             title,
             author: resolve_author(local_info, meta),
@@ -456,6 +467,8 @@ fn build_active_items(ctx: &SnapshotCtx<'_>) -> Vec<ActiveModItem> {
             can_disable: !is_protected_package_id(pkg),
             in_upstream_pack,
             time_updated: resolve_time_updated(local_info, meta),
+            disk_size: local_info.and_then(|l| l.disk_size),
+            disk_time_updated: local_info.and_then(|l| l.disk_time_updated),
             warnings,
         });
     }
@@ -478,7 +491,7 @@ pub fn compute_snapshot(
         local_index,
         hidden_store,
         metadata,
-        active_pkg_set: mods_config.active_mods.iter().map(PackageId::as_str).collect(),
+        active_pkg_set: mods_config.active_mods.iter().cloned().collect(),
     };
     let reverse_deps = build_reverse_deps(mods_config, local_index);
     let (pending, hidden_in_delta) = build_pending_changes(&ctx, &reverse_deps);
@@ -506,11 +519,7 @@ pub fn collect_removal_candidates(
     local_index: &LocalModIndex,
     metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
 ) -> Vec<RemovalCandidate> {
-    let active_set: HashSet<&str> = mods_config
-        .active_mods
-        .iter()
-        .map(PackageId::as_str)
-        .collect();
+    let active_set: PackageSet = mods_config.active_mods.iter().cloned().collect();
     let mut out = Vec::new();
     let mut seen_wids = HashSet::new();
 
@@ -530,7 +539,7 @@ pub fn collect_removal_candidates(
         let Some(local) = local_index.by_workshop_id.get(&h.workshop_id) else {
             continue;
         };
-        if !active_set.contains(local.package_id.as_str()) || !seen_wids.insert(h.workshop_id) {
+        if !active_set.contains(&local.package_id) || !seen_wids.insert(h.workshop_id) {
             continue;
         }
         out.push(candidate_from_local(h.workshop_id, local, false, metadata));
@@ -551,7 +560,7 @@ fn candidate_from_local(
         .filter(|d| !d.trim().is_empty());
     RemovalCandidate {
         workshop_id,
-        package_id: local.package_id.as_str().to_string(),
+        package_id: local.package_id.clone(),
         folder_path: local.folder_path.clone(),
         is_pending_removal,
         workshop_description,

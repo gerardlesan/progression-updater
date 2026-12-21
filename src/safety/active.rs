@@ -10,6 +10,7 @@
 use super::dotnet::read_assembly_header;
 use super::load_folders::{Gate, gates_hold, resolve_active_load_folders};
 use super::xml_inspect::{Gated, def_family, def_key, inspect_active_folders};
+use crate::model::ids::{PackageId, PackageSet};
 use crate::rimworld::local_mods::{LocalModIndex, LocalModInfo};
 use crate::rimworld::mods_config::ModsConfig;
 use std::collections::{HashMap, HashSet};
@@ -29,8 +30,7 @@ pub const GRID_FAMILIES: &[&str] = &[
 /// An active mod, as named in evidence.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ModRef {
-    /// Lowercased `packageId`.
-    pub package_id: String,
+    pub package_id: PackageId,
     pub name: String,
 }
 
@@ -47,15 +47,18 @@ pub type Owners = HashMap<String, Vec<Provision>>;
 /// The mods one removal scenario takes away: every pending removal, plus the
 /// candidate being rated (which may be a Hidden one, not pending).
 pub struct Leaving<'a> {
-    /// Lowercased package IDs of the pending removals.
-    pub pending: &'a HashSet<String>,
-    /// Lowercased package ID of the candidate.
-    pub candidate: &'a str,
+    pub pending: &'a PackageSet,
+    pub candidate: &'a PackageId,
 }
 
 impl Leaving<'_> {
-    pub fn contains(&self, package_id: &str) -> bool {
-        package_id == self.candidate || self.pending.contains(package_id)
+    pub fn contains(&self, package_id: &PackageId) -> bool {
+        package_id.matches_steam_variant(self.candidate) || self.pending.contains(package_id)
+    }
+
+    pub fn contains_str(&self, raw: &str) -> bool {
+        let id = PackageId::new(raw);
+        self.contains(&id)
     }
 }
 
@@ -130,7 +133,7 @@ impl ActiveIndex {
             .flatten()
             .filter(move |p| {
                 !leaving.contains(&p.owner.package_id)
-                    && gates_hold(&p.gates, |pkg| leaving.contains(pkg))
+                    && gates_hold(&p.gates, |pkg| leaving.contains_str(pkg))
             })
             .map(|p| p.owner.as_ref())
     }
@@ -146,15 +149,11 @@ impl ActiveIndex {
         local_index: &LocalModIndex,
         target_version: Option<&str>,
     ) -> Self {
-        let active: HashSet<String> = mods_config
-            .active_mods
-            .iter()
-            .map(|p| p.to_ascii_lowercase())
-            .collect();
+        let active: PackageSet = mods_config.active_mods.iter().cloned().collect();
         let mods: Vec<&LocalModInfo> = mods_config
             .active_mods
             .iter()
-            .filter_map(|p| local_index.by_package_id.get(p).map(Arc::as_ref))
+            .filter_map(|p| local_index.get_by_package(p).map(Arc::as_ref))
             .collect();
 
         let parts: Vec<ModFacts> = crate::util::parallel::parallel_map(&mods, 8, |info| {
@@ -218,7 +217,7 @@ struct ModFacts {
 }
 
 impl ModFacts {
-    fn gather(info: &LocalModInfo, target_version: Option<&str>, active: &HashSet<String>) -> Self {
+    fn gather(info: &LocalModInfo, target_version: Option<&str>, active: &PackageSet) -> Self {
         let folders = resolve_active_load_folders(&info.folder_path, target_version, active);
         let xml = inspect_active_folders(&folders, active);
 
@@ -303,7 +302,7 @@ impl ModFacts {
 
         ModFacts {
             owner: Arc::new(ModRef {
-                package_id: info.package_id.to_ascii_lowercase(),
+                package_id: info.package_id.clone(),
                 name: info.name.clone(),
             }),
             grid_family_defs,
@@ -405,10 +404,11 @@ mod tests {
                 provision("either", &[&["candidate", "other"]]),
             ],
         );
-        let pending = HashSet::from(["pending".to_string()]);
+        let pending: PackageSet = [PackageId::new("pending")].into_iter().collect();
+        let candidate = PackageId::new("candidate");
         let leaving = Leaving {
             pending: &pending,
-            candidate: "candidate",
+            candidate: &candidate,
         };
         let names: Vec<&str> = ActiveIndex::remaining(&owners, "0harmony", &leaving)
             .map(|m| m.package_id.as_str())

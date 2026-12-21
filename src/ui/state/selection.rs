@@ -114,8 +114,10 @@ impl Selection {
         }
     }
 
-    /// Selects a single key without starting a drag-paint (used by right-click when empty).
+    /// Replaces the current selection with `key` without starting a drag-paint
+    /// (used by right-click when the clicked row is not already selected).
     pub fn select_single(&mut self, key: &str) {
+        self.selected.clear();
         self.selected.insert(key.to_string());
         self.anchor = Some(key.to_string());
     }
@@ -197,5 +199,70 @@ mod tests {
         assert!(s.is_empty());
         s.press(ORDER, 0, true);
         assert_eq!(s.len(), 1, "no anchor left, so Shift acts as a plain click");
+    }
+
+    #[test]
+    fn select_single_replaces_existing_selection() {
+        let mut s = Selection::default();
+        s.insert_all(["a", "b", "c"]);
+        assert_eq!(s.len(), 3);
+
+        s.select_single("d");
+        assert_eq!(s.len(), 1);
+        assert!(s.contains("d"));
+        assert!(!s.contains("a") && !s.contains("b") && !s.contains("c"));
+    }
+
+    #[test]
+    fn fuzz_selection_invariants_across_random_actions() {
+        let mut seed: u64 = 0xdead_beef_cafe_1234;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut s = Selection::default();
+        for _ in 0..500 {
+            let idx = (next() as usize) % ORDER.len();
+            let key = ORDER[idx];
+            match next() % 6 {
+                0 => {
+                    s.press(ORDER, idx, false);
+                    s.end_paint();
+                }
+                1 => {
+                    s.press(ORDER, idx, true);
+                    s.end_paint();
+                }
+                2 => {
+                    s.select_single(key);
+                    assert_eq!(s.len(), 1);
+                    assert!(s.contains(key));
+                }
+                3 => {
+                    let was = s.contains(key);
+                    let now = s.toggle_single(key);
+                    assert_eq!(now, !was);
+                    assert_eq!(s.contains(key), now);
+                }
+                4 => {
+                    s.toggle_all(ORDER);
+                }
+                _ => {
+                    let keep_mask = next();
+                    s.retain(|k| {
+                        ORDER
+                            .iter()
+                            .position(|&x| x == k)
+                            .is_some_and(|p| (keep_mask >> p) & 1 == 1)
+                    });
+                    for (p, &k) in ORDER.iter().enumerate() {
+                        if (keep_mask >> p) & 1 == 0 {
+                            assert!(!s.contains(k));
+                        }
+                    }
+                }
+            }
+            assert!(s.len() <= ORDER.len());
+        }
     }
 }

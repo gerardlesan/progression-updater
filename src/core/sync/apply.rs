@@ -3,6 +3,7 @@ use super::{
     shared_removal_package_ids, spawn_scoped_pool, sync_batch_secs,
 };
 use crate::core::state_store::{ChangeKind, HistoryItem, HistoryStore};
+use crate::model::ids::{PackageId, PackageSet};
 use crate::model::progress::{
     self, BATCH, BatchEstimate, STEAM_OPEN, SYNC_FINISH, SYNC_PREPARE, Tracker,
 };
@@ -16,10 +17,23 @@ use crate::steam::ugc::{
     DEFAULT_INSTALL_TIMEOUT, DEFAULT_UNINSTALL_TIMEOUT, DEFAULT_UPDATE_TIMEOUT, SteamUgcSession,
     SyncBatchEvent, SyncBatchSpec,
 };
+use crate::steam::updates::UpdateOutcome;
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use uuid::Uuid;
+
+/// Inputs for [`execute_sync`].
+pub struct SyncRequest<'a> {
+    pub paths: &'a ResolvedPaths,
+    pub dirs: &'a AppDirs,
+    pub items: &'a [SyncActionItem],
+    pub extra_updates: &'a [(u64, String)],
+    pub update_web_times: &'a HashMap<u64, i64>,
+    pub update_web_ok: bool,
+    pub is_rollback: bool,
+    pub estimate: BatchEstimate,
+}
 
 struct SyncRunState<'a> {
     paths: &'a ResolvedPaths,
@@ -28,11 +42,12 @@ struct SyncRunState<'a> {
     run_block_id: String,
     target_ver: Option<String>,
     pre_sync_index: LocalModIndex,
-    removal_pkg_ids: HashMap<u64, String>,
-    shared_pkg_ids: HashSet<String>,
+    removal_pkg_ids: HashMap<u64, PackageId>,
+    shared_pkg_ids: PackageSet,
     remove_by_wid: HashMap<u64, &'a SyncActionItem>,
     add_by_wid: HashMap<u64, &'a SyncActionItem>,
     update_titles: HashMap<u64, String>,
+    update_web_times: &'a HashMap<u64, i64>,
     has_activations: bool,
     removals_remaining: usize,
     removed_wids: HashSet<u64>,
@@ -46,9 +61,7 @@ struct SyncRunState<'a> {
     dirs_to_cleanup: Vec<PathBuf>,
     succeeded_history: Vec<HistoryItem>,
     failed: HashMap<u64, String>,
-    updated_mods: Vec<(u64, String)>,
-    already_current_updates: Vec<u64>,
-    failed_updates: Vec<(u64, String, String)>,
+    mod_updates: UpdateOutcome,
     fatal_io_error: Option<anyhow::Error>,
 }
 
@@ -97,9 +110,12 @@ impl<'a> SyncRunState<'a> {
                     .cloned()
                     .unwrap_or_else(|| wid.to_string());
                 match res {
-                    Ok(true) => self.updated_mods.push((wid, title)),
-                    Ok(false) => self.already_current_updates.push(wid),
-                    Err(e) => self.failed_updates.push((wid, title, format!("{e:#}"))),
+                    Ok(true) => self.mod_updates.updated.push((wid, title)),
+                    Ok(false) => {
+                        let ts = self.update_web_times.get(&wid).copied().unwrap_or(0);
+                        self.mod_updates.already_current.push((wid, ts));
+                    }
+                    Err(e) => self.mod_updates.failed.push((wid, title, format!("{e:#}"))),
                 }
             }
             SyncBatchEvent::TickFlush => {
@@ -162,7 +178,7 @@ impl<'a> SyncRunState<'a> {
                     Some(wid),
                     self.target_ver.as_deref(),
                 );
-                let pkg = parsed.as_ref().map(|p| p.package_id.as_str().to_string());
+                let pkg = parsed.as_ref().map(|p| p.package_id.clone());
                 if item.activate_on_add
                     && let Some(info) = &parsed
                 {
@@ -208,6 +224,46 @@ fn cleanup_removed_dirs(dirs: Vec<PathBuf>) {
     });
 }
 
+struct PartitionedItems<'a> {
+    removal_pkg_ids: HashMap<u64, PackageId>,
+    remove_by_wid: HashMap<u64, &'a SyncActionItem>,
+    add_by_wid: HashMap<u64, &'a SyncActionItem>,
+    remove_batch: Vec<(u64, String)>,
+    add_batch: Vec<(u64, String)>,
+    touched_wids: HashSet<u64>,
+}
+
+fn partition_sync_items<'a>(paths: &ResolvedPaths, items: &'a [SyncActionItem]) -> PartitionedItems<'a> {
+    let mut out = PartitionedItems {
+        removal_pkg_ids: HashMap::new(),
+        remove_by_wid: HashMap::new(),
+        add_by_wid: HashMap::new(),
+        remove_batch: Vec::new(),
+        add_batch: Vec::new(),
+        touched_wids: HashSet::new(),
+    };
+    for item in items {
+        out.touched_wids.insert(item.workshop_id);
+        match item.action {
+            ChangeKind::Remove => {
+                let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
+                if let Some(info) =
+                    parse_mod_folder(&mod_dir, ModSource::Workshop, Some(item.workshop_id))
+                {
+                    out.removal_pkg_ids.insert(item.workshop_id, info.package_id);
+                }
+                out.remove_by_wid.insert(item.workshop_id, item);
+                out.remove_batch.push((item.workshop_id, item.title.clone()));
+            }
+            ChangeKind::Add => {
+                out.add_by_wid.insert(item.workshop_id, item);
+                out.add_batch.push((item.workshop_id, item.title.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// Runs Apply or Rollback atomically per mod (and any piggybacked Workshop
 /// updates in the same Steamworks helper session):
 /// 1. Checks process guards (Steam running, RimWorld & RimSort closed).
@@ -218,16 +274,18 @@ fn cleanup_removed_dirs(dirs: Vec<PathBuf>) {
 ///    Steamworks session closes so Steam's active download/delta-chunk jobs never
 ///    lose files mid-run.
 ///
-/// `tracker` holds the stages from [`super::sync_stages`]; `estimate` weights the batch.
-pub fn execute_sync(
-    paths: &ResolvedPaths,
-    dirs: &AppDirs,
-    items: &[SyncActionItem],
-    extra_updates: &[(u64, String)],
-    is_rollback: bool,
-    estimate: BatchEstimate,
-    tracker: &mut Tracker,
-) -> Result<SyncOutcome> {
+/// `tracker` holds the stages from [`super::sync_stages`]; `req.estimate` weights the batch.
+pub fn execute_sync(req: SyncRequest<'_>, tracker: &mut Tracker) -> Result<SyncOutcome> {
+    let SyncRequest {
+        paths,
+        dirs,
+        items,
+        extra_updates,
+        update_web_times,
+        update_web_ok,
+        is_rollback,
+        estimate,
+    } = req;
     let guard = RuntimeGuardStatus::probe();
     if let Some(reason) = guard.block_reason_for_sync() {
         bail!("{reason}");
@@ -237,35 +295,12 @@ pub fn execute_sync(
     }
 
     tracker.enter(SYNC_PREPARE, "Connecting to Steam…");
-
-    let mut removal_pkg_ids: HashMap<u64, String> = HashMap::new();
-    let (mut remove_by_wid, mut add_by_wid) = (HashMap::new(), HashMap::new());
-    let (mut remove_batch, mut add_batch) = (Vec::new(), Vec::new());
-    let mut touched_wids = HashSet::new();
-    for item in items {
-        touched_wids.insert(item.workshop_id);
-        match item.action {
-            ChangeKind::Remove => {
-                let mod_dir = paths.workshop_content_dir.join(item.workshop_id.to_string());
-                if let Some(info) =
-                    parse_mod_folder(&mod_dir, ModSource::Workshop, Some(item.workshop_id))
-                {
-                    removal_pkg_ids.insert(item.workshop_id, info.package_id.as_str().to_string());
-                }
-                remove_by_wid.insert(item.workshop_id, item);
-                remove_batch.push((item.workshop_id, item.title.clone()));
-            }
-            ChangeKind::Add => {
-                add_by_wid.insert(item.workshop_id, item);
-                add_batch.push((item.workshop_id, item.title.clone()));
-            }
-        }
-    }
+    let part = partition_sync_items(paths, items);
 
     let mods_cfg = ModsConfig::load(&paths.mods_config_path)?;
     let target_ver = mods_cfg.major_minor();
     let pre_sync_index = LocalModIndex::scan_for_version(paths, target_ver.as_deref());
-    let shared_pkg_ids = shared_removal_package_ids(&pre_sync_index, items, &removal_pkg_ids);
+    let shared_pkg_ids = shared_removal_package_ids(&pre_sync_index, items, &part.removal_pkg_ids);
 
     tracker.enter_keep_label(STEAM_OPEN);
     let session = SteamUgcSession::open(&paths.steam_api_lib_path)
@@ -274,7 +309,7 @@ pub fn execute_sync(
 
     let update_batch: Vec<(u64, String)> = extra_updates
         .iter()
-        .filter(|(wid, _)| !touched_wids.contains(wid))
+        .filter(|(wid, _)| !part.touched_wids.contains(wid))
         .cloned()
         .collect();
     let update_wids: Vec<u64> = update_batch.iter().map(|(w, _)| *w).collect();
@@ -287,13 +322,14 @@ pub fn execute_sync(
         run_block_id: Uuid::new_v4().to_string(),
         target_ver,
         pre_sync_index,
-        removal_pkg_ids,
+        removal_pkg_ids: part.removal_pkg_ids,
         shared_pkg_ids,
-        has_activations: add_by_wid.values().any(|i| i.activate_on_add),
-        removals_remaining: remove_batch.len(),
-        remove_by_wid,
-        add_by_wid,
+        has_activations: part.add_by_wid.values().any(|i| i.activate_on_add),
+        removals_remaining: part.remove_batch.len(),
+        remove_by_wid: part.remove_by_wid,
+        add_by_wid: part.add_by_wid,
         update_titles: update_batch.iter().cloned().collect(),
+        update_web_times,
         removed_wids: HashSet::new(),
         order_ctx: None,
         deferred_activations: Vec::new(),
@@ -305,15 +341,17 @@ pub fn execute_sync(
         dirs_to_cleanup: Vec::new(),
         succeeded_history: Vec::new(),
         failed: HashMap::new(),
-        updated_mods: Vec::new(),
-        already_current_updates: Vec::new(),
-        failed_updates: Vec::new(),
+        mod_updates: UpdateOutcome {
+            web_ok: update_web_ok,
+            opened_steamworks: true,
+            ..UpdateOutcome::default()
+        },
         fatal_io_error: None,
     };
 
     let spec = SyncBatchSpec {
-        removals: &remove_batch,
-        installs: &add_batch,
+        removals: &part.remove_batch,
+        installs: &part.add_batch,
         updates: &update_batch,
         workshop_content_dir: Some(&paths.workshop_content_dir),
         uninstall_timeout: DEFAULT_UNINSTALL_TIMEOUT,
@@ -333,19 +371,21 @@ pub fn execute_sync(
     {
         state.fatal_io_error = Some(e);
     }
+
+    // Always close the helper and remove already-unsubscribed folders before
+    // propagating any fatal I/O error so orphaned mod directories are not left behind.
+    drop(session);
+    cleanup_removed_dirs(state.dirs_to_cleanup);
     if let Some(err) = state.fatal_io_error {
         return Err(err);
     }
-
-    drop(session);
-    cleanup_removed_dirs(state.dirs_to_cleanup);
 
     tracker.complete(if state.failed.is_empty() {
         "Done!".to_string()
     } else {
         format!("Completed with {} failure(s)", state.failed.len())
     });
-    if state.failed.is_empty() && state.failed_updates.is_empty() {
+    if state.failed.is_empty() && state.mod_updates.failed.is_empty() {
         let mut samples = tracker.measured();
         samples.extend(stats.measured(&spec.estimate));
         progress::learn(&dirs.data_dir, &samples);
@@ -355,8 +395,6 @@ pub fn execute_sync(
         succeeded: state.succeeded_history,
         failed: state.failed,
         backup_path: state.backup_path,
-        updated_mods: state.updated_mods,
-        already_current_updates: state.already_current_updates,
-        failed_updates: state.failed_updates,
+        mod_updates: state.mod_updates,
     })
 }

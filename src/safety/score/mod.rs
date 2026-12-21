@@ -16,6 +16,7 @@ use super::{
     AuthorRemovalNote, CandidateStatic, EvidenceItem, EvidenceTone, GridSighting, SafetyReport,
     SafetyTier,
 };
+use crate::model::ids::{PackageId, PackageSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod save;
@@ -27,10 +28,10 @@ use static_only::static_only;
 
 /// Shared inputs for scoring every candidate of one analysis.
 pub(super) struct Context<'a> {
-    /// `packageId` -> active mods declaring it in `modDependencies`.
-    pub declared_dependents: &'a HashMap<String, Vec<(String, String)>>,
-    /// Lowercased package IDs of every pending removal.
-    pub pending: &'a HashSet<String>,
+    /// Canonical (`_steam`-stripped) `packageId` -> active mods declaring it in `modDependencies`.
+    pub declared_dependents: &'a HashMap<String, Vec<(PackageId, String)>>,
+    /// Package IDs of every pending removal.
+    pub pending: &'a PackageSet,
     pub index: &'a ActiveIndex,
     pub save: Option<&'a SaveScanOutput>,
     /// What the save's compressed grids show about grid-stored defs.
@@ -69,11 +70,11 @@ pub(super) fn score_candidate(st: &CandidateStatic, cx: &Context) -> SafetyRepor
         reasons: Vec::new(),
         evidence: Vec::new(),
     };
-    let me = st.cand.package_id.to_ascii_lowercase();
+    let me = &st.cand.package_id;
 
-    dependents(st, cx, &me, &mut v);
+    dependents(st, cx, me, &mut v);
     let in_save = match cx.save {
-        Some(save) => save_evidence(st, save, cx.grids, &me, &mut v),
+        Some(save) => save_evidence(st, save, cx.grids, me, &mut v),
         None => {
             static_only(st, &mut v);
             None
@@ -96,7 +97,7 @@ pub(super) fn score_candidate(st: &CandidateStatic, cx: &Context) -> SafetyRepor
 
 // ─── Layer 1: what staying mods need from this one ───
 
-fn dependents(st: &CandidateStatic, cx: &Context, me: &str, v: &mut Verdict) {
+fn dependents(st: &CandidateStatic, cx: &Context, me: &PackageId, v: &mut Verdict) {
     let leaving = Leaving {
         pending: cx.pending,
         candidate: me,
@@ -106,11 +107,16 @@ fn dependents(st: &CandidateStatic, cx: &Context, me: &str, v: &mut Verdict) {
     data_dep_evidence(st, cx, &leaving, &declared, v);
 }
 
-fn declared_dep_evidence(cx: &Context, me: &str, v: &mut Verdict) -> BTreeSet<String> {
+fn declared_dep_evidence(cx: &Context, me: &PackageId, v: &mut Verdict) -> BTreeSet<String> {
     let mut declared: BTreeSet<String> = BTreeSet::new();
     let mut also_leaving: BTreeSet<String> = BTreeSet::new();
-    for (pkg, name) in cx.declared_dependents.get(me).into_iter().flatten() {
-        if pkg == me {
+    for (pkg, name) in cx
+        .declared_dependents
+        .get(me.base_without_steam())
+        .into_iter()
+        .flatten()
+    {
+        if pkg.matches_steam_variant(me) {
             continue;
         }
         if cx.pending.contains(pkg) {
@@ -397,11 +403,6 @@ pub(super) fn sorted(mut hits: Vec<(&str, usize)>) -> Vec<(&str, usize)> {
     hits
 }
 
-/// Whether the save's `<modIds>` lists `pkg`, with or without `_steam`.
-pub(super) fn save_lists_package(meta_mod_ids: &HashSet<String>, pkg: &str) -> bool {
-    super::load_folders::pkg_is_active(pkg, meta_mod_ids)
-}
-
 pub(super) fn more(shown: Vec<String>, total: usize, max: usize) -> String {
     if total > max {
         format!("{} +{} more", shown.join(", "), total - max)
@@ -459,16 +460,45 @@ pub(super) fn def_types(defs: &[&FoundDef]) -> String {
         .join(", ")
 }
 
-pub(super) fn unreadable_dlls(st: &CandidateStatic, v: &mut Verdict) {
-    let unreadable = st.dlls.iter().filter(|d| d.unreadable).count();
-    if unreadable > 0 {
+pub(super) fn unreadable_files(st: &CandidateStatic, v: &mut Verdict) {
+    let unreadable_dlls: Vec<&super::dotnet::DllInspection> =
+        st.dlls.iter().filter(|d| d.unreadable).collect();
+    if !unreadable_dlls.is_empty() {
         v.raise(
             SafetyTier::Risky,
             "contains an assembly that could not be parsed statically",
         );
+        let names: Vec<String> = unreadable_dlls
+            .iter()
+            .filter_map(|d| d.file_name.clone())
+            .collect();
+        let detail = if names.is_empty() {
+            format!(
+                "{} assembly file(s) could not be parsed statically",
+                unreadable_dlls.len()
+            )
+        } else {
+            format!(
+                "{} assembly file(s) could not be parsed statically: {}",
+                unreadable_dlls.len(),
+                sample(&names, 4)
+            )
+        };
+        v.add(EvidenceTone::Warn, detail);
+    }
+
+    if !st.xml.unreadable_xml.is_empty() {
+        v.raise(
+            SafetyTier::Risky,
+            "contains XML file(s) that could not be read as UTF-8",
+        );
         v.add(
             EvidenceTone::Warn,
-            format!("{unreadable} assembly file(s) could not be parsed statically"),
+            format!(
+                "{} XML file(s) could not be read: {}",
+                st.xml.unreadable_xml.len(),
+                sample(&st.xml.unreadable_xml, 4)
+            ),
         );
     }
 }

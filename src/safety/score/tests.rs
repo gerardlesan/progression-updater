@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::ids::{PackageId, PackageSet};
 use crate::safety::RemovalCandidate;
 use crate::safety::active::ActiveIndex;
 use crate::safety::dotnet::DllInspection;
@@ -11,7 +12,7 @@ fn bare_candidate(pkg: &str, dlls: Vec<DllInspection>) -> CandidateStatic {
     CandidateStatic {
         cand: RemovalCandidate {
             workshop_id: 999,
-            package_id: pkg.to_string(),
+            package_id: PackageId::new(pkg),
             folder_path: PathBuf::from("/tmp/fake-mod"),
             is_pending_removal: true,
             workshop_description: None,
@@ -29,8 +30,8 @@ fn bare_candidate(pkg: &str, dlls: Vec<DllInspection>) -> CandidateStatic {
 }
 
 fn empty_ctx<'a>(
-    declared: &'a HashMap<String, Vec<(String, String)>>,
-    pending: &'a HashSet<String>,
+    declared: &'a HashMap<String, Vec<(PackageId, String)>>,
+    pending: &'a PackageSet,
     index: &'a ActiveIndex,
     grids: &'a HashMap<String, GridSighting>,
 ) -> Context<'a> {
@@ -44,14 +45,15 @@ fn empty_ctx<'a>(
 }
 
 #[test]
-fn unreadable_dll_produces_identical_risky_verdict_in_static_and_save_modes() {
+fn unreadable_dll_produces_identical_risky_verdict_with_filename_in_static_and_save_modes() {
     let declared = HashMap::new();
-    let pending = HashSet::from(["author.broken".to_string()]);
+    let pending: PackageSet = [PackageId::new("author.broken")].into_iter().collect();
     let index = ActiveIndex::default();
     let grids = HashMap::new();
     let st = bare_candidate(
         "author.broken",
         vec![DllInspection {
+            file_name: Some("BrokenNative.dll".to_string()),
             unreadable: true,
             ..Default::default()
         }],
@@ -63,11 +65,11 @@ fn unreadable_dll_produces_identical_risky_verdict_in_static_and_save_modes() {
         static_rep
             .evidence
             .iter()
-            .any(|e| e.text.contains("1 assembly file(s)"))
+            .any(|e| e.text.contains("BrokenNative.dll"))
     );
 
     let mut save = SaveScanOutput::default();
-    save.meta_mod_ids.insert("author.broken_steam".to_string());
+    save.meta_mod_ids.insert(PackageId::new("author.broken_steam"));
     let mut save_ctx = empty_ctx(&declared, &pending, &index, &grids);
     save_ctx.save = Some(&save);
 
@@ -77,26 +79,81 @@ fn unreadable_dll_produces_identical_risky_verdict_in_static_and_save_modes() {
         save_rep
             .evidence
             .iter()
-            .any(|e| e.text.contains("1 assembly file(s)"))
+            .any(|e| e.text.contains("BrokenNative.dll"))
+    );
+}
+
+#[test]
+fn unreadable_xml_produces_identical_risky_verdict_in_static_and_save_modes() {
+    let declared = HashMap::new();
+    let pending: PackageSet = [PackageId::new("author.badxml")].into_iter().collect();
+    let index = ActiveIndex::default();
+    let grids = HashMap::new();
+    let mut st = bare_candidate("author.badxml", Vec::new());
+    st.xml.unreadable_xml = vec!["LoadFolders.xml".into(), "Defs/Broken.xml".into()];
+
+    let static_rep = score_candidate(&st, &empty_ctx(&declared, &pending, &index, &grids));
+    assert_eq!(static_rep.tier, SafetyTier::Risky);
+    assert!(
+        static_rep
+            .evidence
+            .iter()
+            .any(|e| e.text.contains("LoadFolders.xml") && e.text.contains("Defs/Broken.xml"))
+    );
+
+    let mut save = SaveScanOutput::default();
+    save.meta_mod_ids.insert(PackageId::new("author.badxml"));
+    let mut save_ctx = empty_ctx(&declared, &pending, &index, &grids);
+    save_ctx.save = Some(&save);
+
+    let save_rep = score_candidate(&st, &save_ctx);
+    assert_eq!(save_rep.tier, SafetyTier::Risky);
+    assert!(
+        save_rep
+            .evidence
+            .iter()
+            .any(|e| e.text.contains("LoadFolders.xml") && e.text.contains("Defs/Broken.xml"))
+    );
+}
+
+#[test]
+fn declared_dependents_match_across_steam_suffix_variants() {
+    let mut declared: HashMap<String, Vec<(PackageId, String)>> = HashMap::new();
+    declared.insert(
+        "author.lib".to_string(),
+        vec![(PackageId::new("author.consumer"), "Consumer Mod".to_string())],
+    );
+    let pending: PackageSet = [PackageId::new("author.lib_steam")].into_iter().collect();
+    let index = ActiveIndex::default();
+    let grids = HashMap::new();
+    let st = bare_candidate("author.lib_steam", Vec::new());
+
+    let rep = score_candidate(&st, &empty_ctx(&declared, &pending, &index, &grids));
+    assert_eq!(rep.tier, SafetyTier::Unsafe);
+    assert!(
+        rep.evidence
+            .iter()
+            .any(|e| e.text.contains("Consumer Mod"))
     );
 }
 
 #[test]
 fn mod_absent_from_save_short_circuits_static_unsettled_warnings() {
     let declared = HashMap::new();
-    let pending = HashSet::from(["author.neverloaded".to_string()]);
+    let pending: PackageSet = [PackageId::new("author.neverloaded")].into_iter().collect();
     let index = ActiveIndex::default();
     let grids = HashMap::new();
     let st = bare_candidate(
         "author.neverloaded",
         vec![DllInspection {
+            file_name: Some("Skipped.dll".to_string()),
             unreadable: true,
             ..Default::default()
         }],
     );
 
     let mut save = SaveScanOutput::default();
-    save.meta_mod_ids.insert("ludeon.rimworld".to_string());
+    save.meta_mod_ids.insert(PackageId::new("ludeon.rimworld"));
     let mut ctx = empty_ctx(&declared, &pending, &index, &grids);
     ctx.save = Some(&save);
 

@@ -1,5 +1,5 @@
 use crate::app_meta::is_protected_package_id;
-use crate::model::ids::PackageId;
+use crate::model::ids::{PackageId, PackageSet};
 use crate::rimworld::local_mods::{LocalModIndex, load_last_packages};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -18,10 +18,10 @@ pub struct ModsConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct ModOrderHints {
-    pub package_id: String,
+    pub package_id: PackageId,
     pub name: Option<String>,
-    pub load_after: Vec<String>,
-    pub load_before: Vec<String>,
+    pub load_after: Vec<PackageId>,
+    pub load_before: Vec<PackageId>,
 }
 
 /// Precomputed ordering context over the active modlist so inserting new mods
@@ -32,30 +32,30 @@ pub struct ModOrderHints {
 #[derive(Debug, Clone, Default)]
 pub struct LoadOrderContext {
     /// Display name (lowercased) by packageId for alphabetical tie-breaking inside a tier.
-    names_lower: HashMap<String, String>,
+    names_lower: HashMap<PackageId, String>,
     /// Forward `must_after` edges for known mods: pkg -> set of packageIds it must load after.
-    forward_after: HashMap<String, HashSet<String>>,
+    forward_after: HashMap<PackageId, HashSet<PackageId>>,
     /// Forward `must_before` edges for known mods: pkg -> set of packageIds it must load before.
-    forward_before: HashMap<String, HashSet<String>>,
+    forward_before: HashMap<PackageId, HashSet<PackageId>>,
     /// Reverse index: target -> mods that declare `loadAfter`/`dependencies` on target (so target must load BEFORE them).
-    rev_before: HashMap<String, HashSet<String>>,
+    rev_before: HashMap<PackageId, HashSet<PackageId>>,
     /// Reverse index: target -> mods that declare `loadBefore` on target (so target must load AFTER them).
-    rev_after: HashMap<String, HashSet<String>>,
+    rev_after: HashMap<PackageId, HashSet<PackageId>>,
     /// PackageIds that must stay at the very end (`ferny.loadthemlast` `<loadLast>` + bottom performance mods).
-    load_bottom: HashSet<String>,
+    load_bottom: PackageSet,
     /// Active Core + official DLC packageIds (`ludeon.rimworld*`) that normal mods must load after.
-    core_dlcs: Vec<String>,
+    core_dlcs: Vec<PackageId>,
 }
 
 impl LoadOrderContext {
     pub fn build(mods_config: &ModsConfig, local_index: &LocalModIndex) -> Self {
         let ver = mods_config.major_minor();
         let load_bottom = load_last_packages(local_index, ver.as_deref());
-        let core_dlcs: Vec<String> = mods_config
+        let core_dlcs: Vec<PackageId> = mods_config
             .active_mods
             .iter()
             .filter(|pkg| is_protected_package_id(pkg))
-            .map(|pkg| pkg.as_str().to_string())
+            .cloned()
             .collect();
         let mut ctx = Self {
             load_bottom,
@@ -71,7 +71,7 @@ impl LoadOrderContext {
     /// Registers (or updates) one mod's ordering metadata so subsequent insertions
     /// in the same batch see its forward and reverse constraints.
     pub fn register_hints(&mut self, hints: &ModOrderHints) {
-        let pkg = hints.package_id.trim().to_ascii_lowercase();
+        let pkg = &hints.package_id;
         if pkg.is_empty() {
             return;
         }
@@ -79,45 +79,53 @@ impl LoadOrderContext {
             .name
             .as_deref()
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or(&pkg)
+            .unwrap_or(pkg.as_str())
             .to_ascii_lowercase();
         self.names_lower.insert(pkg.clone(), name_lower);
 
         let after_set = self.forward_after.entry(pkg.clone()).or_default();
         for a in &hints.load_after {
-            let al = a.trim().to_ascii_lowercase();
-            if !al.is_empty() && al != pkg {
-                after_set.insert(al.clone());
-                self.rev_before.entry(al).or_default().insert(pkg.clone());
+            if !a.is_empty() && a != pkg {
+                after_set.insert(a.clone());
+                self.rev_before
+                    .entry(a.clone())
+                    .or_default()
+                    .insert(pkg.clone());
             }
         }
 
         let before_set = self.forward_before.entry(pkg.clone()).or_default();
         for b in &hints.load_before {
-            let bl = b.trim().to_ascii_lowercase();
-            if !bl.is_empty() && bl != pkg {
-                before_set.insert(bl.clone());
-                self.rev_after.entry(bl).or_default().insert(pkg.clone());
+            if !b.is_empty() && b != pkg {
+                before_set.insert(b.clone());
+                self.rev_after
+                    .entry(b.clone())
+                    .or_default()
+                    .insert(pkg.clone());
             }
         }
     }
 
-    fn display_name_lower<'a>(&'a self, pkg: &'a str) -> &'a str {
+    fn display_name_lower<'a>(&'a self, pkg: &'a PackageId) -> &'a str {
         self.names_lower
             .get(pkg)
             .map(String::as_str)
-            .unwrap_or(pkg)
+            .unwrap_or(pkg.as_str())
     }
 
-    fn must_after(&self, pkg: &str, extra_after: &[String], extra_before: &[String]) -> HashSet<String> {
-        let mut out: HashSet<String> = HashSet::new();
+    fn must_after(
+        &self,
+        pkg: &PackageId,
+        extra_after: &[PackageId],
+        extra_before: &[PackageId],
+    ) -> HashSet<PackageId> {
+        let mut out: HashSet<PackageId> = HashSet::new();
         if let Some(s) = self.forward_after.get(pkg) {
             out.extend(s.iter().cloned());
         }
         for a in extra_after {
-            let al = a.trim().to_ascii_lowercase();
-            if !al.is_empty() {
-                out.insert(al);
+            if !a.is_empty() {
+                out.insert(a.clone());
             }
         }
         if let Some(s) = self.rev_after.get(pkg) {
@@ -129,9 +137,7 @@ impl LoadOrderContext {
             .forward_before
             .get(pkg)
             .is_some_and(|s| s.iter().any(|b| is_protected_package_id(b)))
-            || extra_before
-                .iter()
-                .any(|b| is_protected_package_id(&b.trim().to_ascii_lowercase()))
+            || extra_before.iter().any(|b| is_protected_package_id(b))
             || self
                 .rev_before
                 .get(pkg)
@@ -139,7 +145,7 @@ impl LoadOrderContext {
 
         if !is_protected_package_id(pkg) && !loads_before_core {
             if self.core_dlcs.is_empty() {
-                out.insert("ludeon.rimworld".to_string());
+                out.insert(PackageId::new("ludeon.rimworld"));
             } else {
                 for core_pkg in &self.core_dlcs {
                     out.insert(core_pkg.clone());
@@ -152,18 +158,17 @@ impl LoadOrderContext {
 
     fn must_before(
         &self,
-        pkg: &str,
-        must_after: &HashSet<String>,
-        extra_before: &[String],
-    ) -> HashSet<String> {
-        let mut out: HashSet<String> = HashSet::new();
+        pkg: &PackageId,
+        must_after: &HashSet<PackageId>,
+        extra_before: &[PackageId],
+    ) -> HashSet<PackageId> {
+        let mut out: HashSet<PackageId> = HashSet::new();
         if let Some(s) = self.forward_before.get(pkg) {
             out.extend(s.iter().cloned());
         }
         for b in extra_before {
-            let bl = b.trim().to_ascii_lowercase();
-            if !bl.is_empty() {
-                out.insert(bl);
+            if !b.is_empty() {
+                out.insert(b.clone());
             }
         }
         if let Some(s) = self.rev_before.get(pkg) {
@@ -173,7 +178,7 @@ impl LoadOrderContext {
         // Keep regular mods ahead of `LoadThemLast` / bottom-tier performance mods
         // unless this mod itself belongs at the bottom or explicitly loads after one.
         if !self.load_bottom.contains(pkg) {
-            for b in &self.load_bottom {
+            for b in self.load_bottom.iter() {
                 if !must_after.contains(b) {
                     out.insert(b.clone());
                 }
@@ -185,8 +190,8 @@ impl LoadOrderContext {
 
     /// Computes longest-path topological depth in one left-to-right pass over the
     /// current active load order (cycles automatically break along existing order).
-    fn active_depths(&self, active_mods: &[PackageId]) -> HashMap<String, usize> {
-        let mut depths: HashMap<String, usize> = HashMap::with_capacity(active_mods.len());
+    fn active_depths(&self, active_mods: &[PackageId]) -> HashMap<PackageId, usize> {
+        let mut depths: HashMap<PackageId, usize> = HashMap::with_capacity(active_mods.len());
         for pkg in active_mods {
             let mut d = 0usize;
             let ma = self.must_after(pkg, &[], &[]);
@@ -195,7 +200,7 @@ impl LoadOrderContext {
                     d = d.max(ad + 1);
                 }
             }
-            depths.insert(pkg.as_str().to_string(), d);
+            depths.insert(pkg.clone(), d);
         }
         depths
     }
@@ -213,7 +218,7 @@ impl ModsConfig {
     pub fn parse_xml(raw: &str) -> Result<Self> {
         let content = crate::util::xml::strip_bom(raw);
         let mut reader = Reader::from_str(content);
-        reader.config_mut().trim_text(true);
+        reader.config_mut().trim_text(false);
 
         let mut version = String::new();
         let mut active_mods = Vec::new();
@@ -230,43 +235,71 @@ impl ModsConfig {
         }
 
         let mut section = Section::None;
+        let mut text_buf = String::new();
         let mut buf = Vec::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) => match e.name().as_ref() {
-                    b"version" => section = Section::Version,
+                    b"version" => {
+                        section = Section::Version;
+                        text_buf.clear();
+                    }
                     b"activeMods" => section = Section::ActiveMods,
                     b"knownExpansions" => section = Section::KnownExpansions,
-                    b"li" if section == Section::ActiveMods => section = Section::ActiveModLi,
+                    b"li" if section == Section::ActiveMods => {
+                        section = Section::ActiveModLi;
+                        text_buf.clear();
+                    }
                     b"li" if section == Section::KnownExpansions => {
-                        section = Section::KnownExpansionLi
+                        section = Section::KnownExpansionLi;
+                        text_buf.clear();
                     }
                     _ => {}
                 },
                 Ok(Event::End(e)) => match e.name().as_ref() {
-                    b"version" => section = Section::None,
+                    b"version" if section == Section::Version => {
+                        let trimmed = text_buf.trim();
+                        if !trimmed.is_empty() {
+                            version = trimmed.to_string();
+                        }
+                        text_buf.clear();
+                        section = Section::None;
+                    }
                     b"activeMods" => section = Section::None,
                     b"knownExpansions" => section = Section::None,
-                    b"li" if section == Section::ActiveModLi => section = Section::ActiveMods,
+                    b"li" if section == Section::ActiveModLi => {
+                        if let Some(id) = PackageId::try_new(&text_buf) {
+                            active_mods.push(id);
+                        }
+                        text_buf.clear();
+                        section = Section::ActiveMods;
+                    }
                     b"li" if section == Section::KnownExpansionLi => {
-                        section = Section::KnownExpansions
+                        let trimmed = text_buf.trim();
+                        if !trimmed.is_empty() {
+                            known_expansions.push(trimmed.to_ascii_lowercase());
+                        }
+                        text_buf.clear();
+                        section = Section::KnownExpansions;
                     }
                     _ => {}
                 },
                 Ok(Event::Text(e)) => {
-                    let text = e.unescape().context("invalid XML text in ModsConfig.xml")?;
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                    if matches!(
+                        section,
+                        Section::Version | Section::ActiveModLi | Section::KnownExpansionLi
+                    ) {
+                        let text = e.unescape().context("invalid XML text in ModsConfig.xml")?;
+                        text_buf.push_str(&text);
                     }
-                    match section {
-                        Section::Version => version = trimmed.to_string(),
-                        Section::ActiveModLi => active_mods.push(PackageId::new(trimmed)),
-                        Section::KnownExpansionLi => {
-                            known_expansions.push(trimmed.to_ascii_lowercase())
-                        }
-                        _ => {}
+                }
+                Ok(Event::CData(e)) => {
+                    if matches!(
+                        section,
+                        Section::Version | Section::ActiveModLi | Section::KnownExpansionLi
+                    ) {
+                        text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -409,16 +442,16 @@ impl ModsConfig {
         hints: &ModOrderHints,
         ctx: &mut LoadOrderContext,
     ) -> bool {
-        let pkg = PackageId::new(&hints.package_id);
+        let pkg = hints.package_id.clone();
         if pkg.is_empty() || self.contains(&pkg) {
             return false;
         }
 
-        let index_map: HashMap<&str, usize> = self
+        let index_map: HashMap<&PackageId, usize> = self
             .active_mods
             .iter()
             .enumerate()
-            .map(|(idx, id)| (id.as_str(), idx))
+            .map(|(idx, id)| (id, idx))
             .collect();
 
         let must_after = ctx.must_after(&pkg, &hints.load_after, &hints.load_before);
@@ -426,14 +459,14 @@ impl ModsConfig {
 
         let lo = must_after
             .iter()
-            .filter_map(|a| index_map.get(a.as_str()).copied())
+            .filter_map(|a| index_map.get(a).copied())
             .max()
             .map(|idx| idx + 1)
             .unwrap_or(0);
 
         let hi = must_before
             .iter()
-            .filter_map(|b| index_map.get(b.as_str()).copied())
+            .filter_map(|b| index_map.get(b).copied())
             .min()
             .unwrap_or(self.active_mods.len());
 
@@ -452,7 +485,7 @@ impl ModsConfig {
                 .name
                 .as_deref()
                 .filter(|n| !n.trim().is_empty())
-                .unwrap_or(&pkg)
+                .unwrap_or(pkg.as_str())
                 .to_ascii_lowercase();
 
             // Place alphabetically among existing mods in the same topological tier within `[lo, hi)`.
@@ -461,7 +494,7 @@ impl ModsConfig {
             let mut first_deeper: Option<usize> = None;
 
             for (i, other) in self.active_mods.iter().enumerate().take(hi).skip(lo) {
-                let d = depths.get(other.as_str()).copied().unwrap_or(0);
+                let d = depths.get(other).copied().unwrap_or(0);
                 if d == my_depth {
                     last_same_tier = Some(i);
                     if alpha_slot.is_none() && ctx.display_name_lower(other) > my_name.as_str() {
@@ -593,14 +626,14 @@ mod tests {
 
         let mut ctx = LoadOrderContext {
             load_bottom: [
-                "taranchuk.performanceoptimizer".to_string(),
-                "vr.missilegirl".to_string(),
+                PackageId::new("taranchuk.performanceoptimizer"),
+                PackageId::new("vr.missilegirl"),
             ]
             .into_iter()
             .collect(),
             core_dlcs: vec![
-                "ludeon.rimworld".to_string(),
-                "ludeon.rimworld.biotech".to_string(),
+                PackageId::new("ludeon.rimworld"),
+                PackageId::new("ludeon.rimworld.biotech"),
             ],
             ..LoadOrderContext::default()
         };
@@ -774,6 +807,38 @@ mod tests {
             assert!(cfg.contains("ludeon.rimworld.biotech"));
             let uniq: HashSet<&str> = cfg.active_mods.iter().map(PackageId::as_str).collect();
             assert_eq!(uniq.len(), cfg.active_mods.len());
+        }
+    }
+
+    #[test]
+    fn fuzz_xml_comments_inside_tags_do_not_split_ids() {
+        let mut seed: u64 = 0x9988_7766_5544_3322;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let split = |s: &str, n: u64| -> String {
+            let idx = 1 + (n as usize % (s.len() - 1));
+            format!("{}<!-- split -->{}", &s[..idx], &s[idx..])
+        };
+        for _ in 0..80 {
+            let xml = format!(
+                "<ModsConfigData><version>{}</version><activeMods><li>{}</li><li>{}</li></activeMods><knownExpansions><li>{}</li></knownExpansions></ModsConfigData>",
+                split("1.6.4400 rev1", next()),
+                split("Ludeon.RimWorld", next()),
+                split("Author.MyMod_Steam", next()),
+                split("Ludeon.RimWorld.Biotech", next()),
+            );
+            let cfg = ModsConfig::parse_xml(&xml).unwrap();
+            assert_eq!(cfg.version, "1.6.4400 rev1");
+            assert_eq!(
+                cfg.active_mods,
+                vec![
+                    PackageId::new("ludeon.rimworld"),
+                    PackageId::new("author.mymod_steam"),
+                ]
+            );
+            assert_eq!(cfg.known_expansions, vec!["ludeon.rimworld.biotech"]);
         }
     }
 }

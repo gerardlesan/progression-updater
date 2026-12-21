@@ -32,11 +32,8 @@ impl ProgressionApp {
                 let dl_bytes: u64 = self
                     .grids
                     .get(kind)
-                    .rows
-                    .iter()
-                    .filter(|r| {
-                        r.change == Some(ChangeKind::Add) && selection.contains(r.key.as_ref())
-                    })
+                    .selected_visible_rows(selection)
+                    .filter(|r| r.change == Some(ChangeKind::Add))
                     .filter_map(|r| r.size)
                     .sum();
                 if dl_bytes > 0 {

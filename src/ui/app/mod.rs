@@ -437,7 +437,7 @@ impl ProgressionApp {
             && self.mods_config.is_some()
             && self.has_confirmed_delta
             && !self.is_refreshing
-            && self.grids.get(GridKind::Delta).order.is_empty()
+            && !self.grids.get(GridKind::Delta).has_any_rows()
     }
 
     fn init_subscriptions(

@@ -1,7 +1,8 @@
 use super::{
-    Verdict, class_hits, hit_sample, injects_vanilla_comps, save_hook_methods, save_lists_package,
-    select, sorted, str_sample, unreadable_dlls,
+    Verdict, class_hits, hit_sample, injects_vanilla_comps, save_hook_methods, select, sorted,
+    str_sample, unreadable_files,
 };
+use crate::model::ids::PackageId;
 use crate::safety::save_scan::{HitCounts, SaveScanOutput};
 use crate::safety::xml_inspect::DefRisk;
 use crate::safety::{CandidateStatic, EvidenceTone, GridSighting, SafetyTier};
@@ -22,11 +23,11 @@ pub(super) fn save_evidence(
     st: &CandidateStatic,
     save: &SaveScanOutput,
     grids: &HashMap<String, GridSighting>,
-    me: &str,
+    me: &PackageId,
     v: &mut Verdict,
 ) -> Option<bool> {
     let save_name = &save.save_name;
-    if !save_lists_package(&save.meta_mod_ids, me) {
+    if !save.meta_mod_ids.contains(me) {
         v.add(
             EvidenceTone::Good,
             format!("Not present in {save_name} (0 save impact)"),
@@ -290,7 +291,7 @@ fn unsettled(st: &CandidateStatic, ambiguous: &[&str], v: &mut Verdict) {
             ),
         );
     }
-    unreadable_dlls(st, v);
+    unreadable_files(st, v);
 }
 
 

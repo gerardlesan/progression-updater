@@ -10,6 +10,7 @@
 
 use super::load_folders::{Gate, LoadFolder, any_of_gate, find_child_ci};
 use super::save_scan::Grid;
+use crate::model::ids::PackageSet;
 use crate::util::fs::collect_files_by_ext;
 use crate::util::xml::strip_bom;
 use quick_xml::Reader;
@@ -110,12 +111,16 @@ pub struct XmlInspection {
     pub has_assets: bool,
     /// Active `.dll` files under `Assemblies/`.
     pub dlls: Vec<Gated<PathBuf>>,
+    /// XML files (`LoadFolders.xml`, `Defs/*.xml`, `Patches/*.xml`) that could not
+    /// be read as UTF-8 and therefore could not be inspected statically.
+    pub unreadable_xml: Vec<String>,
 }
 
 impl XmlInspection {
     pub fn has_any_code_or_xml(&self) -> bool {
         !self.dlls.is_empty()
             || !self.defs.is_empty()
+            || !self.unreadable_xml.is_empty()
             || self.scalar_patch_ops > 0
             || self.vanilla_comp_patch_ops > 0
             || self.custom_structural_patch_ops > 0
@@ -123,13 +128,14 @@ impl XmlInspection {
 }
 
 /// Scans all active load folders of a mod for `Assemblies/`, `Defs/`, `Patches/`,
-/// and asset directories. `active_packages` (lowercased) decides which
-/// `MayRequire`-gated defs and list entries RimWorld would load.
-pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &HashSet<String>) -> XmlInspection {
+/// and asset directories. `active_packages` decides which `MayRequire`-gated
+/// defs and list entries RimWorld would load.
+pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &PackageSet) -> XmlInspection {
     let mut out = XmlInspection::default();
     let mut seen_defs: HashSet<(String, String)> = HashSet::new();
     let mut seen_implicit: HashSet<String> = HashSet::new();
     let mut seen_dlls: HashSet<PathBuf> = HashSet::new();
+    let mut seen_unreadable: HashSet<String> = HashSet::new();
 
     for folder in folders {
         let dir = &folder.path;
@@ -161,9 +167,17 @@ pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &HashSet<
                 seen_defs: &mut seen_defs,
                 seen_implicit: &mut seen_implicit,
             };
-            collect_files_by_ext(&defs_dir, "xml", &mut |p| {
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    file.parse(&raw);
+            collect_files_by_ext(&defs_dir, "xml", &mut |p| match fs::read_to_string(&p) {
+                Ok(raw) => file.parse(&raw),
+                Err(_) => {
+                    let rel = p
+                        .strip_prefix(dir)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if seen_unreadable.insert(rel.clone()) {
+                        file.out.unreadable_xml.push(rel);
+                    }
                 }
             });
         }
@@ -171,15 +185,24 @@ pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &HashSet<
         if let Some(patches_dir) = find_child_ci(dir, "patches")
             && patches_dir.is_dir()
         {
-            collect_files_by_ext(&patches_dir, "xml", &mut |p| {
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    parse_patches_xml(&raw, active_packages, &mut out);
+            collect_files_by_ext(&patches_dir, "xml", &mut |p| match fs::read_to_string(&p) {
+                Ok(raw) => parse_patches_xml(&raw, active_packages, &mut out),
+                Err(_) => {
+                    let rel = p
+                        .strip_prefix(dir)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if seen_unreadable.insert(rel.clone()) {
+                        out.unreadable_xml.push(rel);
+                    }
                 }
             });
         }
     }
 
     out.dlls.sort_by(|a, b| a.value.cmp(&b.value));
+    out.unreadable_xml.sort();
     out
 }
 
@@ -204,7 +227,7 @@ struct ActiveDefBuilder {
 /// The conditions an element's `MayRequire` (every listed mod) and
 /// `MayRequireAnyOf` (any listed mod) put on it, or `None` when RimWorld
 /// would skip it.
-pub(super) fn may_require_gates(e: &quick_xml::events::BytesStart<'_>, active: &HashSet<String>) -> Option<Vec<Gate>> {
+pub(super) fn may_require_gates(e: &quick_xml::events::BytesStart<'_>, active: &PackageSet) -> Option<Vec<Gate>> {
     let mut gates = Vec::new();
     for attr in e.attributes().flatten() {
         let key = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
@@ -248,7 +271,7 @@ const IMPLICIT_PREFIXES: [&str; 6] = ["Meat_", "Leather_", "Corpse_", "Blueprint
 
 /// Parses the `Defs/` files of one load folder into an [`XmlInspection`].
 struct DefsFile<'a> {
-    active: &'a HashSet<String>,
+    active: &'a PackageSet,
     folder_gates: &'a [Gate],
     out: &'a mut XmlInspection,
     seen_defs: &'a mut HashSet<(String, String)>,

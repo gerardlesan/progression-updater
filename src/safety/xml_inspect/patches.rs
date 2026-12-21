@@ -1,8 +1,8 @@
 use super::{XmlInspection, may_require_gates};
+use crate::model::ids::PackageSet;
 use crate::util::xml::strip_bom;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use std::collections::HashSet;
 
 /// One open element of a patch file. An element with an `<xpath>` child is a
 /// patch operation; it is classified when it closes, once its whole value has
@@ -32,7 +32,7 @@ fn targets_part_list(xpath_lower: &str) -> bool {
 /// patches are never read as dependencies: they are conditional on content
 /// (`PatchOperationFindMod` by mod name, `PatchOperationConditional` by
 /// xpath), and one aimed at a removed mod just stops applying.
-pub(super) fn parse_patches_xml(raw: &str, active: &HashSet<String>, out: &mut XmlInspection) {
+pub(super) fn parse_patches_xml(raw: &str, active: &PackageSet, out: &mut XmlInspection) {
     let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);

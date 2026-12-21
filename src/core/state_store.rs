@@ -1,3 +1,4 @@
+use crate::model::ids::PackageId;
 pub use crate::model::meta::{ChangeKind, WorkshopItemMeta};
 use crate::util::atomic_fs::{atomic_write, atomic_write_with, sweep_orphaned_tmps};
 use crate::platform::paths::AppDirs;
@@ -32,11 +33,14 @@ pub struct HiddenStore {
 
 /// Moves a corrupt persistent file aside so it is never silently lost on the next write.
 fn quarantine_corrupt_file(path: &Path, kind: &str, err: &dyn std::fmt::Display) {
-    let ts = Utc::now().timestamp();
-    let backup = path.with_file_name(format!(
-        "{}.corrupt-{ts}",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    let ts = Utc::now().timestamp_millis();
+    let base_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut backup = path.with_file_name(format!("{base_name}.corrupt-{ts}"));
+    let mut suffix = 1u32;
+    while backup.exists() {
+        backup = path.with_file_name(format!("{base_name}.corrupt-{ts}-{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
     match fs::rename(path, &backup) {
         Ok(()) => tracing::warn!(
             "Corrupt {kind} at {} ({err}); moved aside to {}",
@@ -120,7 +124,7 @@ pub enum BlockKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryItem {
     pub workshop_id: u64,
-    pub package_id: Option<String>,
+    pub package_id: Option<PackageId>,
     pub title: String,
     pub action: ChangeKind,
     #[serde(default)]
@@ -655,5 +659,22 @@ mod tests {
             .filter(|n| n.contains(".corrupt-"))
             .collect();
         assert_eq!(quarantined.len(), 2, "expected both corrupt files quarantined: {quarantined:?}");
+
+        // Two rapid corruptions of the same file within the same millisecond must keep both backups.
+        fs::write(dirs.history_file(), "{ broken 2").unwrap();
+        let _ = HistoryStore::load(&dirs).unwrap();
+        fs::write(dirs.history_file(), "{ broken 3").unwrap();
+        let _ = HistoryStore::load(&dirs).unwrap();
+        let history_backups: Vec<String> = fs::read_dir(&dirs.data_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("history.json.corrupt-"))
+            .collect();
+        assert_eq!(
+            history_backups.len(),
+            3,
+            "rapid consecutive corruptions must never overwrite prior quarantine backups: {history_backups:?}"
+        );
     }
 }

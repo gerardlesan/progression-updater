@@ -95,7 +95,9 @@ pub fn check_outdated_filtered(
     cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
     skip_current: &HashMap<u64, i64>,
 ) -> Result<OutdatedCheck> {
-    let acf = paths.appworkshop_acf_path();
+    let acf = paths
+        .appworkshop_acf_path()
+        .context("could not locate appworkshop_294100.acf relative to workshop content dir")?;
     let text = fs::read_to_string(&acf)
         .with_context(|| format!("could not read {}", acf.display()))?;
     let mut installed = parse_installed_items(&text);
@@ -185,6 +187,9 @@ pub struct UpdateOutcome {
     /// True only when the Web API check completed without errors (used to gate
     /// caching a clean check so outages never suppress Launch updates).
     pub web_ok: bool,
+    /// True when this run opened a `--steamworks-host` session (so pre-launch
+    /// callers know whether to wait out Steam's helper exit grace).
+    pub opened_steamworks: bool,
 }
 
 impl UpdateOutcome {
@@ -196,23 +201,55 @@ impl UpdateOutcome {
         match (updated, failed) {
             (0, 0) => None,
             (u, 0) => Some(format!("Updated {u} {} to the newest version", noun(u))),
-            (0, f) => Some(format!("{f} {} could not be updated: {}", noun(f), self.failed[0].2)),
-            (u, f) => Some(format!("Updated {u} {}, {f} could not be updated", noun(u))),
+            (0, f) => Some(format!(
+                "{f} {} could not be updated: {}",
+                noun(f),
+                self.failed[0].2
+            )),
+            (u, f) => Some(format!(
+                "Updated {u} {}, {f} could not be updated",
+                noun(u)
+            )),
         }
     }
+
+    /// Short clause for combining with an Apply/Rollback summary toast, or `None`
+    /// when no mods were updated and none failed.
+    pub fn summary_clause(&self) -> Option<String> {
+        let noun = |n: usize| if n == 1 { "mod" } else { "mods" };
+        match (self.updated.len(), self.failed.len()) {
+            (0, 0) => None,
+            (u, 0) => Some(format!("and updated {u} {}", noun(u))),
+            (0, f) => Some(format!("({f} {} failed to update)", noun(f))),
+            (u, f) => Some(format!("updated {u} ({f} failed to update)")),
+        }
+    }
+}
+
+/// Inputs for [`update_mods`].
+pub struct UpdateModsRequest<'a> {
+    pub paths: &'a ResolvedPaths,
+    pub dirs: &'a AppDirs,
+    pub client: Option<&'a SteamWebClient>,
+    pub cached: Option<&'a HashMap<u64, Arc<WorkshopItemMeta>>>,
+    pub skip_current: &'a HashMap<u64, i64>,
+    pub first_label: &'a str,
 }
 
 /// Finds outdated Workshop mods and has Steam download their newest versions.
 /// Steam must be running and RimWorld must not be loading mods yet.
 pub fn update_mods(
-    paths: &ResolvedPaths,
-    dirs: &AppDirs,
-    client: Option<&SteamWebClient>,
-    cached: Option<&HashMap<u64, Arc<WorkshopItemMeta>>>,
-    skip_current: &HashMap<u64, i64>,
-    first_label: &str,
+    req: UpdateModsRequest<'_>,
     emit: impl FnMut(Progress) + Send + 'static,
 ) -> Result<UpdateOutcome> {
+    let UpdateModsRequest {
+        paths,
+        dirs,
+        client,
+        cached,
+        skip_current,
+        first_label,
+    } = req;
     let timings = progress::timings(&dirs.data_dir);
     let mut tracker = Tracker::new(&timings, &[UPDATE_CHECK, STEAM_OPEN, BATCH, UPDATE_FINISH], emit);
     tracker.set_secs(BATCH, timings.get(progress::ITEM_DOWNLOAD) * 3.0);
@@ -243,6 +280,7 @@ pub fn update_mods(
         format!("Connecting to Steam to update {n} {}…", if n == 1 { "mod" } else { "mods" }),
     );
     let session = SteamUgcSession::open(&paths.steam_api_lib_path)?;
+    outcome.opened_steamworks = true;
     let titles: HashMap<u64, String> = check.outdated.iter().cloned().collect();
     tracker.enter_keep_label(BATCH);
     let stats = session.update_batch(
@@ -277,7 +315,7 @@ pub fn update_mods(
 /// Modification time of `appworkshop_294100.acf`, used to detect whether Steam
 /// touched installed Workshop items since the last clean update check.
 pub fn appworkshop_mtime(paths: &ResolvedPaths) -> Option<std::time::SystemTime> {
-    fs::metadata(paths.appworkshop_acf_path()).ok()?.modified().ok()
+    fs::metadata(paths.appworkshop_acf_path()?).ok()?.modified().ok()
 }
 
 // ─── The game build ───
@@ -346,7 +384,7 @@ pub fn parse_game_build(text: &str) -> Option<GameBuild> {
 }
 
 pub fn read_game_build(paths: &ResolvedPaths) -> Option<GameBuild> {
-    parse_game_build(&fs::read_to_string(paths.appmanifest_path()).ok()?)
+    parse_game_build(&fs::read_to_string(paths.appmanifest_path()?).ok()?)
 }
 
 #[cfg(test)]

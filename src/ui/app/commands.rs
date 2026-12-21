@@ -194,10 +194,10 @@ impl ProgressionApp {
         }
         let selection = self.selections.get(GridKind::Delta);
         let items: Vec<SyncActionItem> = self
-            .snapshot
-            .pending
-            .iter()
-            .filter(|c| selection.contains(&c.workshop_id.to_string()))
+            .grids
+            .get(GridKind::Delta)
+            .selected_visible_rows(selection)
+            .filter_map(|row| self.snapshot.pending.get(row.src_idx))
             .map(|c| SyncActionItem {
                 workshop_id: c.workshop_id,
                 title: c.title.clone(),
@@ -250,13 +250,11 @@ impl ProgressionApp {
         };
         let data = self.grids.get(kind);
         let selection = self.selections.get(kind);
-        data.order
-            .iter()
-            .map(|&i| &data.rows[i])
-            .filter(|r| selection.contains(r.key.as_ref()) && !r.locked)
+        data.selected_visible_rows(selection)
+            .filter(|r| !r.locked)
             .filter_map(|r| r.package_id.as_ref())
             .filter(|pkg| !is_protected_package_id(pkg) && mods_cfg.contains(pkg))
-            .cloned()
+            .map(|pkg| pkg.as_str().to_string())
             .collect()
     }
 

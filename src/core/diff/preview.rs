@@ -4,6 +4,7 @@ use super::{
 };
 use crate::app_meta::workshop_url;
 use crate::core::state_store::{ChangeKind, WorkshopItemMeta};
+use crate::model::ids::PackageId;
 use crate::rimworld::local_mods::{
     LocalModIndex, LocalModInfo, ModDependency, ModSource, read_about_description,
 };
@@ -18,7 +19,7 @@ pub struct ModPreviewData {
     pub key: String,
     pub title: String,
     pub workshop_id: Option<u64>,
-    pub package_id: Option<String>,
+    pub package_id: Option<PackageId>,
     pub author: Option<String>,
     pub description: String,
     pub source_label: String,
@@ -104,8 +105,7 @@ impl DiffSnapshot {
         thumbnails_dir: &Path,
     ) -> ModPreviewData {
         let local = local_index
-            .by_package_id
-            .get(item.package_id.as_str())
+            .get_by_package(&item.package_id)
             .map(Arc::as_ref);
         let meta = item
             .workshop_id
@@ -132,8 +132,7 @@ impl DiffSnapshot {
         thumbnails_dir: &Path,
     ) -> ModPreviewData {
         let local = local_index
-            .by_package_id
-            .get(item.package_id.as_str())
+            .get_by_package(&item.package_id)
             .map(Arc::as_ref);
         let meta = item
             .workshop_id
@@ -195,7 +194,7 @@ struct PreviewBuildArgs<'a> {
     local: Option<&'a LocalModInfo>,
     meta: Option<&'a WorkshopItemMeta>,
     workshop_id: Option<u64>,
-    package_id: Option<String>,
+    package_id: Option<PackageId>,
     source_label: &'a str,
     status_label: &'a str,
     change_kind: Option<ChangeKind>,
@@ -219,7 +218,7 @@ fn build_preview(args: PreviewBuildArgs<'_>) -> ModPreviewData {
         .map(|m| m.title.clone())
         .filter(|t| !t.trim().is_empty())
         .or_else(|| local.map(|l| l.name.clone()))
-        .or_else(|| package_id.clone())
+        .or_else(|| package_id.as_ref().map(|p| p.as_str().to_string()))
         .or_else(|| workshop_id.map(|w| format!("Workshop #{w}")))
         .unwrap_or_else(|| "Unknown Mod".to_string());
 

@@ -28,7 +28,7 @@
         )
         .unwrap();
 
-        let res = inspect_active_folders(&[LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() }], &HashSet::new());
+        let res = inspect_active_folders(&[LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() }], &PackageSet::new());
         assert!(!res.defs.iter().any(|d| d.def_name == "ShouldBeSkipped"));
         let mote = res.defs.iter().find(|d| d.def_name == "MoteGlint").unwrap();
         assert_eq!(mote.risk, DefRisk::NeverSaved);
@@ -57,7 +57,7 @@
         )
         .unwrap();
 
-        let res = inspect_active_folders(&[LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() }], &HashSet::new());
+        let res = inspect_active_folders(&[LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() }], &PackageSet::new());
         assert_eq!(res.scalar_patch_ops, 1);
         assert_eq!(res.custom_structural_patch_ops, 0);
     }
@@ -68,7 +68,7 @@
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         }
-        let active: HashSet<String> = active.iter().map(|s| s.to_string()).collect();
+        let active: PackageSet = active.iter().map(crate::model::ids::PackageId::new).collect();
         inspect_active_folders(&[LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() }], &active)
     }
 
@@ -160,16 +160,35 @@
                 let mut out = XmlInspection::default();
                 let mut seen_defs = HashSet::new();
                 let mut seen_implicit = HashSet::new();
+                let empty_active = PackageSet::new();
                 DefsFile {
-                    active: &HashSet::new(),
+                    active: &empty_active,
                     folder_gates: &[],
                     out: &mut out,
                     seen_defs: &mut seen_defs,
                     seen_implicit: &mut seen_implicit,
                 }
                 .parse(&raw);
-                parse_patches_xml(&raw, &HashSet::new(), &mut out);
+                parse_patches_xml(&raw, &empty_active, &mut out);
             }
         }
+    }
+
+    #[test]
+    fn records_non_utf8_defs_and_patches_xml_without_dropping_valid_files() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("Defs")).unwrap();
+        fs::create_dir_all(tmp.path().join("Patches")).unwrap();
+        fs::write(tmp.path().join("Defs/good.xml"), "<Defs><FactionDef><defName>ValidFac</defName></FactionDef></Defs>").unwrap();
+        fs::write(tmp.path().join("Defs/bad.xml"), [0xff, 0xfe, b'<']).unwrap();
+        fs::write(tmp.path().join("Patches/bad_patch.xml"), [0xff, 0xfe, b'<']).unwrap();
+
+        let res = inspect_active_folders(
+            &[LoadFolder { path: tmp.path().to_path_buf(), gates: Vec::new() }],
+            &PackageSet::new(),
+        );
+        assert!(res.defs.iter().any(|d| d.def_name == "ValidFac"));
+        assert_eq!(res.unreadable_xml, vec!["Defs/bad.xml", "Patches/bad_patch.xml"]);
+        assert!(res.has_any_code_or_xml());
     }
 

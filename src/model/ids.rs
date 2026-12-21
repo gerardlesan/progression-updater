@@ -40,9 +40,104 @@ impl PackageId {
         strip_steam_suffix(&self.0)
     }
 
+    /// Returns the `_steam`-toggled twin (`foo.bar` ↔ `foo.bar_steam`).
+    pub fn steam_twin(&self) -> Self {
+        let base = self.base_without_steam();
+        if base.len() != self.0.len() {
+            Self(base.to_string())
+        } else {
+            Self(format!("{base}_steam"))
+        }
+    }
+
     /// True if `self` and `other` refer to the same mod, ignoring an optional `_steam` suffix.
     pub fn matches_steam_variant(&self, other: &Self) -> bool {
         self.base_without_steam() == other.base_without_steam()
+    }
+}
+
+/// A set of normalized [`PackageId`]s whose membership lookups automatically match
+/// RimWorld's optional `_steam` suffix in both directions (`foo.bar` ↔ `foo.bar_steam`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageSet {
+    exact: HashSet<PackageId>,
+}
+
+impl PackageSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            exact: HashSet::with_capacity(cap),
+        }
+    }
+
+    pub fn insert(&mut self, id: PackageId) -> bool {
+        self.exact.insert(id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.exact.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PackageId> {
+        self.exact.iter()
+    }
+
+    /// True if `id` or its `_steam` twin is in the set.
+    pub fn contains(&self, id: &PackageId) -> bool {
+        self.active_spelling_lower(id.as_str()).is_some()
+    }
+
+    /// True if `raw` (trimmed & lowercased) or its `_steam` twin is in the set.
+    pub fn contains_str(&self, raw: &str) -> bool {
+        self.active_spelling(raw).is_some()
+    }
+
+    /// Returns the exact spelling stored in the set matching `pkg` (or its `_steam` twin),
+    /// with zero allocation on the exact lowercased match path.
+    pub fn active_spelling(&self, pkg: &str) -> Option<&str> {
+        let trimmed = pkg.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return self.active_spelling_lower(trimmed);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.active_spelling_lower(&lower)
+    }
+
+    fn active_spelling_lower(&self, lower: &str) -> Option<&str> {
+        if let Some(hit) = self.exact.get(lower) {
+            return Some(hit.as_str());
+        }
+        let base = strip_steam_suffix(lower);
+        if base.len() != lower.len() {
+            return self.exact.get(base).map(PackageId::as_str);
+        }
+        let with_steam = format!("{base}_steam");
+        self.exact.get(with_steam.as_str()).map(PackageId::as_str)
+    }
+}
+
+impl FromIterator<PackageId> for PackageSet {
+    fn from_iter<T: IntoIterator<Item = PackageId>>(iter: T) -> Self {
+        Self {
+            exact: iter.into_iter().collect(),
+        }
+    }
+}
+
+impl Extend<PackageId> for PackageSet {
+    fn extend<T: IntoIterator<Item = PackageId>>(&mut self, iter: T) {
+        self.exact.extend(iter);
     }
 }
 
@@ -250,5 +345,47 @@ mod tests {
         let back: WorkshopId = serde_json::from_str("2009463077").unwrap();
         assert_eq!(back, id);
         assert!(serde_json::from_str::<WorkshopId>("0").is_err());
+    }
+
+    #[test]
+    fn property_package_set_matches_steam_variants_symmetrically() {
+        let mut seed: u64 = 0x243f_6a88_85a3_08d3;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let bases = ["author.alpha", "ludeon.rimworld", "mod.with.dots", "x.y_z"];
+        for _ in 0..200 {
+            let mut set = PackageSet::new();
+            let mut included_bases = Vec::new();
+            for base in bases {
+                if next() % 2 == 0 {
+                    let stored = if next() % 2 == 0 {
+                        format!("  {}_STEAM\t", base.to_ascii_uppercase())
+                    } else {
+                        base.to_ascii_uppercase()
+                    };
+                    let id = PackageId::new(&stored);
+                    assert_eq!(id.as_str(), id.as_str().trim().to_ascii_lowercase());
+                    assert_eq!(id.steam_twin().steam_twin(), id);
+                    set.insert(id);
+                    included_bases.push(base);
+                }
+            }
+            for base in bases {
+                let expected = included_bases.contains(&base);
+                let plain = PackageId::new(base);
+                let steam = PackageId::new(format!("{base}_steam"));
+                assert_eq!(set.contains(&plain), expected);
+                assert_eq!(set.contains(&steam), expected);
+                assert_eq!(set.contains_str(&format!(" {} ", base.to_ascii_uppercase())), expected);
+                assert_eq!(
+                    set.contains_str(&format!("{}_STEAM", base.to_ascii_uppercase())),
+                    expected
+                );
+                assert!(plain.matches_steam_variant(&steam));
+                assert!(steam.matches_steam_variant(&plain));
+            }
+        }
     }
 }

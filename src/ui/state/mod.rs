@@ -7,7 +7,9 @@ mod selection;
 mod undo;
 
 pub use feedback::{Feedback, Toast, Tone};
-pub use grid_model::{Column, GridData, GridKind, GridRow, Tab, build_rows};
+pub use grid_model::{
+    Column, GridData, GridKind, GridRow, Tab, build_rows, is_removal_safety_eligible,
+};
 pub use meter::Meter;
 pub use selection::Selection;
 pub use undo::{UndoOp, UndoStack};

@@ -217,7 +217,7 @@ impl ProgressionApp {
                 enabled: true,
                 danger: false,
                 run: Box::new(move |this, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(pkg.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(pkg.to_string()));
                     this.show_toast_and_wake(format!("Copied {pkg}"), Tone::Info, false, cx);
                 }),
             }));

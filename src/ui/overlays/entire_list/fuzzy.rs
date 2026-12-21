@@ -66,6 +66,8 @@ mod tests {
             can_disable: true,
             in_upstream_pack: true,
             time_updated: None,
+            disk_size: None,
+            disk_time_updated: None,
             warnings: vec![],
         }
     }

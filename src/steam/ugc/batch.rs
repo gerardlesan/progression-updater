@@ -1,7 +1,4 @@
-use super::eval::{
-    InstallTickCtx, PollTargets, UpdateTickCtx, bump_sibling_clocks, collect_poll_targets,
-    eval_installs, eval_settling_removals, eval_updates, prescan_downloads,
-};
+use super::eval::{PollTargets, TickEnv, TickScratch, collect_poll_targets};
 use super::progress::{BatchLabelCtx, BatchScale, DownloadLoad, batch_load, format_batch_label};
 use super::protocol::{ApiCallStatus, ItemPoll};
 use super::rpc::{dispatch_rpc_window, poll_in_flight_rpcs};
@@ -236,19 +233,19 @@ struct PollEvalResult {
     retrigger_dls: Vec<u64>,
 }
 
-struct BatchLoopState {
-    pending_removals: Vec<PendingRemoval>,
-    pending_installs: Vec<PendingInstall>,
-    pending_updates: Vec<PendingUpdate>,
-    scale: BatchScale,
+pub(super) struct BatchLoopState {
+    pub(super) pending_removals: Vec<PendingRemoval>,
+    pub(super) pending_installs: Vec<PendingInstall>,
+    pub(super) pending_updates: Vec<PendingUpdate>,
+    pub(super) scale: BatchScale,
     stats: BatchStats,
     start: Instant,
     prev_tick: Instant,
     finished: usize,
     utils_available: bool,
     next_fallback_dispatch: Instant,
-    batch_dl_progress_at: Instant,
-    last_retrigger_at: Instant,
+    pub(super) batch_dl_progress_at: Instant,
+    pub(super) last_retrigger_at: Instant,
 }
 
 impl BatchLoopState {
@@ -311,17 +308,9 @@ impl BatchLoopState {
         retrigger_interval: Duration,
         on_event: &mut impl FnMut(SyncBatchEvent),
     ) -> PollEvalResult {
-        let mut retrigger_dls: Vec<u64> = Vec::new();
-        let mut active_downloads = 0usize;
-        let mut spotlight_dl: Option<(bool, String, u64, u64)> = None;
+        let mut scratch = TickScratch::default();
 
-        let rem_done = eval_settling_removals(
-            &mut self.pending_removals,
-            &targets.rem_indices,
-            polls,
-            spec,
-            now,
-        );
+        let rem_done = self.eval_settling_removals(&targets.rem_indices, polls, spec, now);
         let mut completed = drain_completed_removals(
             &mut self.pending_removals,
             rem_done,
@@ -333,11 +322,9 @@ impl BatchLoopState {
         );
 
         let ins_poll_offset = targets.rem_indices.len();
-        let (any_download_active, any_byte_progress) = prescan_downloads(
-            &self.pending_installs,
+        let (any_download_active, any_byte_progress) = self.prescan_downloads(
             &targets.ins_indices,
             ins_poll_offset,
-            &self.pending_updates,
             targets.update_offset,
             polls,
         );
@@ -345,28 +332,16 @@ impl BatchLoopState {
             self.batch_dl_progress_at = now;
         }
 
-        let mut ins_ctx = InstallTickCtx {
-            polls: &polls[ins_poll_offset..],
-            poll_indices: &targets.ins_indices,
-            est: &spec.estimate,
-            scale: &mut self.scale,
+        let env = TickEnv {
             spec,
             now,
             any_download_active,
             retrigger_interval,
-            batch_dl_progress_at: &mut self.batch_dl_progress_at,
-            last_retrigger_at: &mut self.last_retrigger_at,
-            retrigger_dls: &mut retrigger_dls,
-            active_downloads: &mut active_downloads,
-            spotlight_dl: &mut spotlight_dl,
         };
-        let (ins_done, active_dl_timed_out) = eval_installs(&mut self.pending_installs, &mut ins_ctx);
+        let (ins_done, active_dl_timed_out) =
+            self.eval_installs(&polls[ins_poll_offset..], &targets.ins_indices, &env, &mut scratch);
         if active_dl_timed_out {
-            bump_sibling_clocks(
-                &mut self.pending_installs,
-                &mut self.pending_updates,
-                self.batch_dl_progress_at,
-            );
+            self.bump_sibling_clocks(self.batch_dl_progress_at);
         }
         completed |= drain_completed_installs(
             &mut self.pending_installs,
@@ -378,29 +353,14 @@ impl BatchLoopState {
             on_event,
         );
 
-        let mut update_ctx = UpdateTickCtx {
-            polls: &polls[targets.update_offset..],
-            est: &spec.estimate,
-            scale: &mut self.scale,
-            spec,
-            now,
-            any_download_active,
-            queue_busy: any_download_active || active_dl_timed_out,
-            retrigger_interval,
-            batch_dl_progress_at: &mut self.batch_dl_progress_at,
-            last_retrigger_at: &mut self.last_retrigger_at,
-            retrigger_dls: &mut retrigger_dls,
-            active_downloads: &mut active_downloads,
-            spotlight_dl: &mut spotlight_dl,
-        };
-        let (upd_done, update_active_timed_out) =
-            eval_updates(&mut self.pending_updates, &mut update_ctx);
+        let (upd_done, update_active_timed_out) = self.eval_updates(
+            &polls[targets.update_offset..],
+            &env,
+            any_download_active || active_dl_timed_out,
+            &mut scratch,
+        );
         if update_active_timed_out {
-            bump_sibling_clocks(
-                &mut self.pending_installs,
-                &mut self.pending_updates,
-                self.batch_dl_progress_at,
-            );
+            self.bump_sibling_clocks(self.batch_dl_progress_at);
         }
         completed |= drain_completed_updates(
             &mut self.pending_updates,
@@ -414,9 +374,9 @@ impl BatchLoopState {
 
         PollEvalResult {
             completed,
-            active_downloads,
-            spotlight_dl,
-            retrigger_dls,
+            active_downloads: scratch.active_downloads,
+            spotlight_dl: scratch.spotlight_dl,
+            retrigger_dls: scratch.retrigger_dls,
         }
     }
 

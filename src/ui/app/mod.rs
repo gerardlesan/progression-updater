@@ -23,7 +23,9 @@ use crate::progress::Progress;
 use crate::sync::DeleteTarget;
 use crate::ui::discovery::{CarouselThumbJob, DiscoveryCarousel, spawn_carousel_thumb_pool};
 use crate::ui::overlays::SettingsForm;
-use crate::ui::preview::{BannerThumb, BbBlock, PreviewImageCache, PreviewPane, parse_bbcode};
+use crate::ui::preview::{
+    BannerThumb, BbBlock, PreviewImageCache, PreviewPane, new_preview_image_cache, parse_bbcode,
+};
 use crate::ui::state::{Feedback, GridData, GridKind, Meter, Selection, Tab, Toast, UndoStack};
 use crate::ui::theme::palette;
 use async_channel::{Receiver, Sender};
@@ -310,7 +312,7 @@ impl ProgressionApp {
         let carousel_thumb_tx = spawn_carousel_thumb_pool(event_tx.clone(), shutdown.clone());
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let preview_image_cache = PreviewImageCache::new(cx);
+        let preview_image_cache = new_preview_image_cache(cx);
         let discovery = {
             let tx = carousel_thumb_tx.clone();
             let dir = dirs.carousel_thumbs_dir.clone();

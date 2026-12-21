@@ -5,6 +5,9 @@
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use crate::util::fs_xml::{strip_bom, unwind_tag_stack};
+pub(crate) use crate::util::fs_xml::find_child_ci;
+use crate::util::version::{parse_version_key, pick_version_bucket};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,7 +84,7 @@ fn parse_load_folders_xml(
     target_version: Option<&str>,
     active_packages: &HashSet<String>,
 ) -> Vec<LoadFolder> {
-    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = false;
@@ -128,11 +131,7 @@ fn parse_load_folders_xml(
                 {
                     push_rule(&mut buckets, &mut default_bucket, ver, rule);
                 }
-                if let Some(pos) = stack.iter().rposition(|t| t == &tag) {
-                    stack.truncate(pos);
-                } else {
-                    stack.pop();
-                }
+                unwind_tag_stack(&mut stack, &tag);
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -247,18 +246,7 @@ fn rule_matches(rule: &FolderRule, active_packages: &HashSet<String>) -> bool {
 }
 
 pub(crate) fn pkg_is_active(pkg: &str, active_packages: &HashSet<String>) -> bool {
-    if active_packages.contains(pkg) {
-        return true;
-    }
-    // RimWorld allows `_steam` suffix matching in LoadFolders conditions.
-    if let Some(base) = pkg.strip_suffix("_steam") {
-        if active_packages.contains(base) {
-            return true;
-        }
-    } else if active_packages.contains(&format!("{pkg}_steam")) {
-        return true;
-    }
-    false
+    active_spelling(pkg, active_packages).is_some()
 }
 
 fn resolve_rel_path(mod_dir: &Path, raw: &str) -> PathBuf {
@@ -340,57 +328,7 @@ fn default_load_folders(mod_dir: &Path, target_version: Option<&str>) -> Vec<Pat
     out
 }
 
-pub(crate) fn find_child_ci(dir: &Path, target_lower: &str) -> Option<PathBuf> {
-    let rd = fs::read_dir(dir).ok()?;
-    for entry in rd.flatten() {
-        if let Some(name) = entry.file_name().to_str()
-            && name.eq_ignore_ascii_case(target_lower)
-        {
-            return Some(entry.path());
-        }
-    }
-    None
-}
 
-fn parse_version_key(tag: &str) -> (u32, u32) {
-    let stripped = tag.trim().trim_start_matches(['v', 'V']);
-    let mut parts = stripped.split('.');
-    let major = match parts.next().and_then(|s| s.parse::<u32>().ok()) {
-        Some(v) => v,
-        None => return (0, 0),
-    };
-    let minor = match parts.next().and_then(|s| s.parse::<u32>().ok()) {
-        Some(v) => v,
-        None => return (0, 0),
-    };
-    (major, minor)
-}
-
-fn pick_version_bucket<'a, T>(
-    buckets: &'a BTreeMap<String, Vec<T>>,
-    target_version: Option<&str>,
-) -> Option<&'a Vec<T>> {
-    if buckets.is_empty() {
-        return None;
-    }
-    if let Some(target) = target_version {
-        let tk = parse_version_key(target);
-        if let Some((_, list)) = buckets.iter().find(|(k, _)| parse_version_key(k) == tk) {
-            return Some(list);
-        }
-        if let Some((_, list)) = buckets
-            .iter()
-            .filter(|(k, _)| parse_version_key(k) <= tk)
-            .max_by_key(|(k, _)| parse_version_key(k))
-        {
-            return Some(list);
-        }
-    }
-    buckets
-        .iter()
-        .max_by_key(|(k, _)| parse_version_key(k))
-        .map(|(_, list)| list)
-}
 
 #[cfg(test)]
 mod tests {

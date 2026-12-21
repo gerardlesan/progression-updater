@@ -38,6 +38,10 @@ const FRESH_CACHE_AGE_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstalledItem {
+    /// Installed size in bytes from `WorkshopItemsInstalled.size`.
+    pub size: u64,
+    /// Pending download size in bytes from `WorkshopItemsInstalled.BytesToDownload`.
+    pub bytes_to_download: u64,
     /// `timeupdated` of the copy on disk.
     pub time_updated: i64,
     pub manifest: String,
@@ -82,12 +86,7 @@ impl InstalledItem {
 }
 
 pub fn appworkshop_path(paths: &ResolvedPaths) -> PathBuf {
-    paths
-        .workshop_content_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(|w| w.join(format!("appworkshop_{RIMWORLD_APP_ID}.acf")))
-        .unwrap_or_default()
+    paths.appworkshop_acf_path()
 }
 
 /// Installed Workshop items from `appworkshop_<appid>.acf`.
@@ -101,6 +100,8 @@ pub fn parse_installed_items(text: &str) -> HashMap<u64, InstalledItem> {
         for (key, node) in installed.entries() {
             let Ok(wid) = key.parse::<u64>() else { continue };
             let item = items.entry(wid).or_default();
+            item.size = node.u64("size").unwrap_or(0);
+            item.bytes_to_download = node.u64("BytesToDownload").unwrap_or(0);
             item.time_updated = node.int("timeupdated").unwrap_or(0);
             item.manifest = node.str("manifest").unwrap_or_default().to_string();
         }
@@ -398,13 +399,7 @@ impl GameBuild {
 }
 
 pub fn appmanifest_path(paths: &ResolvedPaths) -> PathBuf {
-    // <library>/steamapps/common/RimWorld → <library>/steamapps
-    paths
-        .rimworld_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(|steamapps| steamapps.join(format!("appmanifest_{RIMWORLD_APP_ID}.acf")))
-        .unwrap_or_default()
+    paths.appmanifest_path()
 }
 
 // Steam `EAppState` bits that mean an update is due or under way.

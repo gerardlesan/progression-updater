@@ -1,5 +1,9 @@
 use crate::config::ResolvedPaths;
+use crate::mod_updates::parse_installed_items;
 use crate::mods_config::ModOrderHints;
+use crate::util::fs_xml::{find_child_ci, read_dir_sorted, strip_bom, unwind_tag_stack};
+use crate::util::parallel::parallel_map;
+use crate::util::version::{parse_version_key, pick_version_bucket};
 use anyhow::Result;
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -75,12 +79,9 @@ impl LocalModIndex {
 
     pub fn scan_for_version(paths: &ResolvedPaths, target_version: Option<&str>) -> Self {
         let mut index = Self::default();
-        let acf_meta = paths
-            .workshop_content_dir
-            .parent()
-            .and_then(Path::parent)
-            .map(|w| w.join(format!("appworkshop_{}.acf", crate::app_meta::RIMWORLD_APP_ID)))
-            .map(|p| parse_appworkshop_acf(&p))
+        let acf_meta = fs::read_to_string(paths.appworkshop_acf_path())
+            .ok()
+            .map(|raw| parse_installed_items(&raw))
             .unwrap_or_default();
 
         // 1. Official Data/ (Core + DLCs)
@@ -118,57 +119,33 @@ impl LocalModIndex {
                 })
                 .collect();
 
-            if !entries.is_empty() {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .clamp(1, 8)
-                    .min(entries.len());
-                let chunk_size = entries.len().div_ceil(workers);
-                let mut parsed_chunks: Vec<Vec<LocalModInfo>> = Vec::with_capacity(workers);
-
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for chunk in entries.chunks(chunk_size) {
-                        let acf_ref = &acf_meta;
-                        handles.push(scope.spawn(move || {
-                            let mut local_out = Vec::with_capacity(chunk.len());
-                            for (entry, wid) in chunk {
-                                if let Some(mut info) = parse_mod_folder_for_version(
-                                    entry,
-                                    ModSource::Workshop,
-                                    Some(*wid),
-                                    target_version,
-                                ) {
-                                    if let Some(acf) = acf_ref.get(wid) {
-                                        if acf.size > 0 {
-                                            info.disk_size = Some(acf.size);
-                                        }
-                                        if acf.time_updated > 0 {
-                                            info.disk_time_updated = Some(acf.time_updated);
-                                        }
-                                    }
-                                    // Descriptions are loaded lazily from Steam cache or About.xml
-                                    // only for the single previewed mod, saving megabytes of RAM.
-                                    info.description = String::new();
-                                    local_out.push(info);
-                                }
-                            }
-                            local_out
-                        }));
+            let parsed = parallel_map(&entries, 8, |(entry, wid)| {
+                let mut info = parse_mod_folder_for_version(
+                    entry,
+                    ModSource::Workshop,
+                    Some(*wid),
+                    target_version,
+                )?;
+                if let Some(acf) = acf_meta.get(wid) {
+                    if acf.size > 0 {
+                        info.disk_size = Some(acf.size);
                     }
-                    for h in handles {
-                        if let Ok(list) = h.join() {
-                            parsed_chunks.push(list);
-                        }
-                    }
-                });
-
-                for list in parsed_chunks {
-                    for info in list {
-                        index.insert(info);
+                    let ts = if acf.time_updated > 0 {
+                        acf.time_updated
+                    } else {
+                        acf.latest_time_updated
+                    };
+                    if ts > 0 {
+                        info.disk_time_updated = Some(ts);
                     }
                 }
+                // Descriptions are loaded lazily from Steam cache or About.xml
+                // only for the single previewed mod, saving megabytes of RAM.
+                info.description = String::new();
+                Some(info)
+            });
+            for info in parsed.into_iter().flatten() {
+                index.insert(info);
             }
         }
 
@@ -218,19 +195,6 @@ pub fn read_about_description(mod_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    dirs
-}
-
 pub fn find_about_xml(mod_dir: &Path) -> Option<PathBuf> {
     // Fast path for standard capitalization
     let fast = mod_dir.join("About").join("About.xml");
@@ -248,18 +212,6 @@ pub fn find_preview_image(mod_dir: &Path) -> Option<PathBuf> {
             && p.is_file()
         {
             return Some(p);
-        }
-    }
-    None
-}
-
-fn find_child_ci(dir: &Path, target_lower: &str) -> Option<PathBuf> {
-    let rd = fs::read_dir(dir).ok()?;
-    for entry in rd.flatten() {
-        if let Some(name) = entry.file_name().to_str()
-            && name.eq_ignore_ascii_case(target_lower)
-        {
-            return Some(entry.path());
         }
     }
     None
@@ -286,101 +238,6 @@ pub fn parse_mod_folder_for_version(
     info.preview_image_path = find_preview_image(mod_dir);
     info.disk_time_updated = file_mtime_unix(&about_path).or_else(|| file_mtime_unix(mod_dir));
     Some(info)
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AcfItemInfo {
-    pub size: u64,
-    pub time_updated: i64,
-}
-
-/// Parses Steam's `appworkshop_<appid>.acf` (VDF format) for installed Workshop item
-/// sizes and `timeupdated` timestamps, so even unlisted/deleted (`result == 9`) mods
-/// display real Size and Last Updated values.
-pub fn parse_appworkshop_acf(path: &Path) -> HashMap<u64, AcfItemInfo> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    parse_appworkshop_acf_str(&raw)
-}
-
-pub fn parse_appworkshop_acf_str(raw: &str) -> HashMap<u64, AcfItemInfo> {
-    let mut map: HashMap<u64, AcfItemInfo> = HashMap::new();
-    let mut section_stack: Vec<String> = Vec::new();
-    let mut pending_key: Option<String> = None;
-
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "{" {
-            let key = pending_key.take().unwrap_or_default();
-            section_stack.push(key);
-            continue;
-        }
-        if line == "}" {
-            section_stack.pop();
-            pending_key = None;
-            continue;
-        }
-        let tokens = parse_vdf_quoted_tokens(line);
-        if tokens.len() == 1 {
-            pending_key = Some(tokens[0].clone());
-        } else if tokens.len() >= 2 {
-            pending_key = None;
-            // Inside WorkshopItemsInstalled -> <wid> or WorkshopItemDetails -> <wid>
-            if section_stack.len() >= 3 {
-                let parent = section_stack[section_stack.len() - 2].as_str();
-                let wid_str = section_stack[section_stack.len() - 1].as_str();
-                if matches!(parent, "WorkshopItemsInstalled" | "WorkshopItemDetails")
-                    && let Ok(wid) = wid_str.parse::<u64>()
-                {
-                    let entry = map.entry(wid).or_default();
-                    let k = tokens[0].as_str();
-                    let v = tokens[1].as_str();
-                    if k.eq_ignore_ascii_case("size")
-                        && let Ok(sz) = v.parse::<u64>()
-                        && sz > 0
-                    {
-                        entry.size = sz;
-                    } else if (k.eq_ignore_ascii_case("timeupdated")
-                        || k.eq_ignore_ascii_case("latest_timeupdated"))
-                        && let Ok(ts) = v.parse::<i64>()
-                        && ts > 0
-                        && entry.time_updated == 0
-                    {
-                        entry.time_updated = ts;
-                    }
-                }
-            }
-        }
-    }
-
-    map
-}
-
-fn parse_vdf_quoted_tokens(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            let mut tok = String::new();
-            while let Some(ch) = chars.next() {
-                if ch == '\\' {
-                    if let Some(esc) = chars.next() {
-                        tok.push(esc);
-                    }
-                } else if ch == '"' {
-                    break;
-                } else {
-                    tok.push(ch);
-                }
-            }
-            out.push(tok);
-        }
-    }
-    out
 }
 
 fn file_mtime_unix(path: &Path) -> Option<i64> {
@@ -411,16 +268,6 @@ fn dir_size_bytes(dir: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-#[allow(dead_code)]
-pub fn parse_about_xml(
-    raw: &str,
-    source: ModSource,
-    workshop_id: Option<u64>,
-    folder_path: &Path,
-) -> Result<LocalModInfo> {
-    parse_about_xml_for_version(raw, source, workshop_id, folder_path, None)
-}
-
 pub fn parse_about_xml_for_version(
     raw: &str,
     source: ModSource,
@@ -428,7 +275,7 @@ pub fn parse_about_xml_for_version(
     folder_path: &Path,
     target_version: Option<&str>,
 ) -> Result<LocalModInfo> {
-    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = false;
@@ -493,11 +340,7 @@ pub fn parse_about_xml_for_version(
                         cur_dep_version = None;
                     }
                 }
-                if let Some(pos) = path_stack.iter().rposition(|t| t == &tag) {
-                    path_stack.truncate(pos);
-                } else {
-                    path_stack.pop();
-                }
+                unwind_tag_stack(&mut path_stack, &tag);
             }
             Ok(Event::Text(e)) => {
                 let text = match e.unescape() {
@@ -651,46 +494,6 @@ fn version_child_of(stack: &[String], container: &str) -> Option<String> {
     }
 }
 
-fn parse_version_key(tag: &str) -> (u32, u32) {
-    let stripped = tag.trim().trim_start_matches(['v', 'V']);
-    let mut parts = stripped.split('.');
-    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor)
-}
-
-/// Selects the `*ByVersion` entry matching `target_version` (e.g. `"1.7"` -> `"v1.7"`),
-/// falling back to the highest available version block (matching RimWorld's fallback).
-fn pick_version_bucket<'a, T>(
-    buckets: &'a BTreeMap<String, Vec<T>>,
-    target_version: Option<&str>,
-) -> Option<&'a Vec<T>> {
-    if buckets.is_empty() {
-        return None;
-    }
-    if let Some(target) = target_version {
-        let target_key = parse_version_key(target);
-        if let Some((_, list)) = buckets
-            .iter()
-            .find(|(k, _)| parse_version_key(k) == target_key)
-        {
-            return Some(list);
-        }
-        // RimWorld falls back to the highest version <= target_version if available.
-        if let Some((_, list)) = buckets
-            .iter()
-            .filter(|(k, _)| parse_version_key(k) <= target_key)
-            .max_by_key(|(k, _)| parse_version_key(k))
-        {
-            return Some(list);
-        }
-    }
-    buckets
-        .iter()
-        .max_by_key(|(k, _)| parse_version_key(k))
-        .map(|(_, list)| list)
-}
-
 /// Reads `<loadLast>` package IDs from `ferny.loadthemlast`'s `Settings.xml` (if installed),
 /// combined with well-known end-of-list performance finalizers so newly added mods never
 /// get placed behind mods that must load last.
@@ -761,7 +564,7 @@ fn find_load_them_last_settings(mod_dir: &Path, target_version: Option<&str>) ->
 }
 
 fn parse_load_last_xml(raw: &str) -> Vec<String> {
-    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
@@ -774,11 +577,7 @@ fn parse_load_last_xml(raw: &str) -> Vec<String> {
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if let Some(pos) = stack.iter().rposition(|t| t == &tag) {
-                    stack.truncate(pos);
-                } else {
-                    stack.pop();
-                }
+                unwind_tag_stack(&mut stack, &tag);
             }
             Ok(Event::Text(e)) => {
                 if stack.last().map(String::as_str) == Some("li")
@@ -843,11 +642,12 @@ mod tests {
   <description>A collection of useful tools.</description>
 </ModMetaData>";
 
-        let info = parse_about_xml(
+        let info = parse_about_xml_for_version(
             xml,
             ModSource::Workshop,
             Some(761421485),
             Path::new("/tmp/761421485"),
+            None,
         )
         .unwrap();
 
@@ -901,10 +701,10 @@ mod tests {
 	}
 }
 "#;
-        let parsed = parse_appworkshop_acf_str(acf);
+        let parsed = parse_installed_items(acf);
         assert_eq!(parsed[&2920418046].size, 402654);
         assert_eq!(parsed[&2920418046].time_updated, 1674145427);
-        assert_eq!(parsed[&3798550391].time_updated, 1740000000);
+        assert_eq!(parsed[&2920418046].manifest, "899060495019657045");
     }
 
     #[test]

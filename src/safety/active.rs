@@ -157,32 +157,15 @@ impl ActiveIndex {
             .filter_map(|p| local_index.by_package_id.get(p).map(Arc::as_ref))
             .collect();
 
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 8);
-        let chunk_size = mods.len().div_ceil(workers).max(1);
-        let parts: Vec<Vec<ModFacts>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = mods
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    let active = &active;
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|info| ModFacts::gather(info, target_version, active))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        let parts: Vec<ModFacts> = crate::util::parallel::parallel_map(&mods, 8, |info| {
+            ModFacts::gather(info, target_version, &active)
         });
 
         let mut index = ActiveIndex {
             fingerprint,
             ..Default::default()
         };
-        for facts in parts.into_iter().flatten() {
+        for facts in parts {
             facts.record_into(&mut index);
         }
         index

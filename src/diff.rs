@@ -125,70 +125,54 @@ impl DiffSnapshot {
             .as_deref()
             .filter(|a| !a.trim().is_empty());
 
+        let apply_patch = |title: &mut String,
+                           author: &mut String,
+                           file_size: Option<&mut Option<u64>>,
+                           time_updated: &mut Option<i64>| {
+            if let Some(t) = fresh_title {
+                *title = t.to_string();
+            }
+            if author.is_empty()
+                && let Some(a) = fresh_author
+            {
+                *author = a.to_string();
+            }
+            if let Some(fsz) = file_size
+                && meta.file_size > 0
+            {
+                *fsz = Some(meta.file_size);
+            }
+            if meta.time_updated > 0 {
+                *time_updated = Some(meta.time_updated);
+            }
+        };
+
         for item in &mut self.pending {
             if item.workshop_id == meta.workshop_id {
-                if let Some(t) = fresh_title {
-                    item.title = t.to_string();
-                }
-                if item.author.is_empty()
-                    && let Some(a) = fresh_author
-                {
-                    item.author = a.to_string();
-                }
-                if meta.file_size > 0 {
-                    item.file_size = Some(meta.file_size);
-                }
-                if meta.time_updated > 0 {
-                    item.time_updated = Some(meta.time_updated);
-                }
+                apply_patch(
+                    &mut item.title,
+                    &mut item.author,
+                    Some(&mut item.file_size),
+                    &mut item.time_updated,
+                );
                 changed = true;
             }
         }
         for item in &mut self.hidden {
             if item.workshop_id == meta.workshop_id {
-                if let Some(t) = fresh_title {
-                    item.title = t.to_string();
-                }
-                if item.author.is_empty()
-                    && let Some(a) = fresh_author
-                {
-                    item.author = a.to_string();
-                }
-                if meta.time_updated > 0 {
-                    item.time_updated = Some(meta.time_updated);
-                }
+                apply_patch(&mut item.title, &mut item.author, None, &mut item.time_updated);
                 changed = true;
             }
         }
         for item in &mut self.disabled {
             if item.workshop_id == Some(meta.workshop_id) {
-                if let Some(t) = fresh_title {
-                    item.title = t.to_string();
-                }
-                if item.author.is_empty()
-                    && let Some(a) = fresh_author
-                {
-                    item.author = a.to_string();
-                }
-                if meta.time_updated > 0 {
-                    item.time_updated = Some(meta.time_updated);
-                }
+                apply_patch(&mut item.title, &mut item.author, None, &mut item.time_updated);
                 changed = true;
             }
         }
         for item in &mut self.active {
             if item.workshop_id == Some(meta.workshop_id) {
-                if let Some(t) = fresh_title {
-                    item.title = t.to_string();
-                }
-                if item.author.is_empty()
-                    && let Some(a) = fresh_author
-                {
-                    item.author = a.to_string();
-                }
-                if meta.time_updated > 0 {
-                    item.time_updated = Some(meta.time_updated);
-                }
+                apply_patch(&mut item.title, &mut item.author, None, &mut item.time_updated);
                 changed = true;
             }
         }
@@ -391,7 +375,6 @@ pub fn compute_snapshot(
     local_index: &LocalModIndex,
     hidden_store: &HiddenStore,
     metadata: &HashMap<u64, Arc<WorkshopItemMeta>>,
-    _thumbnails_dir: &Path,
 ) -> DiffSnapshot {
     let active_pkg_set: HashSet<&str> = mods_config.active_mods.iter().map(String::as_str).collect();
 
@@ -802,7 +785,6 @@ mod tests {
             &index,
             &HiddenStore::default(),
             &HashMap::new(),
-            Path::new("/tmp"),
         );
 
         assert_eq!(snap.pending.len(), 1);
@@ -863,7 +845,6 @@ mod tests {
             &index,
             &hidden,
             &HashMap::new(),
-            Path::new("/tmp"),
         );
 
         assert_eq!(snap.pending.len(), 2);

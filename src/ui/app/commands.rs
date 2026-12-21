@@ -366,15 +366,22 @@ impl ProgressionApp {
         cx.notify();
     }
 
-    pub(crate) fn install_autoload_mod(&mut self, cx: &mut Context<Self>) {
+    fn check_config_editable(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_syncing() {
             self.show_toast_and_wake("Wait for the running sync to finish", Tone::Error, false, cx);
             cx.notify();
-            return;
+            return false;
         }
         if let Some(reason) = self.guard_status.block_reason_for_config() {
             self.show_toast_and_wake(reason, Tone::Error, false, cx);
             cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn install_autoload_mod(&mut self, cx: &mut Context<Self>) {
+        if !self.check_config_editable(cx) {
             return;
         }
         match autoload_mod::install(&self.paths, &self.dirs, &self.local_index) {
@@ -408,14 +415,7 @@ impl ProgressionApp {
     }
 
     pub(crate) fn uninstall_autoload_mod(&mut self, cx: &mut Context<Self>) {
-        if self.is_syncing() {
-            self.show_toast_and_wake("Wait for the running sync to finish", Tone::Error, false, cx);
-            cx.notify();
-            return;
-        }
-        if let Some(reason) = self.guard_status.block_reason_for_config() {
-            self.show_toast_and_wake(reason, Tone::Error, false, cx);
-            cx.notify();
+        if !self.check_config_editable(cx) {
             return;
         }
         match autoload_mod::uninstall(&self.paths, &self.dirs) {

@@ -22,7 +22,6 @@ impl ProgressionApp {
             &self.local_index,
             &self.hidden_store,
             &self.metadata_cache.items,
-            &self.dirs.thumbnails_dir,
         );
         self.rebuild_grids();
         self.refresh_previews();
@@ -393,16 +392,27 @@ impl ProgressionApp {
         }
     }
 
-    pub(crate) fn navigate_preview_back(
+    fn navigate_preview_step(
         &mut self,
         slot: PreviewSlot,
+        forward: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(prev_key) = self.preview_state_mut(slot).pop_back_key() else {
+        let state = self.preview_state_mut(slot);
+        let Some(target_key) = (if forward {
+            state.pop_forward_key()
+        } else {
+            state.pop_back_key()
+        }) else {
             return false;
         };
-        let Some(refreshed) = self.find_preview(&prev_key) else {
-            self.preview_state_mut(slot).forward_stack.pop();
+        let Some(refreshed) = self.find_preview(&target_key) else {
+            let state = self.preview_state_mut(slot);
+            if forward {
+                state.back_stack.pop();
+            } else {
+                state.forward_stack.pop();
+            }
             return false;
         };
         self.request_lazy_metadata(&refreshed);
@@ -414,25 +424,20 @@ impl ProgressionApp {
         true
     }
 
+    pub(crate) fn navigate_preview_back(
+        &mut self,
+        slot: PreviewSlot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.navigate_preview_step(slot, false, cx)
+    }
+
     pub(crate) fn navigate_preview_forward(
         &mut self,
         slot: PreviewSlot,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(next_key) = self.preview_state_mut(slot).pop_forward_key() else {
-            return false;
-        };
-        let Some(refreshed) = self.find_preview(&next_key) else {
-            self.preview_state_mut(slot).back_stack.pop();
-            return false;
-        };
-        self.request_lazy_metadata(&refreshed);
-        self.scroll_grid_to_preview_key(slot, &refreshed.key);
-        let state = self.preview_state_mut(slot);
-        state.pinned = Some(refreshed.key.clone());
-        state.set_shown(Some(refreshed));
-        cx.notify();
-        true
+        self.navigate_preview_step(slot, true, cx)
     }
 
     pub(crate) fn visible_pos_for_preview_key(&self, kind: GridKind, preview_key: &str) -> Option<usize> {

@@ -12,7 +12,8 @@ mod thumbs;
 
 pub use model::{DiscoveryEvent, build_candidates, fingerprint_active};
 pub(crate) use thumbs::{
-    CarouselThumbJob, DiscoveryImageCache, ThumbTarget, prune_carousel_thumb_cache,
+    CarouselThumbJob, DiscoveryImageCache, ThumbTarget, new_discovery_image_cache,
+    prune_carousel_thumb_cache,
     spawn_carousel_thumb_pool,
 };
 
@@ -80,7 +81,7 @@ impl DiscoveryCarousel {
         Self {
             state: DiscoveryState::default(),
             epoch: Instant::now(),
-            image_cache: DiscoveryImageCache::new(cx),
+            image_cache: new_discovery_image_cache(cx),
             thumb_tx,
             thumb_dir,
             rects: Vec::new(),

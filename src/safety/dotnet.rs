@@ -46,9 +46,6 @@ pub enum TypeSafetyKind {
 pub struct ClassifiedType {
     /// Full RimWorld Scribe class name (`Namespace.Type` or `Type` when global).
     pub full_name: String,
-    /// Matched RimWorld base type or interface (e.g. `WorldComponent`, `ThingComp`).
-    #[allow(dead_code)]
-    pub matched_base: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -227,16 +224,10 @@ pub fn inspect_dll_bytes(data: &[u8]) -> DllInspection {
         match kind {
             TypeSafetyKind::ConfigOnly => out.config_types += 1,
             TypeSafetyKind::OneTimeComponent => {
-                out.one_time_components.push(ClassifiedType {
-                    full_name,
-                    matched_base: matched,
-                });
+                out.one_time_components.push(ClassifiedType { full_name });
             }
             TypeSafetyKind::EntitySaveable => {
-                out.entity_saveables.push(ClassifiedType {
-                    full_name,
-                    matched_base: matched,
-                });
+                out.entity_saveables.push(ClassifiedType { full_name });
             }
             TypeSafetyKind::RuntimeOnly => {}
         }

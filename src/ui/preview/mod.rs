@@ -12,96 +12,23 @@ use crate::safety::{EvidenceTone, SafetyReport};
 use crate::ui::app::{PreviewSlot, ProgressionApp};
 use crate::ui::grid::render_safety_indicator;
 use crate::ui::theme::{Round, Shape, Sides, change_icon, flat, icon, metal, palette};
-use crate::ui::widgets::icon_button;
+use crate::ui::widgets::{LruImageCache, icon_button};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_CACHED_BANNERS: usize = 8;
 
-struct CachedBanner {
-    item: ImageCacheItem,
-    last_used: u64,
-}
-
 /// Bounded LRU `ImageCache` for preview banners so scrolling through hundreds
-/// of mods (including 1080p DLC `Preview.png`s) never accumulates unbounded
-/// decoded RGBA bitmaps or GPU textures.
-pub(crate) struct PreviewImageCache {
-    entries: HashMap<u64, CachedBanner>,
-    clock: u64,
-}
+/// of mods never accumulates unbounded decoded RGBA bitmaps or GPU textures.
+pub(crate) type PreviewImageCache = LruImageCache;
 
-impl PreviewImageCache {
-    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
-        let entity = cx.new(|_| Self {
-            entries: HashMap::with_capacity(MAX_CACHED_BANNERS + 1),
-            clock: 0,
-        });
-        cx.observe_release(&entity, |cache, cx| {
-            for (_, entry) in cache.entries.drain() {
-                if let Some(Ok(image)) = entry.item.get() {
-                    cx.drop_image(image, None);
-                }
-            }
-        })
-        .detach();
-        entity
-    }
-}
-
-impl ImageCache for PreviewImageCache {
-    fn load(
-        &mut self,
-        resource: &Resource,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let mut hasher = DefaultHasher::new();
-        resource.hash(&mut hasher);
-        let key = hasher.finish();
-
-        self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
-
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = tick;
-            return entry.item.use_image(window);
-        }
-
-        while self.entries.len() >= MAX_CACHED_BANNERS {
-            let Some(&oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k)
-            else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest_key)
-                && let Some(Ok(image)) = evicted.item.get()
-            {
-                cx.drop_image(image, Some(window));
-            }
-        }
-
-        let item = ImageCacheItem::new(resource, cx);
-        let result = item.use_image(window);
-        self.entries.insert(
-            key,
-            CachedBanner {
-                item,
-                last_used: tick,
-            },
-        );
-        result
-    }
+pub(crate) fn new_preview_image_cache(cx: &mut App) -> Entity<PreviewImageCache> {
+    LruImageCache::new(MAX_CACHED_BANNERS, cx)
 }
 
 impl ProgressionApp {

@@ -10,6 +10,7 @@
 
 use super::load_folders::{Gate, LoadFolder, any_of_gate, find_child_ci};
 use super::save_scan::Grid;
+use crate::util::fs_xml::{collect_files_by_ext, strip_bom};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::collections::HashSet;
@@ -178,27 +179,6 @@ pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &HashSet<
     out
 }
 
-fn collect_files_by_ext(dir: &Path, ext_lower: &str, on_file: &mut impl FnMut(PathBuf)) {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext_lower))
-            {
-                on_file(path);
-            }
-        }
-    }
-}
-
 struct ActiveDefBuilder {
     def_type: String,
     parent_name: String,
@@ -273,7 +253,7 @@ struct DefsFile<'a> {
 
 impl DefsFile<'_> {
     fn parse(&mut self, raw: &str) {
-        let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let content = strip_bom(raw);
         let mut reader = Reader::from_str(content);
         reader.config_mut().trim_text(true);
         reader.config_mut().check_end_names = false;
@@ -717,7 +697,7 @@ fn targets_part_list(xpath_lower: &str) -> bool {
 /// (`PatchOperationFindMod` by mod name, `PatchOperationConditional` by
 /// xpath), and one aimed at a removed mod just stops applying.
 fn parse_patches_xml(raw: &str, active: &HashSet<String>, out: &mut XmlInspection) {
-    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = false;

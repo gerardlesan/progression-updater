@@ -2,6 +2,8 @@
 
 mod checkbox;
 mod icon_button;
+mod image_cache;
 
 pub use checkbox::{CheckState, check_box};
 pub use icon_button::{count_badge, icon_button, labeled_button};
+pub(crate) use image_cache::{LruImageCache, path_cache_key};

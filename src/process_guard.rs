@@ -178,10 +178,8 @@ fn steam_args(steam_running: bool) -> Vec<String> {
     if steam_running { Vec::new() } else { vec!["-silent".into()] }
 }
 
-fn run_steam(steam_bin: &str, args: &[String]) -> std::io::Result<()> {
-    hidden_command(steam_bin)
-        .args(args)
-        .env_remove("SteamAppId")
+fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
+    cmd.env_remove("SteamAppId")
         .env_remove("SteamGameId")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -190,25 +188,13 @@ fn run_steam(steam_bin: &str, args: &[String]) -> std::io::Result<()> {
         .map(drop)
 }
 
+fn run_steam(steam_bin: &str, args: &[String]) -> std::io::Result<()> {
+    spawn_detached(hidden_command(steam_bin).args(args))
+}
+
 pub fn open_steam_uri(steam_bin: &str, uri: &str) -> Result<()> {
-    hidden_command(steam_bin)
-        .arg(uri)
-        .env_remove("SteamAppId")
-        .env_remove("SteamGameId")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .or_else(|_| {
-            hidden_command(OPENER)
-                .arg(uri)
-                .env_remove("SteamAppId")
-                .env_remove("SteamGameId")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-        })
+    spawn_detached(hidden_command(steam_bin).arg(uri))
+        .or_else(|_| spawn_detached(hidden_command(OPENER).arg(uri)))
         .with_context(|| format!("failed opening `{uri}` via `{steam_bin}` or `{OPENER}`"))?;
     Ok(())
 }
@@ -222,27 +208,13 @@ pub fn open_url(steam_bin: &str, url: &str) -> Result<()> {
 }
 
 pub fn open_external_url(url: &str) -> Result<()> {
-    hidden_command(OPENER)
-        .arg(url)
-        .env_remove("SteamAppId")
-        .env_remove("SteamGameId")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    spawn_detached(hidden_command(OPENER).arg(url))
         .with_context(|| format!("failed opening URL `{url}` via {OPENER}"))?;
     Ok(())
 }
 
 pub fn open_local_folder(path: &std::path::Path) -> Result<()> {
-    hidden_command(OPENER)
-        .arg(path)
-        .env_remove("SteamAppId")
-        .env_remove("SteamGameId")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    spawn_detached(hidden_command(OPENER).arg(path))
         .with_context(|| format!("failed opening folder `{}` via {OPENER}", path.display()))?;
     Ok(())
 }

@@ -92,8 +92,6 @@ pub struct EvidenceItem {
 
 #[derive(Debug, Clone)]
 pub struct SafetyReport {
-    #[allow(dead_code)]
-    pub workshop_id: u64,
     pub tier: SafetyTier,
     /// Save filename checked (e.g. `"Starlance.rws"`), or `None` in static-only mode.
     pub checked_save: Option<String>,
@@ -220,7 +218,7 @@ pub fn analyze_removals(
                 .and_then(|info| local_index.staying_copy(info, |w| leaving.contains(&w)));
             match kept {
                 Some(kept) => {
-                    let report = duplicate_report(c.workshop_id, &kept.name, chosen_save);
+                    let report = duplicate_report(&kept.name, chosen_save);
                     reports.insert(c.workshop_id, Arc::new(report));
                     false
                 }
@@ -406,12 +404,10 @@ fn declared_dependents(mods_config: &ModsConfig, local_index: &LocalModIndex) ->
 }
 
 fn duplicate_report(
-    workshop_id: u64,
     kept_name: &str,
     chosen_save: Option<&SaveFileInfo>,
 ) -> SafetyReport {
     SafetyReport {
-        workshop_id,
         tier: SafetyTier::Safe,
         checked_save: chosen_save.map(|s| s.file_name.clone()),
         why: format!("Duplicate of {kept_name}: the same package ID stays enabled through it."),
@@ -496,24 +492,8 @@ fn inspect_candidates_parallel(
     index: &ActiveIndex,
     pending: &HashSet<String>,
 ) -> Vec<CandidateStatic> {
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 6);
-    let chunk_size = candidates.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|c| inspect_one_candidate(c, target_version, active_packages, index, pending))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+    crate::util::parallel::parallel_map(candidates, 6, |c| {
+        inspect_one_candidate(c, target_version, active_packages, index, pending)
     })
 }
 

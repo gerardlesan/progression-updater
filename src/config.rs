@@ -21,42 +21,26 @@ impl AppDirs {
         let config_base = dirs::config_dir().context("could not resolve the config directory")?;
         let data_base = dirs::data_local_dir().context("could not resolve the data directory")?;
         let cache_base = dirs::cache_dir().context("could not resolve the cache directory")?;
-
-        let config_dir = config_base.join(APP_SLUG);
-        let data_dir = data_base.join(APP_SLUG);
-        let backups_dir = data_dir.join("backups");
-        let cache_dir = cache_base.join(APP_SLUG);
-        let thumbnails_dir = cache_dir.join("thumbnails");
-        let carousel_thumbs_dir = cache_dir.join("carousel_thumbs");
-        let banner_thumbs_dir = cache_dir.join("preview_banners");
-
-        Ok(Self {
-            config_dir,
-            data_dir,
-            backups_dir,
-            cache_dir,
-            thumbnails_dir,
-            carousel_thumbs_dir,
-            banner_thumbs_dir,
-        })
+        Ok(Self::from_bases(
+            config_base.join(APP_SLUG),
+            data_base.join(APP_SLUG),
+            cache_base.join(APP_SLUG),
+        ))
     }
 
     pub fn from_root(root: &Path) -> Self {
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let backups_dir = data_dir.join("backups");
-        let cache_dir = root.join("cache");
-        let thumbnails_dir = cache_dir.join("thumbnails");
-        let carousel_thumbs_dir = cache_dir.join("carousel_thumbs");
-        let banner_thumbs_dir = cache_dir.join("preview_banners");
+        Self::from_bases(root.join("config"), root.join("data"), root.join("cache"))
+    }
+
+    fn from_bases(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         Self {
+            backups_dir: data_dir.join("backups"),
+            thumbnails_dir: cache_dir.join("thumbnails"),
+            carousel_thumbs_dir: cache_dir.join("carousel_thumbs"),
+            banner_thumbs_dir: cache_dir.join("preview_banners"),
             config_dir,
             data_dir,
-            backups_dir,
             cache_dir,
-            thumbnails_dir,
-            carousel_thumbs_dir,
-            banner_thumbs_dir,
         }
     }
 
@@ -363,6 +347,24 @@ pub struct ResolvedPaths {
     pub rimworld_dir: PathBuf,
     pub steam_api_so_path: PathBuf,
     pub steam_bin: String,
+}
+
+impl ResolvedPaths {
+    pub fn appworkshop_acf_path(&self) -> PathBuf {
+        self.workshop_content_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|w| w.join(format!("appworkshop_{RIMWORLD_APP_ID}.acf")))
+            .unwrap_or_default()
+    }
+
+    pub fn appmanifest_path(&self) -> PathBuf {
+        self.rimworld_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|steamapps| steamapps.join(format!("appmanifest_{RIMWORLD_APP_ID}.acf")))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

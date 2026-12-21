@@ -14,7 +14,6 @@ use gpui_kit::*;
 use image::ImageReader;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufWriter;
@@ -199,131 +198,10 @@ pub fn prune_carousel_thumb_cache(cache_dir: &Path, max_files: usize) -> usize {
     removed
 }
 
-/// Precomputes the cache key for a thumbnail path so the hot paint loop does
-/// not hash path bytes on every frame.
-pub(crate) fn path_cache_key(path: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
-}
+pub(crate) use crate::ui::widgets::{LruImageCache as DiscoveryImageCache, path_cache_key};
 
-struct CachedThumb {
-    item: ImageCacheItem,
-    last_used: u64,
-}
-
-/// Bounded LRU `ImageCache` dedicated to carousel thumbnails so scrolling through
-/// hundreds of mods never leaks decoded GPU textures.
-pub(crate) struct DiscoveryImageCache {
-    entries: HashMap<u64, CachedThumb>,
-    clock: u64,
-}
-
-impl DiscoveryImageCache {
-    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
-        let entity = cx.new(|_| Self {
-            entries: HashMap::with_capacity(MAX_CACHED_GPU_THUMBS + 1),
-            clock: 0,
-        });
-        cx.observe_release(&entity, |cache, cx| {
-            for (_, entry) in cache.entries.drain() {
-                if let Some(Ok(image)) = entry.item.get() {
-                    cx.drop_image(image, None);
-                }
-            }
-        })
-        .detach();
-        entity
-    }
-
-    /// Hot-path lookup using a precomputed [`path_cache_key`], avoiding path
-    /// hashing and `Resource` construction on cache hits.
-    pub(crate) fn load_path(
-        &mut self,
-        key: u64,
-        path: &Arc<Path>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
-
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = tick;
-            return entry.item.use_image(window);
-        }
-
-        self.evict_if_full(window, cx);
-
-        let resource = Resource::Path(path.clone());
-        let item = ImageCacheItem::new(&resource, cx);
-        let result = item.use_image(window);
-        self.entries.insert(
-            key,
-            CachedThumb {
-                item,
-                last_used: tick,
-            },
-        );
-        result
-    }
-
-    fn evict_if_full(&mut self, window: &mut Window, cx: &mut App) {
-        while self.entries.len() >= MAX_CACHED_GPU_THUMBS {
-            let Some(&oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k)
-            else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest_key)
-                && let Some(Ok(image)) = evicted.item.get()
-            {
-                cx.drop_image(image, Some(window));
-            }
-        }
-    }
-}
-
-impl ImageCache for DiscoveryImageCache {
-    fn load(
-        &mut self,
-        resource: &Resource,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let key = match resource {
-            Resource::Path(p) => path_cache_key(p),
-            _ => {
-                let mut hasher = DefaultHasher::new();
-                resource.hash(&mut hasher);
-                hasher.finish()
-            }
-        };
-
-        self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
-
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = tick;
-            return entry.item.use_image(window);
-        }
-
-        self.evict_if_full(window, cx);
-
-        let item = ImageCacheItem::new(resource, cx);
-        let result = item.use_image(window);
-        self.entries.insert(
-            key,
-            CachedThumb {
-                item,
-                last_used: tick,
-            },
-        );
-        result
-    }
+pub(crate) fn new_discovery_image_cache(cx: &mut App) -> Entity<DiscoveryImageCache> {
+    DiscoveryImageCache::new(MAX_CACHED_GPU_THUMBS, cx)
 }
 
 #[cfg(test)]

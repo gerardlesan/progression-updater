@@ -549,6 +549,10 @@ fn unsettled(st: &CandidateStatic, ambiguous: &[&str], v: &mut Verdict) {
             ),
         );
     }
+    unreadable_dlls(st, v);
+}
+
+fn unreadable_dlls(st: &CandidateStatic, v: &mut Verdict) {
     let unreadable = st.dlls.iter().filter(|d| d.unreadable).count();
     if unreadable > 0 {
         v.raise(
@@ -562,13 +566,16 @@ fn unsettled(st: &CandidateStatic, ambiguous: &[&str], v: &mut Verdict) {
     }
 }
 
-/// Static signals that a checked save has already answered: shown, not rated.
-fn static_notes(st: &CandidateStatic, v: &mut Verdict) {
-    let save_hooks: Vec<&str> = st
-        .dlls
+fn save_hook_methods<'a>(st: &'a CandidateStatic) -> Vec<&'a str> {
+    st.dlls
         .iter()
         .flat_map(|d| d.sneaky_scribe_methods.iter().map(String::as_str))
-        .collect();
+        .collect()
+}
+
+/// Static signals that a checked save has already answered: shown, not rated.
+fn static_notes(st: &CandidateStatic, v: &mut Verdict) {
+    let save_hooks = save_hook_methods(st);
     if !save_hooks.is_empty() {
         v.add(
             EvidenceTone::Note,
@@ -624,11 +631,7 @@ fn static_only(st: &CandidateStatic, v: &mut Verdict) {
             ),
         );
     }
-    let save_hooks: Vec<&str> = st
-        .dlls
-        .iter()
-        .flat_map(|d| d.sneaky_scribe_methods.iter().map(String::as_str))
-        .collect();
+    let save_hooks = save_hook_methods(st);
     if !save_hooks.is_empty() {
         v.raise(
             SafetyTier::Risky,
@@ -706,17 +709,7 @@ fn static_only(st: &CandidateStatic, v: &mut Verdict) {
             ),
         );
     }
-    let unreadable = st.dlls.iter().filter(|d| d.unreadable).count();
-    if unreadable > 0 {
-        v.raise(
-            SafetyTier::Risky,
-            "contains an assembly that could not be parsed statically",
-        );
-        v.add(
-            EvidenceTone::Warn,
-            format!("{unreadable} assembly file(s) could not be parsed statically"),
-        );
-    }
+    unreadable_dlls(st, v);
 }
 
 // ─── Layer 4: the author's word ───
@@ -810,7 +803,6 @@ fn finish(st: &CandidateStatic, cx: &Context, in_save: Option<bool>, v: Verdict)
         .map(|e| e.text.clone())
         .unwrap_or_else(|| why.clone());
     SafetyReport {
-        workshop_id: st.cand.workshop_id,
         tier: v.tier,
         checked_save,
         why,
@@ -865,8 +857,7 @@ fn sorted(mut hits: Vec<(&str, usize)>) -> Vec<(&str, usize)> {
 
 /// Whether the save's `<modIds>` lists `pkg`, with or without `_steam`.
 fn save_lists_package(meta_mod_ids: &HashSet<String>, pkg: &str) -> bool {
-    let base = pkg.strip_suffix("_steam").unwrap_or(pkg);
-    meta_mod_ids.contains(base) || meta_mod_ids.contains(&format!("{base}_steam"))
+    super::load_folders::pkg_is_active(pkg, meta_mod_ids)
 }
 
 fn more(shown: Vec<String>, total: usize, max: usize) -> String {

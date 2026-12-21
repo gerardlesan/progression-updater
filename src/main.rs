@@ -17,6 +17,7 @@ mod steam_ugc;
 mod steam_web;
 mod sync;
 mod ui;
+mod util;
 mod vdf;
 
 use app_meta::APP_NAME;
@@ -58,7 +59,6 @@ fn run_readonly_check() -> anyhow::Result<()> {
         &local_index,
         &hidden,
         &live_arc_map,
-        &dirs.thumbnails_dir,
     );
     let missing_active = snap
         .active

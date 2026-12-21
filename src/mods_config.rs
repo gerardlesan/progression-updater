@@ -210,7 +210,7 @@ impl ModsConfig {
     }
 
     pub fn parse_xml(raw: &str) -> Result<Self> {
-        let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let content = crate::util::fs_xml::strip_bom(raw);
         let mut reader = Reader::from_str(content);
         reader.config_mut().trim_text(true);
 
@@ -488,49 +488,6 @@ impl ModsConfig {
         ctx.register_hints(hints);
         true
     }
-
-    /// Inserts a packageId respecting `loadAfter` and `loadBefore` anchors when present.
-    /// Returns true if inserted, false if already active.
-    #[allow(dead_code)]
-    pub fn insert_with_anchors(&mut self, hints: &ModOrderHints) -> bool {
-        let pkg = hints.package_id.trim().to_ascii_lowercase();
-        if pkg.is_empty() || self.contains(&pkg) {
-            return false;
-        }
-
-        let index_map: HashMap<&str, usize> = self
-            .active_mods
-            .iter()
-            .enumerate()
-            .map(|(idx, id)| (id.as_str(), idx))
-            .collect();
-
-        // Highest index of any present `loadAfter` anchor
-        let min_index: Option<usize> = hints
-            .load_after
-            .iter()
-            .filter_map(|a| index_map.get(a.to_ascii_lowercase().as_str()).copied())
-            .max()
-            .map(|idx| idx + 1);
-
-        // Lowest index of any present `loadBefore` anchor
-        let max_index: Option<usize> = hints
-            .load_before
-            .iter()
-            .filter_map(|b| index_map.get(b.to_ascii_lowercase().as_str()).copied())
-            .min();
-
-        let insert_at = match (min_index, max_index) {
-            (Some(after_idx), Some(before_idx)) if after_idx <= before_idx => after_idx,
-            (Some(after_idx), _) => after_idx,
-            (None, Some(before_idx)) => before_idx,
-            (None, None) => self.active_mods.len(),
-        };
-
-        let clamped = insert_at.min(self.active_mods.len());
-        self.active_mods.insert(clamped, pkg);
-        true
-    }
 }
 
 fn prune_old_backups(backups_dir: &Path, prefix: &str, keep: usize, protect: &Path) {
@@ -614,58 +571,6 @@ mod tests {
 
         let re = ModsConfig::parse_xml(&cfg.to_xml()).unwrap();
         assert_eq!(cfg, re);
-    }
-
-    #[test]
-    fn anchor_insertion_respects_load_after_and_before() {
-        let mut cfg = ModsConfig::parse_xml(SAMPLE_XML).unwrap();
-        assert_eq!(cfg.major_minor().as_deref(), Some("1.6"));
-
-        assert!(cfg.insert_with_anchors(&ModOrderHints {
-            package_id: "Example.AfterCore".into(),
-            name: None,
-            load_after: vec!["ludeon.rimworld".into(), "brrainz.harmony".into()],
-            load_before: vec![],
-        }));
-        let pos_core = cfg
-            .active_mods
-            .iter()
-            .position(|x| x == "ludeon.rimworld")
-            .unwrap();
-        let pos_new = cfg
-            .active_mods
-            .iter()
-            .position(|x| x == "example.aftercore")
-            .unwrap();
-        assert_eq!(pos_new, pos_core + 1);
-
-        // Load before performanceoptimizer
-        assert!(cfg.insert_with_anchors(&ModOrderHints {
-            package_id: "example.beforeperf".into(),
-            name: None,
-            load_after: vec![],
-            load_before: vec!["taranchuk.performanceoptimizer".into()],
-        }));
-        let pos_bp = cfg
-            .active_mods
-            .iter()
-            .position(|x| x == "example.beforeperf")
-            .unwrap();
-        let pos_perf = cfg
-            .active_mods
-            .iter()
-            .position(|x| x == "taranchuk.performanceoptimizer")
-            .unwrap();
-        assert_eq!(pos_bp + 1, pos_perf);
-
-        // No anchors -> appends at end
-        assert!(cfg.insert_with_anchors(&ModOrderHints {
-            package_id: "example.tail".into(),
-            name: None,
-            load_after: vec!["nonexistent.mod".into()],
-            load_before: vec![],
-        }));
-        assert_eq!(cfg.active_mods.last().unwrap(), "example.tail");
     }
 
     #[test]

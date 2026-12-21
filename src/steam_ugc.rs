@@ -1053,6 +1053,7 @@ enum InstallPhase {
         last_progress_at: Instant,
         last_trigger_at: Instant,
         last_bytes: u64,
+        was_downloading: bool,
     },
 }
 
@@ -1357,6 +1358,7 @@ fn dispatch_rpc_window(
                     last_progress_at: now,
                     last_trigger_at: now,
                     last_bytes: 0,
+                    was_downloading: false,
                 };
             }
         }
@@ -1507,6 +1509,7 @@ fn poll_in_flight_rpcs(
             last_progress_at: now,
             last_trigger_at: now,
             last_bytes: 0,
+            was_downloading: false,
         };
         match resolve_rpc_status(status, sent_at, attempts, now) {
             RpcResolution::StillPending => {}
@@ -1803,20 +1806,31 @@ where
         let mut any_byte_progress = false;
         for (pos, &idx) in poll_ins_indices.iter().enumerate() {
             let poll = polls.get(ins_poll_offset + pos).copied().unwrap_or_default();
-            if (poll.state & ITEM_STATE_DOWNLOADING) != 0 {
+            let active_now = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
+            if active_now {
                 any_download_active = true;
             }
-            if let (Some((got, _)), InstallPhase::Downloading { last_bytes, .. }) =
-                (poll.download, &pending_installs[idx].phase)
-                && got > *last_bytes
+            if let InstallPhase::Downloading { last_bytes, was_downloading, .. } =
+                &pending_installs[idx].phase
             {
-                any_byte_progress = true;
+                if active_now && !*was_downloading {
+                    any_byte_progress = true;
+                }
+                if let Some((got, _)) = poll.download
+                    && got > *last_bytes
+                {
+                    any_byte_progress = true;
+                }
             }
         }
         for (pos, u) in pending_updates.iter().enumerate() {
             let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
-            if (poll.state & ITEM_STATE_DOWNLOADING) != 0 {
+            let active_now = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
+            if active_now {
                 any_download_active = true;
+                if !u.watch.was_downloading {
+                    any_byte_progress = true;
+                }
             }
             if let Some((got, _)) = poll.download
                 && got > u.watch.last_bytes
@@ -1862,8 +1876,14 @@ where
                 last_progress_at,
                 last_trigger_at,
                 last_bytes,
+                was_downloading,
             } = &mut item.phase
             {
+                if is_actively_downloading && !*was_downloading {
+                    *last_progress_at = now;
+                    batch_dl_progress_at = now;
+                }
+                *was_downloading = is_actively_downloading;
                 let load = &mut item.load;
                 load.active = is_actively_downloading;
                 load.step_frac = load.step_frac.max(DL_STEP_QUEUED);
@@ -1988,6 +2008,7 @@ where
         // 3c. Evaluate updates.
         let mut upd_done: Vec<(usize, Result<bool>)> = Vec::new();
         let mut update_active_timed_out = false;
+        let update_queue_busy = any_download_active || active_dl_timed_out;
         for (pos, u) in pending_updates.iter_mut().enumerate() {
             let poll = polls.get(update_poll_offset + pos).copied().unwrap_or_default();
             let is_actively_downloading = (poll.state & ITEM_STATE_DOWNLOADING) != 0;
@@ -1997,7 +2018,7 @@ where
                 now,
                 spec.update_timeout,
                 batch_dl_progress_at,
-                any_download_active || active_dl_timed_out || update_active_timed_out,
+                update_queue_busy,
             ) {
                 UpdateVerdict::Waiting { retrigger } => {
                     if retrigger
@@ -2005,6 +2026,7 @@ where
                         && retrigger_dls.is_empty()
                         && now.duration_since(last_retrigger_at) >= retrigger_interval
                     {
+                        u.watch.mark_retriggered();
                         last_retrigger_at = now;
                         retrigger_dls.push(u.workshop_id);
                     }
@@ -2119,10 +2141,11 @@ enum UpdateVerdict {
 /// grace period in which Steam never started one.
 #[derive(Debug, Clone)]
 struct UpdateWatch {
-    started_at: Instant,
     last_progress_at: Instant,
     last_bytes: u64,
     saw_busy: bool,
+    was_downloading: bool,
+    idle_since: Option<Instant>,
     clean_since: Option<Instant>,
     retriggered: bool,
     fraction: f32,
@@ -2135,14 +2158,19 @@ const UPDATE_RETRIGGER_AFTER: Duration = Duration::from_secs(4);
 impl UpdateWatch {
     fn new(now: Instant) -> Self {
         Self {
-            started_at: now,
             last_progress_at: now,
             last_bytes: 0,
             saw_busy: false,
+            was_downloading: false,
+            idle_since: None,
             clean_since: None,
             retriggered: false,
             fraction: 0.0,
         }
+    }
+
+    fn mark_retriggered(&mut self) {
+        self.retriggered = true;
     }
 
     #[cfg(test)]
@@ -2167,9 +2195,16 @@ impl UpdateWatch {
     ) -> UpdateVerdict {
         let is_actively_downloading = (state & ITEM_STATE_DOWNLOADING) != 0;
         let busy = state & (ITEM_STATE_NEEDS_UPDATE | ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING) != 0;
+        if is_actively_downloading && !self.was_downloading {
+            self.last_progress_at = now;
+        }
+        self.was_downloading = is_actively_downloading;
         if busy {
             self.saw_busy = true;
             self.clean_since = None;
+        }
+        if any_download_active {
+            self.idle_since = None;
         }
         if let Some((got, tot)) = dl {
             if got > self.last_bytes {
@@ -2204,13 +2239,12 @@ impl UpdateWatch {
                 return UpdateVerdict::Stalled;
             }
         }
-        let retrigger = !any_download_active
-            && !self.saw_busy
-            && !self.retriggered
-            && now.duration_since(self.started_at) >= UPDATE_RETRIGGER_AFTER;
-        if retrigger {
-            self.retriggered = true;
-        }
+        let retrigger = if !any_download_active && !self.saw_busy && !self.retriggered {
+            let idle = *self.idle_since.get_or_insert(now);
+            now.duration_since(idle) >= UPDATE_RETRIGGER_AFTER
+        } else {
+            false
+        };
         UpdateVerdict::Waiting { retrigger }
     }
 }
@@ -2653,10 +2687,58 @@ mod tests {
         let timeout = Duration::from_secs(120);
         let clean = ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED;
         let mut w = UpdateWatch::new(t0);
-        assert_eq!(w.observe(clean, None, at(1), timeout), UpdateVerdict::Waiting { retrigger: false });
+        assert_eq!(w.observe(clean, None, at(0), timeout), UpdateVerdict::Waiting { retrigger: false });
         assert_eq!(w.observe(clean, None, at(4), timeout), UpdateVerdict::Waiting { retrigger: true });
+        w.mark_retriggered();
         assert_eq!(w.observe(clean, None, at(5), timeout), UpdateVerdict::Waiting { retrigger: false });
-        assert_eq!(w.observe(clean, None, at(9), timeout), UpdateVerdict::Done(false));
+        assert_eq!(w.observe(clean, None, at(8), timeout), UpdateVerdict::Done(false));
+    }
+
+    #[test]
+    fn update_watch_resets_stall_and_retrigger_clocks_when_leaving_queue() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let timeout = Duration::from_secs(30);
+        let clean = ITEM_STATE_SUBSCRIBED | ITEM_STATE_INSTALLED;
+        let dl = clean | ITEM_STATE_DOWNLOADING;
+        let mut w = UpdateWatch::new(t0);
+        // Queued behind another active download past timeout & retrigger thresholds.
+        assert_eq!(
+            w.observe_in_queue(clean, None, at(40), timeout, t0, true),
+            UpdateVerdict::Waiting { retrigger: false }
+        );
+        // Queue becomes idle: must NOT retrigger immediately or mark Done(false).
+        assert_eq!(
+            w.observe_in_queue(clean, None, at(41), timeout, at(40), false),
+            UpdateVerdict::Waiting { retrigger: false }
+        );
+        assert_eq!(
+            w.observe_in_queue(clean, None, at(45), timeout, at(40), false),
+            UpdateVerdict::Waiting { retrigger: true }
+        );
+        // Without calling mark_retriggered(), the flag must not be burned.
+        assert_eq!(
+            w.observe_in_queue(clean, None, at(46), timeout, at(40), false),
+            UpdateVerdict::Waiting { retrigger: true }
+        );
+        w.mark_retriggered();
+        assert_eq!(
+            w.observe_in_queue(clean, None, at(46), timeout, at(40), false),
+            UpdateVerdict::Waiting { retrigger: false }
+        );
+        // Transition to active download gets a full fresh timeout window from t=50.
+        assert_eq!(
+            w.observe_in_queue(dl, None, at(50), timeout, at(40), true),
+            UpdateVerdict::Waiting { retrigger: false }
+        );
+        assert_eq!(
+            w.observe_in_queue(dl, None, at(79), timeout, at(40), true),
+            UpdateVerdict::Waiting { retrigger: false }
+        );
+        assert_eq!(
+            w.observe_in_queue(dl, None, at(81), timeout, at(40), true),
+            UpdateVerdict::Stalled
+        );
     }
 
     #[test]

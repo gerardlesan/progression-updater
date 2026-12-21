@@ -332,18 +332,25 @@ fn find_rimworld_dir(steam_root: &Path) -> PathBuf {
     }
     let vdf = fs::read_to_string(steam_root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
     library_paths(&vdf)
+        .into_iter()
         .map(|lib| lib.join("steamapps/common/RimWorld"))
         .find(|dir| dir.is_dir())
         .unwrap_or(default)
 }
 
-/// The `"path"` values of a `libraryfolders.vdf` (backslashes are escaped there).
-fn library_paths(vdf: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    vdf.lines().filter_map(|line| {
-        let rest = line.trim().strip_prefix("\"path\"")?.trim();
-        let value = rest.strip_prefix('"')?.strip_suffix('"')?;
-        Some(PathBuf::from(value.replace("\\\\", "\\")))
-    })
+/// The `"path"` values listed under `libraryfolders` entries in `libraryfolders.vdf`.
+fn library_paths(vdf: &str) -> Vec<PathBuf> {
+    let root = crate::vdf::Vdf::parse(vdf);
+    let Some(folders) = root.get("libraryfolders") else {
+        return Vec::new();
+    };
+    folders
+        .entries()
+        .iter()
+        .filter_map(|(_, node)| node.str("path"))
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -393,23 +400,22 @@ mod tests {
     #[test]
     fn reads_library_paths_from_vdf() {
         let vdf = r#"
-"libraryfolders"
+// Steam library registry
+"LibraryFolders"
 {
-	"0"
-	{
-		"path"		"C:\\Program Files (x86)\\Steam"
-	}
+	"0" { "path" "C:\\Program Files (x86)\\Steam" } // inline block + comment
 	"1"
 	{
-		"path"		"D:\\SteamLibrary"
+		"Path"		"D:\\Steam \"Main\""
 	}
+	"ignored" "not a block"
 }"#;
-        let paths: Vec<_> = library_paths(vdf).collect();
+        let paths = library_paths(vdf);
         assert_eq!(
             paths,
             vec![
                 PathBuf::from(r"C:\Program Files (x86)\Steam"),
-                PathBuf::from(r"D:\SteamLibrary")
+                PathBuf::from(r#"D:\Steam "Main""#)
             ]
         );
     }

@@ -23,7 +23,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_CACHED_BANNERS: usize = 3;
+const MAX_CACHED_BANNERS: usize = 8;
 
 struct CachedBanner {
     item: ImageCacheItem,
@@ -429,9 +429,11 @@ impl ProgressionApp {
         };
         let mut map = self.banner_thumbs.borrow_mut();
         match map.get(src) {
-            Some(BannerThumb::Ready(path)) => BannerImage::Ready(path.clone()),
+            Some(BannerThumb::Ready(path)) if path.is_file() => {
+                BannerImage::Ready(path.clone())
+            }
             Some(BannerThumb::Pending) => BannerImage::Pending,
-            None => {
+            Some(BannerThumb::Ready(_)) | None => {
                 let job = crate::ui::discovery::CarouselThumbJob {
                     target: crate::ui::discovery::ThumbTarget::Banner(src.clone()),
                     source_path: src.clone(),

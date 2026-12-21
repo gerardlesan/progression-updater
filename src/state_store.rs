@@ -125,6 +125,10 @@ pub struct HistoryStore {
 }
 
 impl HistoryStore {
+    pub fn pending_rollback_count(&self) -> usize {
+        self.blocks.iter().map(UpdateBlock::pending_rollback_count).sum()
+    }
+
     pub fn load(dirs: &AppDirs) -> Result<Self> {
         let path = dirs.history_file();
         if !path.exists() {

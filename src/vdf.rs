@@ -44,6 +44,10 @@ impl Vdf {
         self.str(key)?.trim().parse().ok()
     }
 
+    pub fn u64(&self, key: &str) -> Option<u64> {
+        self.str(key)?.trim().parse().ok()
+    }
+
     /// The `(key, child)` pairs of a block; empty for a value.
     pub fn entries(&self) -> &[(String, Vdf)] {
         match self {
@@ -97,6 +101,13 @@ fn tokenize(text: &str) -> Vec<Token> {
                 while let Some(&c) = chars.peek() {
                     if c.is_whitespace() || c == '{' || c == '}' || c == '"' {
                         break;
+                    }
+                    if c == '/' {
+                        let mut lookahead = chars.clone();
+                        lookahead.next();
+                        if lookahead.peek() == Some(&'/') {
+                            break;
+                        }
                     }
                     s.push(c);
                     chars.next();
@@ -165,5 +176,14 @@ mod tests {
     fn tolerates_truncated_files() {
         let root = Vdf::parse("\"A\"\n{\n\"b\" \"1\"\n\"c\"\n{\n");
         assert_eq!(root.path(&["A"]).unwrap().int("b"), Some(1));
+        assert_eq!(root.path(&["A"]).unwrap().u64("b"), Some(1));
+    }
+
+    #[test]
+    fn stops_unquoted_token_before_inline_comment() {
+        let root = Vdf::parse("\"A\" { b 42//trailing comment\n c \"ok//keep\" }");
+        let a = root.get("A").unwrap();
+        assert_eq!(a.u64("b"), Some(42));
+        assert_eq!(a.str("c"), Some("ok//keep"));
     }
 }

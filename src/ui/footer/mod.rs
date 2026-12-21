@@ -15,7 +15,7 @@ impl ProgressionApp {
     pub(crate) fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let can_launch = !self.is_syncing() && !self.guard_status.rimworld_running;
-        let history_count = self.history_store.blocks.len();
+        let history_count = self.history_store.pending_rollback_count();
 
         h_flex()
             .h(px(64.))

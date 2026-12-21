@@ -843,7 +843,6 @@ fn paint_side_fades(bounds: Bounds<Pixels>, fade_w: f32, canvas: Hsla, window: &
 }
 
 impl ProgressionApp {
-    /// The "Everything is up to date" message shown above the carousel.
     /// Single-line "No delta" strip used by the minimal (`None`) empty view.
     pub(crate) fn render_empty_delta_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();

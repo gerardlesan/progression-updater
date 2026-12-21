@@ -2,6 +2,8 @@
 //!
 //! Instead of relying on prose rules in `AGENTS.md`, structural constraints live
 //! here so violations fail deterministically with guidance to the right module.
+//! If a rule here fights a legitimate change, do not bypass or suppress it —
+//! ask the user to change the architectural decision.
 
 use std::fs;
 use std::path::{Path, PathBuf};

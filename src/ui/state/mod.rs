@@ -1,4 +1,4 @@
-//! Pure view models, free of GPUI so they can be unit tested.
+//! View-model state for grids, selection, progress meters, feedback, and undo.
 
 mod feedback;
 mod grid_model;

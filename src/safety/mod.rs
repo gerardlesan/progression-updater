@@ -38,7 +38,7 @@ use save_scan::{SaveScanOutput, scan_save_file};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use xml_inspect::{DefRisk, XmlInspection, inspect_active_folders};
+use xml_inspect::{DefRisk, XmlInspection, inspect_active_folders_in_root};
 
 /// Four-tier removal safety rating, ordered safest (0) to unsafest (3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -265,6 +265,10 @@ pub fn analyze_removals(
     let save_scan: Option<SaveScanOutput> =
         chosen_save.and_then(|s| scan_save_file(&s.path, &wanted_defs, &wanted_classes));
     let scanned_save = save_scan.as_ref().map(|s| s.save_name.clone());
+    let save_scan_failed = match (chosen_save, &save_scan) {
+        (Some(chosen), None) => Some(chosen.file_name.as_str()),
+        _ => None,
+    };
     let grids = save_scan
         .as_ref()
         .map(|save| grid_sightings(&statics, &index, save))
@@ -275,6 +279,7 @@ pub fn analyze_removals(
         pending: &pending,
         index: &index,
         save: save_scan.as_ref(),
+        save_scan_failed,
         grids: &grids,
     };
     for st in &statics {
@@ -441,7 +446,7 @@ fn inspect_one_candidate(
 ) -> CandidateStatic {
     let (folders, unreadable_lf) =
         resolve_active_load_folders_checked(&cand.folder_path, target_version, active_packages);
-    let mut xml = inspect_active_folders(&folders, active_packages);
+    let mut xml = inspect_active_folders_in_root(Some(&cand.folder_path), &folders, active_packages);
     if let Some(lf) = unreadable_lf
         && !xml.unreadable_xml.contains(&lf)
     {
@@ -521,7 +526,7 @@ fn active_fingerprint(mods_config: &ModsConfig, local_index: &LocalModIndex) -> 
     mods_config.version.hash(&mut hasher);
     for pkg in &mods_config.active_mods {
         pkg.to_ascii_lowercase().hash(&mut hasher);
-        if let Some(info) = local_index.by_package_id.get(pkg) {
+        if let Some(info) = local_index.get_by_package(pkg) {
             info.folder_path.hash(&mut hasher);
             info.disk_time_updated.hash(&mut hasher);
             info.disk_size.hash(&mut hasher);

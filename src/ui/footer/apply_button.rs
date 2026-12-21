@@ -32,7 +32,7 @@ fn spring() -> SpringAnimation {
 
 impl ProgressionApp {
     pub(super) fn render_apply_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.selections.get(GridKind::Delta).len();
+        let selected = self.visible_selected_count(GridKind::Delta);
         let finishing = self.apply_finishing();
         let width = match self.apply_state {
             ApplyState::Running => RUNNING_WIDTH,
@@ -73,7 +73,7 @@ impl ProgressionApp {
 
     fn render_apply_idle(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette();
-        let selected = self.selections.get(GridKind::Delta).len();
+        let selected = self.visible_selected_count(GridKind::Delta);
         let blocker = if selected == 0 {
             Some("Select changes in Delta first")
         } else if !self.guard_status.can_sync_steam() {

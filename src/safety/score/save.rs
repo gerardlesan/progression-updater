@@ -1,6 +1,6 @@
 use super::{
     Verdict, class_hits, hit_sample, injects_vanilla_comps, save_hook_methods, select, sorted,
-    str_sample, unreadable_files,
+    str_sample,
 };
 use crate::model::ids::PackageId;
 use crate::safety::save_scan::{HitCounts, SaveScanOutput};
@@ -291,7 +291,6 @@ fn unsettled(st: &CandidateStatic, ambiguous: &[&str], v: &mut Verdict) {
             ),
         );
     }
-    unreadable_files(st, v);
 }
 
 

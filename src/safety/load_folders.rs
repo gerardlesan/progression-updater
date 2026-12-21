@@ -58,7 +58,7 @@ struct FolderRule {
 /// Returns the ordered list of existing content directories RimWorld loads for
 /// `mod_dir` under `target_version` (e.g. `Some("1.6")`) and `active_packages`,
 /// plus the filename of `LoadFolders.xml` if it existed on disk but could not
-/// be read as UTF-8.
+/// be read or parsed.
 pub fn resolve_active_load_folders_checked(
     mod_dir: &Path,
     target_version: Option<&str>,
@@ -68,21 +68,25 @@ pub fn resolve_active_load_folders_checked(
     if let Some(lf_path) = find_child_ci(mod_dir, "loadfolders.xml")
         && lf_path.is_file()
     {
+        let lf_name = || {
+            lf_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "LoadFolders.xml".to_string())
+        };
         match fs::read_to_string(&lf_path) {
             Ok(raw) => {
-                let resolved =
+                let (resolved, had_error) =
                     parse_load_folders_xml(&raw, mod_dir, target_version, active_packages);
+                if had_error {
+                    unreadable_lf = Some(lf_name());
+                }
                 if !resolved.is_empty() {
-                    return (resolved, None);
+                    return (resolved, unreadable_lf);
                 }
             }
             Err(_) => {
-                unreadable_lf = Some(
-                    lf_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "LoadFolders.xml".to_string()),
-                );
+                unreadable_lf = Some(lf_name());
             }
         }
     }
@@ -111,7 +115,7 @@ fn parse_load_folders_xml(
     mod_dir: &Path,
     target_version: Option<&str>,
     active_packages: &PackageSet,
-) -> Vec<LoadFolder> {
+) -> (Vec<LoadFolder>, bool) {
     let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
@@ -121,6 +125,7 @@ fn parse_load_folders_xml(
     let mut buckets: BTreeMap<String, Vec<FolderRule>> = BTreeMap::new();
     let mut default_bucket: Vec<FolderRule> = Vec::new();
     let mut current_rule: Option<(String, FolderRule)> = None;
+    let mut had_error = false;
     let mut buf = Vec::new();
 
     loop {
@@ -161,7 +166,11 @@ fn parse_load_folders_xml(
                 }
                 unwind_tag_stack(&mut stack, &tag);
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                had_error = true;
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -171,7 +180,7 @@ fn parse_load_folders_xml(
         .or_else(|| (!default_bucket.is_empty()).then_some(&default_bucket));
 
     let Some(rules) = selected else {
-        return Vec::new();
+        return (Vec::new(), had_error);
     };
 
     let mut out = Vec::new();
@@ -188,7 +197,7 @@ fn parse_load_folders_xml(
             });
         }
     }
-    out
+    (out, had_error)
 }
 
 /// The positive conditions of a matched rule (`IfModNotActive` was already

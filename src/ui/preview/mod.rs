@@ -347,34 +347,92 @@ pub(crate) enum BannerThumb {
     Ready(std::path::PathBuf),
 }
 
+/// Bounded LRU-evicting map of mid-size banner copies by source path.
+/// Evicts only the least-recently-used `Ready` entry past capacity (never
+/// cliff-evicting the entire cache) and keeps `Pending` entries intact.
+#[derive(Default)]
+pub(crate) struct BannerThumbCache {
+    entries: std::collections::HashMap<std::path::PathBuf, (BannerThumb, u64)>,
+    tick: u64,
+}
+
+impl BannerThumbCache {
+    const MAX_ENTRIES: usize = 512;
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    pub(crate) fn mark_ready(&mut self, src: std::path::PathBuf, shown: std::path::PathBuf) {
+        let tick = self.next_tick();
+        self.entries.insert(src, (BannerThumb::Ready(shown), tick));
+        self.evict_if_over_capacity();
+    }
+
+    pub(crate) fn prune_missing_files(&mut self) {
+        self.entries.retain(|_, (state, _)| match state {
+            BannerThumb::Pending => true,
+            BannerThumb::Ready(path) => path.is_file(),
+        });
+    }
+
+    fn get_and_touch(&mut self, src: &std::path::Path) -> Option<BannerImage> {
+        let next = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(src)?;
+        entry.1 = next;
+        self.tick = next;
+        Some(match &entry.0 {
+            BannerThumb::Ready(path) => BannerImage::Ready(path.clone()),
+            BannerThumb::Pending => BannerImage::Pending,
+        })
+    }
+
+    fn insert_pending(&mut self, src: std::path::PathBuf) {
+        let tick = self.next_tick();
+        self.entries.insert(src, (BannerThumb::Pending, tick));
+        self.evict_if_over_capacity();
+    }
+
+    fn evict_if_over_capacity(&mut self) {
+        while self.entries.len() > Self::MAX_ENTRIES {
+            let oldest_ready = self
+                .entries
+                .iter()
+                .filter(|(_, (state, _))| matches!(state, BannerThumb::Ready(_)))
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone());
+            match oldest_ready {
+                Some(key) => {
+                    self.entries.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 impl ProgressionApp {
     /// Resolves the banner to a copy no larger than 768×432, queuing one when
     /// needed, so a full-size `Preview.png` never becomes a GPU texture here.
     fn banner_image(&self, data: &ModPreviewData) -> BannerImage {
-        const MAX_BANNER_MAP_ENTRIES: usize = 512;
         let Some(src) = data.preview_image_path.as_ref() else {
             return BannerImage::None;
         };
-        let mut map = self.banner_thumbs.borrow_mut();
-        if map.len() > MAX_BANNER_MAP_ENTRIES {
-            map.retain(|_, v| matches!(v, BannerThumb::Pending));
+        let mut cache = self.banner_thumbs.borrow_mut();
+        if let Some(hit) = cache.get_and_touch(src) {
+            return hit;
         }
-        match map.get(src) {
-            Some(BannerThumb::Ready(path)) => BannerImage::Ready(path.clone()),
-            Some(BannerThumb::Pending) => BannerImage::Pending,
-            None => {
-                let job = crate::ui::discovery::ThumbJob {
-                    target: crate::ui::discovery::ThumbTarget::Banner(src.clone()),
-                    source_path: src.clone(),
-                    cache_dir: self.dirs.banner_thumbs_dir.clone(),
-                };
-                if self.thumb_queue.enqueue(job) {
-                    map.insert(src.clone(), BannerThumb::Pending);
-                    BannerImage::Pending
-                } else {
-                    BannerImage::Ready(src.clone())
-                }
-            }
+        let job = crate::ui::discovery::ThumbJob {
+            target: crate::ui::discovery::ThumbTarget::Banner(src.clone()),
+            source_path: src.clone(),
+            cache_dir: self.dirs.banner_thumbs_dir.clone(),
+        };
+        if self.thumb_queue.enqueue(job) {
+            cache.insert_pending(src.clone());
+            BannerImage::Pending
+        } else {
+            BannerImage::Ready(src.clone())
         }
     }
 }
@@ -643,7 +701,8 @@ fn format_compact_count(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, format_compact_count, format_date};
+    use super::{BannerImage, BannerThumbCache, format_bytes, format_compact_count, format_date};
+    use std::path::PathBuf;
 
     #[test]
     fn formats_sizes_dates_and_counts() {
@@ -651,5 +710,58 @@ mod tests {
         assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
         assert_eq!(format_date(0), "1970-01-01");
         assert_eq!(format_compact_count(15_300), "15.3k");
+    }
+
+    #[test]
+    fn banner_thumb_cache_evicts_oldest_ready_without_cliff_and_preserves_pending() {
+        let mut cache = BannerThumbCache::default();
+        let pending_key = PathBuf::from("/tmp/pending.png");
+        cache.insert_pending(pending_key.clone());
+
+        for i in 0..(BannerThumbCache::MAX_ENTRIES - 1) {
+            let p = PathBuf::from(format!("/tmp/img_{i}.png"));
+            cache.mark_ready(p.clone(), p);
+        }
+        // Touch img_0 so img_1 becomes the oldest ready entry.
+        assert!(matches!(
+            cache.get_and_touch(&PathBuf::from("/tmp/img_0.png")),
+            Some(BannerImage::Ready(_))
+        ));
+
+        let extra = PathBuf::from("/tmp/img_extra.png");
+        cache.mark_ready(extra.clone(), extra);
+
+        assert_eq!(cache.entries.len(), BannerThumbCache::MAX_ENTRIES);
+        assert!(matches!(
+            cache.get_and_touch(&pending_key),
+            Some(BannerImage::Pending)
+        ));
+        assert!(cache.get_and_touch(&PathBuf::from("/tmp/img_0.png")).is_some());
+        assert!(cache.get_and_touch(&PathBuf::from("/tmp/img_1.png")).is_none());
+    }
+
+    #[test]
+    fn banner_thumb_cache_prune_keeps_existing_files_and_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("kept.jpg");
+        std::fs::write(&existing, b"jpg").unwrap();
+        let missing = tmp.path().join("gone.jpg");
+
+        let mut cache = BannerThumbCache::default();
+        cache.insert_pending(PathBuf::from("/tmp/still_loading.png"));
+        cache.mark_ready(PathBuf::from("/tmp/src_kept.png"), existing.clone());
+        cache.mark_ready(PathBuf::from("/tmp/src_missing.png"), missing);
+
+        cache.prune_missing_files();
+
+        assert!(matches!(
+            cache.get_and_touch(&PathBuf::from("/tmp/still_loading.png")),
+            Some(BannerImage::Pending)
+        ));
+        assert!(matches!(
+            cache.get_and_touch(&PathBuf::from("/tmp/src_kept.png")),
+            Some(BannerImage::Ready(p)) if p == existing
+        ));
+        assert!(cache.get_and_touch(&PathBuf::from("/tmp/src_missing.png")).is_none());
     }
 }

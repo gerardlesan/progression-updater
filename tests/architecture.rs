@@ -829,6 +829,16 @@ fn single_source_of_truth_patterns() {
             &["platform/process.rs"],
             "use crate::platform::process::hidden_command",
         ),
+        (
+            "by_package_id.get(",
+            &["rimworld/local_mods/mod.rs"],
+            "use LocalModIndex::get_by_package(&PackageId) so _steam twins resolve consistently",
+        ),
+        (
+            "by_package_id.contains_key(",
+            &["rimworld/local_mods/mod.rs"],
+            "use LocalModIndex::get_by_package(&PackageId).is_some() so _steam twins resolve consistently",
+        ),
     ];
 
     let mut offenders = Vec::new();

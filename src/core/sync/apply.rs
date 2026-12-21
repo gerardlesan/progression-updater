@@ -15,9 +15,9 @@ use crate::rimworld::local_mods::{
 use crate::rimworld::mods_config::{LoadOrderContext, ModOrderHints, ModsConfig};
 use crate::steam::ugc::{
     DEFAULT_INSTALL_TIMEOUT, DEFAULT_UNINSTALL_TIMEOUT, DEFAULT_UPDATE_TIMEOUT, SteamUgcSession,
-    SyncBatchEvent, SyncBatchSpec,
+    SyncBatchEvent, SyncBatchSpec, classify_ugc_error,
 };
-use crate::steam::updates::UpdateOutcome;
+use crate::steam::updates::{FailedUpdate, UpdateOutcome};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -115,7 +115,12 @@ impl<'a> SyncRunState<'a> {
                         let ts = self.update_web_times.get(&wid).copied().unwrap_or(0);
                         self.mod_updates.already_current.push((wid, ts));
                     }
-                    Err(e) => self.mod_updates.failed.push((wid, title, format!("{e:#}"))),
+                    Err(e) => self.mod_updates.failed.push(FailedUpdate {
+                        workshop_id: wid,
+                        title,
+                        kind: classify_ugc_error(&e),
+                        reason: format!("{e:#}"),
+                    }),
                 }
             }
             SyncBatchEvent::TickFlush => {

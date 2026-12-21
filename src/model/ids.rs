@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Deref;
@@ -138,6 +138,79 @@ impl FromIterator<PackageId> for PackageSet {
 impl Extend<PackageId> for PackageSet {
     fn extend<T: IntoIterator<Item = PackageId>>(&mut self, iter: T) {
         self.exact.extend(iter);
+    }
+}
+
+/// A map keyed by canonical (`_steam`-stripped, lowercased) [`PackageId`] so
+/// lookups automatically match RimWorld's optional `_steam` suffix in both
+/// directions (`foo.bar` ↔ `foo.bar_steam`) with zero allocation on `get`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageMap<V> {
+    inner: HashMap<String, V>,
+}
+
+impl<V> Default for PackageMap<V> {
+    fn default() -> Self {
+        Self {
+            inner: HashMap::new(),
+        }
+    }
+}
+
+impl<V> PackageMap<V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            inner: HashMap::with_capacity(cap),
+        }
+    }
+
+    pub fn insert(&mut self, id: &PackageId, value: V) -> Option<V> {
+        self.inner.insert(id.base_without_steam().to_string(), value)
+    }
+
+    pub fn get(&self, id: &PackageId) -> Option<&V> {
+        self.inner.get(id.base_without_steam())
+    }
+
+    pub fn get_mut(&mut self, id: &PackageId) -> Option<&mut V> {
+        self.inner.get_mut(id.base_without_steam())
+    }
+
+    pub fn contains_key(&self, id: &PackageId) -> bool {
+        self.inner.contains_key(id.base_without_steam())
+    }
+
+    pub fn remove(&mut self, id: &PackageId) -> Option<V> {
+        self.inner.remove(id.base_without_steam())
+    }
+
+    pub fn entry_or_default(&mut self, id: &PackageId) -> &mut V
+    where
+        V: Default,
+    {
+        self.inner
+            .entry(id.base_without_steam().to_string())
+            .or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &V)> {
+        self.inner.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.inner.values()
     }
 }
 
@@ -385,6 +458,42 @@ mod tests {
                 );
                 assert!(plain.matches_steam_variant(&steam));
                 assert!(steam.matches_steam_variant(&plain));
+            }
+        }
+    }
+
+    #[test]
+    fn property_package_map_matches_steam_variants_symmetrically() {
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let bases = ["author.alpha", "ludeon.rimworld", "ferny.loadthemlast", "x.y_z"];
+        for _ in 0..200 {
+            let mut map: PackageMap<u64> = PackageMap::new();
+            let mut expected: HashMap<&str, u64> = HashMap::new();
+            for base in bases {
+                if next() % 2 == 0 {
+                    let val = next();
+                    let id = if next() % 2 == 0 {
+                        PackageId::new(format!(" {base}_STEAM "))
+                    } else {
+                        PackageId::new(base.to_ascii_uppercase())
+                    };
+                    map.insert(&id, val);
+                    expected.insert(base, val);
+                }
+            }
+            assert_eq!(map.len(), expected.len());
+            for base in bases {
+                let want = expected.get(base);
+                let plain = PackageId::new(base);
+                let steam = PackageId::new(format!("{base}_steam"));
+                assert_eq!(map.get(&plain), want);
+                assert_eq!(map.get(&steam), want);
+                assert_eq!(map.contains_key(&plain), want.is_some());
+                assert_eq!(map.contains_key(&steam), want.is_some());
             }
         }
     }

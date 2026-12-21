@@ -292,6 +292,24 @@ impl GridData {
             .filter(move |r| selection.contains(r.key.as_ref()))
     }
 
+    /// Number of currently visible rows that are selected (ignores filtered-out keys).
+    pub fn visible_selected_count(&self, selection: &Selection) -> usize {
+        self.selected_visible_rows(selection).count()
+    }
+
+    /// True if at least one currently visible row is selected.
+    pub fn has_visible_selection(&self, selection: &Selection) -> bool {
+        self.selected_visible_rows(selection).next().is_some()
+    }
+
+    /// Total download bytes of currently visible selected `Add` rows.
+    pub fn selected_visible_add_bytes(&self, selection: &Selection) -> u64 {
+        self.selected_visible_rows(selection)
+            .filter(|r| r.change == Some(ChangeKind::Add))
+            .filter_map(|r| r.size)
+            .sum()
+    }
+
     pub fn has_any_rows(&self) -> bool {
         !self.rows.is_empty()
     }
@@ -595,5 +613,76 @@ mod tests {
         data.sort = data.sort.clicked(Column::Safety);
         data.sort_rows();
         assert_eq!(sorted_keys(&data), vec!["u", "l", "s", "add"]);
+    }
+
+    #[test]
+    fn fuzz_visible_selection_queries_ignore_filtered_out_rows() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut data = GridData::new(GridKind::Delta);
+        for i in 0..12 {
+            let change = if i % 2 == 0 {
+                Some(ChangeKind::Add)
+            } else {
+                Some(ChangeKind::Remove)
+            };
+            let size = (i % 3 != 0).then_some((i as u64 + 1) * 100);
+            data.rows.push(row(&format!("k{i}"), &format!("Mod {i}"), change, size));
+        }
+        let mut sel = Selection::default();
+        for _ in 0..300 {
+            // Randomly pick a visible subset into `data.order`.
+            data.order.clear();
+            for i in 0..data.rows.len() {
+                if next() % 2 == 0 {
+                    data.order.push(i);
+                }
+            }
+            let vis_keys: Vec<String> = data
+                .visible_keys()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let vis_refs: Vec<&str> = vis_keys.iter().map(String::as_str).collect();
+            match next() % 4 {
+                0 if !vis_refs.is_empty() => {
+                    let pos = (next() as usize) % vis_refs.len();
+                    sel.press(&vis_refs, pos, next() % 3 == 0);
+                    sel.end_paint();
+                }
+                1 => sel.toggle_all(&vis_refs),
+                2 => {
+                    let all_idx = (next() as usize) % data.rows.len();
+                    sel.toggle_single(data.rows[all_idx].key.as_ref());
+                }
+                _ => {
+                    if !vis_refs.is_empty() {
+                        let pos = (next() as usize) % vis_refs.len();
+                        sel.select_single(vis_refs[pos]);
+                    }
+                }
+            }
+
+            let expected_count = data
+                .order
+                .iter()
+                .filter(|&&i| sel.contains(data.rows[i].key.as_ref()))
+                .count();
+            let expected_bytes: u64 = data
+                .order
+                .iter()
+                .map(|&i| &data.rows[i])
+                .filter(|r| sel.contains(r.key.as_ref()) && r.change == Some(ChangeKind::Add))
+                .filter_map(|r| r.size)
+                .sum();
+            assert_eq!(data.visible_selected_count(&sel), expected_count);
+            assert_eq!(data.has_visible_selection(&sel), expected_count > 0);
+            assert_eq!(data.selected_visible_add_bytes(&sel), expected_bytes);
+            assert!(data.visible_selected_count(&sel) <= data.order.len());
+            assert!(data.visible_selected_count(&sel) <= sel.len());
+        }
     }
 }

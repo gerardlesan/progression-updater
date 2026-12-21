@@ -192,3 +192,32 @@
         assert!(res.has_any_code_or_xml());
     }
 
+    #[test]
+    fn distinct_load_folders_preserve_both_unreadable_paths_and_catch_malformed_utf8_xml() {
+        let tmp = tempdir().unwrap();
+        let common_defs = tmp.path().join("Common/Defs");
+        let v16_defs = tmp.path().join("1.6/Defs");
+        let v16_patches = tmp.path().join("1.6/Patches");
+        fs::create_dir_all(&common_defs).unwrap();
+        fs::create_dir_all(&v16_defs).unwrap();
+        fs::create_dir_all(&v16_patches).unwrap();
+
+        fs::write(common_defs.join("Broken.xml"), [0xff, 0xfe]).unwrap();
+        fs::write(v16_defs.join("Broken.xml"), "<Defs><ThingDef attr=\"unclosed").unwrap();
+        fs::write(v16_patches.join("Bad.xml"), "<Patch><Operation attr=\"unclosed").unwrap();
+
+        let folders = vec![
+            LoadFolder { path: tmp.path().join("Common"), gates: Vec::new() },
+            LoadFolder { path: tmp.path().join("1.6"), gates: Vec::new() },
+        ];
+        let res = inspect_active_folders_in_root(Some(tmp.path()), &folders, &PackageSet::new());
+        assert_eq!(
+            res.unreadable_xml,
+            vec![
+                "1.6/Defs/Broken.xml",
+                "1.6/Patches/Bad.xml",
+                "Common/Defs/Broken.xml",
+            ]
+        );
+    }
+

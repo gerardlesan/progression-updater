@@ -34,6 +34,9 @@ pub(super) struct Context<'a> {
     pub pending: &'a PackageSet,
     pub index: &'a ActiveIndex,
     pub save: Option<&'a SaveScanOutput>,
+    /// Set when a save was selected/discovered but could not be parsed, so
+    /// reports explicitly disclose the fallback to static-only analysis.
+    pub save_scan_failed: Option<&'a str>,
     /// What the save's compressed grids show about grid-stored defs.
     pub grids: &'a HashMap<String, GridSighting>,
 }
@@ -76,10 +79,24 @@ pub(super) fn score_candidate(st: &CandidateStatic, cx: &Context) -> SafetyRepor
     let in_save = match cx.save {
         Some(save) => save_evidence(st, save, cx.grids, me, &mut v),
         None => {
+            if let Some(save_name) = cx.save_scan_failed {
+                v.add(
+                    EvidenceTone::Warn,
+                    format!(
+                        "Could not read save {save_name}; rated with static analysis only"
+                    ),
+                );
+            }
             static_only(st, &mut v);
             None
         }
     };
+    // Save-independent file-integrity diagnostics live here in one place so
+    // static-only and in-save modes cannot drift. Mods absent from the save's
+    // `<modIds>` (`Some(false)`) never loaded those files in that save.
+    if in_save != Some(false) {
+        unreadable_files(st, &mut v);
+    }
     if !st.shared_defs.is_empty() {
         v.add(
             EvidenceTone::Good,
@@ -490,14 +507,14 @@ pub(super) fn unreadable_files(st: &CandidateStatic, v: &mut Verdict) {
     if !st.xml.unreadable_xml.is_empty() {
         v.raise(
             SafetyTier::Risky,
-            "contains XML file(s) that could not be read as UTF-8",
+            "contains XML file(s) that could not be read or parsed",
         );
         v.add(
             EvidenceTone::Warn,
             format!(
-                "{} XML file(s) could not be read: {}",
+                "{} XML file(s) could not be read or parsed: {}",
                 st.xml.unreadable_xml.len(),
-                sample(&st.xml.unreadable_xml, 4)
+                sample(&st.xml.unreadable_xml, 6)
             ),
         );
     }

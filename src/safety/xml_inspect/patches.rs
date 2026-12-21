@@ -28,11 +28,12 @@ fn targets_part_list(xpath_lower: &str) -> bool {
     }
 }
 
-/// Classifies a patch file's operations (see [`PatchFrame`]). A staying mod's
+/// Classifies a patch file's operations (see [`PatchFrame`]). Returns `true`
+/// if `quick_xml` reported a syntax error while parsing. A staying mod's
 /// patches are never read as dependencies: they are conditional on content
 /// (`PatchOperationFindMod` by mod name, `PatchOperationConditional` by
 /// xpath), and one aimed at a removed mod just stops applying.
-pub(super) fn parse_patches_xml(raw: &str, active: &PackageSet, out: &mut XmlInspection) {
+pub(super) fn parse_patches_xml(raw: &str, active: &PackageSet, out: &mut XmlInspection) -> bool {
     let content = strip_bom(raw);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
@@ -136,7 +137,8 @@ pub(super) fn parse_patches_xml(raw: &str, active: &PackageSet, out: &mut XmlIns
                     }
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => return false,
+            Err(_) => return true,
             _ => {}
         }
     }

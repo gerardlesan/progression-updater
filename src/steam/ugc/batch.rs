@@ -486,7 +486,7 @@ fn fail_all_on_broken_helper(
     pending_updates: &mut Vec<PendingUpdate>,
     on_event: &mut impl FnMut(SyncBatchEvent),
 ) {
-    let err = || anyhow!("Steamworks helper disconnected");
+    let err = || anyhow::Error::new(super::UgcError::helper_disconnected("Steamworks helper disconnected"));
     for r in pending_removals.drain(..) {
         on_event(SyncBatchEvent::RemovalDone(r.workshop_id, Err(err())));
     }

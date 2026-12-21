@@ -24,7 +24,8 @@ use crate::core::sync::DeleteTarget;
 use crate::ui::discovery::{DiscoveryCarousel, ThumbQueue, spawn_thumb_pool};
 use crate::ui::overlays::SettingsForm;
 use crate::ui::preview::{
-    BannerThumb, BbBlock, PreviewImageCache, PreviewPane, new_preview_image_cache, parse_bbcode,
+    BannerThumbCache, BbBlock, PreviewImageCache, PreviewPane, new_preview_image_cache,
+    parse_bbcode,
 };
 use crate::ui::state::{Feedback, GridData, GridKind, Meter, Selection, Tab, Toast, UndoStack};
 use crate::ui::theme::palette;
@@ -228,8 +229,8 @@ pub struct ProgressionApp {
     /// The main preview pane as a cached view (see `preview::pane`).
     pub(crate) main_preview_pane: Entity<PreviewPane>,
     /// Mid-size banner copies by source image path (interior mutability so
-    /// rendering can queue missing ones).
-    pub(crate) banner_thumbs: RefCell<HashMap<PathBuf, BannerThumb>>,
+    /// rendering can queue missing ones with bounded LRU eviction).
+    pub(crate) banner_thumbs: RefCell<BannerThumbCache>,
 
     // Empty-delta Mod Discovery carousel
     pub(crate) discovery: Entity<DiscoveryCarousel>,
@@ -344,7 +345,7 @@ impl ProgressionApp {
             loading_meta_wids: HashSet::new(),
             requested_thumb_wids: HashSet::new(),
             main_preview_pane,
-            banner_thumbs: RefCell::new(HashMap::new()),
+            banner_thumbs: RefCell::new(BannerThumbCache::default()),
             discovery,
             discovery_has_pool: false,
             discovery_focus_key: None,
@@ -382,6 +383,18 @@ impl ProgressionApp {
         app.start_guard_poller(cx);
         app.trigger_refresh(cx);
         app
+    }
+
+    pub(crate) fn visible_selected_count(&self, kind: GridKind) -> usize {
+        self.grids
+            .get(kind)
+            .visible_selected_count(self.selections.get(kind))
+    }
+
+    pub(crate) fn has_visible_selection(&self, kind: GridKind) -> bool {
+        self.grids
+            .get(kind)
+            .has_visible_selection(self.selections.get(kind))
     }
 
     pub(crate) fn is_syncing(&self) -> bool {

@@ -17,10 +17,14 @@ impl Selection {
         self.selected.contains(key)
     }
 
+    /// Raw count including keys currently filtered out of view; test-only so
+    /// production UI code must query visibility-aware counts via [`super::GridData`].
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.selected.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.selected.is_empty()
     }

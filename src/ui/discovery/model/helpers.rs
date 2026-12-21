@@ -21,7 +21,7 @@ pub fn build_candidates(
         if matches!(item.source, ModSource::Dlc | ModSource::Missing) {
             continue;
         }
-        let local = local_index.by_package_id.get(item.package_id.as_str());
+        let local = local_index.get_by_package(&item.package_id);
         let cached_thumb = item
             .workshop_id
             .map(|wid| thumbnails_dir.join(format!("{wid}.img")))

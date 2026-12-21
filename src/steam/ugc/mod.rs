@@ -1,11 +1,12 @@
 use crate::app_meta::RIMWORLD_APP_ID;
 use crate::model::progress::{BatchEstimate, BatchStats, Step};
 use crate::platform::process::{hidden_command, own_exe};
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use libloading::Library;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
+use std::fmt;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -112,6 +113,68 @@ const _: () = assert!(std::mem::size_of::<PublishedFileSubResult>() == 12);
 #[cfg(windows)]
 const _: () = assert!(std::mem::size_of::<PublishedFileSubResult>() == 16);
 
+/// Structured classification for Steamworks UGC errors so callers can
+/// distinguish "Steam is not running / helper cannot start" from retryable
+/// per-item download timeouts without fragile string matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UgcErrorKind {
+    /// Steam client is not running, `SteamAPI_InitFlat` failed, library is
+    /// missing, or the helper process could not be launched.
+    SteamworksUnavailable,
+    /// The helper child process exited or disconnected mid-session.
+    HelperDisconnected,
+    /// Per-item download/timeout/network failure worth retrying selectively.
+    Transient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UgcError {
+    pub kind: UgcErrorKind,
+    pub message: String,
+}
+
+impl UgcError {
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            kind: UgcErrorKind::SteamworksUnavailable,
+            message: message.into(),
+        }
+    }
+
+    pub fn helper_disconnected(message: impl Into<String>) -> Self {
+        Self {
+            kind: UgcErrorKind::HelperDisconnected,
+            message: message.into(),
+        }
+    }
+
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            kind: UgcErrorKind::Transient,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for UgcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UgcError {}
+
+/// Extracts [`UgcErrorKind`] from an [`anyhow::Error`] chain, defaulting to
+/// [`UgcErrorKind::Transient`] for unclassified I/O or network failures.
+pub fn classify_ugc_error(err: &anyhow::Error) -> UgcErrorKind {
+    for cause in err.chain() {
+        if let Some(ugc) = cause.downcast_ref::<UgcError>() {
+            return ugc.kind;
+        }
+    }
+    UgcErrorKind::Transient
+}
+
 /// A Steamworks UGC session hosted by a helper child process (this same binary
 /// run with `HOST_FLAG`). Dropping it ends the helper, which is what tells Steam
 /// that "RimWorld" stopped, so the game can be launched again right after.
@@ -123,19 +186,33 @@ pub struct SteamUgcSession {
 impl SteamUgcSession {
     pub fn open(so_path: &Path) -> Result<Self> {
         if !so_path.is_file() {
-            bail!("Steamworks library not found at {}", so_path.display());
+            return Err(anyhow::Error::new(UgcError::unavailable(format!(
+                "Steamworks library not found at {}",
+                so_path.display()
+            ))));
         }
         let session_guard = STEAM_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut child = hidden_command(own_exe()?)
+        let exe = own_exe()
+            .map_err(|e| anyhow::Error::new(UgcError::unavailable(format!("{e:#}"))))?;
+        let mut child = hidden_command(exe)
             .arg(HOST_FLAG)
             .arg(so_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .context("failed starting the Steamworks helper process")?;
+            .map_err(|e| {
+                anyhow::Error::new(UgcError::unavailable(format!(
+                    "failed starting the Steamworks helper process: {e}"
+                )))
+            })?;
         let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().context("helper has no stdout")?);
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::Error::new(UgcError::unavailable("helper has no stdout")))?,
+        );
         let mut link = HostLink {
             child,
             stdin,
@@ -144,7 +221,7 @@ impl SteamUgcSession {
         };
         if let Err(e) = link.read_reply() {
             link.finish();
-            return Err(e);
+            return Err(anyhow::Error::new(UgcError::unavailable(format!("{e:#}"))));
         }
         Ok(Self {
             _session_guard: session_guard,

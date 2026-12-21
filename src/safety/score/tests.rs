@@ -40,6 +40,7 @@ fn empty_ctx<'a>(
         pending,
         index,
         save: None,
+        save_scan_failed: None,
         grids,
     }
 }
@@ -163,5 +164,26 @@ fn mod_absent_from_save_short_circuits_static_unsettled_warnings() {
         rep.evidence
             .iter()
             .any(|e| e.text.contains("Not present in"))
+    );
+}
+
+#[test]
+fn failed_save_scan_surfaces_explicit_fallback_warning() {
+    let declared = HashMap::new();
+    let pending: PackageSet = [PackageId::new("author.mod")].into_iter().collect();
+    let index = ActiveIndex::default();
+    let grids = HashMap::new();
+    let st = bare_candidate("author.mod", Vec::new());
+
+    let mut ctx = empty_ctx(&declared, &pending, &index, &grids);
+    ctx.save_scan_failed = Some("CorruptColony.rws");
+
+    let rep = score_candidate(&st, &ctx);
+    assert!(
+        rep.evidence.iter().any(|e| {
+            e.tone == EvidenceTone::Warn && e.text.contains("CorruptColony.rws")
+        }),
+        "expected explicit warning disclosing save scan fallback, got: {:?}",
+        rep.evidence
     );
 }

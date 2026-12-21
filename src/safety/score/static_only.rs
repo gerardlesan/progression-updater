@@ -1,6 +1,5 @@
 use super::{
     Verdict, def_types, defs_of, injects_vanilla_comps, save_hook_methods, str_sample,
-    unreadable_files,
 };
 use crate::safety::xml_inspect::DefRisk;
 use crate::safety::{CandidateStatic, EvidenceTone, SafetyTier};
@@ -111,6 +110,5 @@ pub(super) fn static_only(st: &CandidateStatic, v: &mut Verdict) {
             ),
         );
     }
-    unreadable_files(st, v);
 }
 

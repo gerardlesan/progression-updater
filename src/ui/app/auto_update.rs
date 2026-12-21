@@ -6,7 +6,7 @@
 use super::workers::WorkerEvent;
 use super::{ApplyState, ProgressionApp};
 use crate::rimworld::autoload_mod;
-use crate::steam::updates::{self as mod_updates, UpdateOutcome};
+use crate::steam::updates::{self as mod_updates, UpdateOutcome, UpdateRunError};
 use crate::platform::process::{RuntimeGuardStatus, launch_rimworld, start_steam_silently};
 use crate::model::progress::Progress;
 use crate::ui::state::Tone;
@@ -76,7 +76,7 @@ impl AutoUpdate {
         }
     }
 
-    fn steam_ready(&self) -> bool {
+    pub(crate) fn steam_ready(&self) -> bool {
         self.steam_ready_at.is_some_and(|t| Instant::now() >= t)
     }
 
@@ -101,6 +101,91 @@ impl AutoUpdate {
 
     pub(crate) fn restore_pending(&mut self, trigger: UpdateTrigger) {
         self.pending.get_or_insert(trigger);
+    }
+
+    /// Unified state transition for a standalone mod update result.
+    /// Returns `true` if a silent background retry was scheduled (caller should
+    /// return to `ApplyState::Idle` without toasting), `false` otherwise.
+    /// Never blindly retries `UpdateRunError::SteamworksUnavailable`.
+    pub(crate) fn on_standalone_result(
+        &mut self,
+        trigger: &UpdateTrigger,
+        result: &Result<UpdateOutcome, UpdateRunError>,
+        paths: &crate::platform::paths::ResolvedPaths,
+        now: Instant,
+    ) -> bool {
+        self.running = false;
+        match result {
+            Err(err) => {
+                if !err.is_steamworks_unavailable()
+                    && !matches!(trigger, UpdateTrigger::Launch(_))
+                    && !self.retried
+                    && self.pending.is_none()
+                {
+                    self.retried = true;
+                    self.pending = Some(trigger.clone());
+                    if self.steam_ready_at.is_some() {
+                        self.steam_ready_at = Some(now + RETRY_AFTER);
+                    }
+                    return true;
+                }
+                false
+            }
+            Ok(outcome) => {
+                self.retried = false;
+                self.record_update_outcome(
+                    paths,
+                    outcome.already_current.iter().copied(),
+                    outcome.web_ok,
+                    !outcome.failed.is_empty(),
+                );
+                false
+            }
+        }
+    }
+
+    /// Unified state transition for a piggybacked mod update inside an Apply sync.
+    /// Records `confirmed_current` and `last_clean_check` identically to standalone
+    /// updates, and only schedules a single backed-off retry when the Web API check
+    /// failed or the sync failed before updates ran (never looping immediately on
+    /// per-item download failures or `SteamworksUnavailable`).
+    pub(crate) fn on_piggyback_result(
+        &mut self,
+        trigger: UpdateTrigger,
+        result: &Result<crate::core::sync::SyncOutcome, String>,
+        paths: &crate::platform::paths::ResolvedPaths,
+        now: Instant,
+    ) {
+        match result {
+            Ok(outcome) => {
+                let upd = &outcome.mod_updates;
+                let had_failures = !upd.failed.is_empty();
+                self.record_update_outcome(
+                    paths,
+                    upd.already_current.iter().copied(),
+                    upd.web_ok,
+                    had_failures,
+                );
+                if !upd.web_ok && !upd.has_steamworks_unavailable() && !self.retried {
+                    self.retried = true;
+                    self.restore_pending(trigger);
+                    if self.steam_ready_at.is_some() {
+                        self.steam_ready_at = Some(now + RETRY_AFTER);
+                    }
+                } else if upd.web_ok && !had_failures {
+                    self.retried = false;
+                }
+            }
+            Err(_) => {
+                if !self.retried {
+                    self.retried = true;
+                    self.restore_pending(trigger);
+                    if self.steam_ready_at.is_some() {
+                        self.steam_ready_at = Some(now + RETRY_AFTER);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn record_update_outcome(
@@ -268,9 +353,11 @@ impl ProgressionApp {
                 move |p| {
                     let _ = progress_tx.send_blocking(WorkerEvent::SyncProgress(p));
                 },
-            )
-            .map_err(|e| format!("{e:#}"));
-            let opened_steamworks = result.as_ref().map_or(true, |o| o.opened_steamworks);
+            );
+            let opened_steamworks = match &result {
+                Ok(o) => o.opened_steamworks,
+                Err(e) => e.opened_steamworks(),
+            };
             if matches!(trigger, UpdateTrigger::Launch(_)) && opened_steamworks {
                 thread::sleep(HELPER_EXIT_GRACE);
             }
@@ -282,32 +369,16 @@ impl ProgressionApp {
     pub(super) fn finish_mod_update(
         &mut self,
         trigger: UpdateTrigger,
-        result: Result<UpdateOutcome, String>,
+        result: Result<UpdateOutcome, UpdateRunError>,
         cx: &mut Context<Self>,
     ) {
-        self.auto_update.running = false;
-        if result.is_err()
-            && !matches!(trigger, UpdateTrigger::Launch(_))
-            && !self.auto_update.retried
-            && self.auto_update.pending.is_none()
+        if self
+            .auto_update
+            .on_standalone_result(&trigger, &result, &self.paths, Instant::now())
         {
-            self.auto_update.retried = true;
-            self.auto_update.pending = Some(trigger);
-            if self.auto_update.steam_ready_at.is_some() {
-                self.auto_update.steam_ready_at = Some(Instant::now() + RETRY_AFTER);
-            }
             self.apply_state = ApplyState::Idle;
             cx.notify();
             return;
-        }
-        if let Ok(outcome) = &result {
-            self.auto_update.retried = false;
-            self.auto_update.record_update_outcome(
-                &self.paths,
-                outcome.already_current.iter().copied(),
-                outcome.web_ok,
-                !outcome.failed.is_empty(),
-            );
         }
         let updated = result.as_ref().map_or(0, |o| o.updated.len());
         if updated > 0 {
@@ -426,5 +497,71 @@ mod tests {
         assert!(!au.has_fresh_clean_check(&paths), "failed updates must not suppress launch check");
         au.record_update_outcome(&paths, [], true, false);
         assert!(au.has_fresh_clean_check(&paths));
+    }
+
+    #[::core::prelude::v1::test]
+    fn steamworks_unavailable_never_auto_retries_or_claims_opened_helper() {
+        let paths = dummy_paths();
+        let err = UpdateRunError::SteamworksUnavailable("Steam not running".into());
+        assert!(err.is_steamworks_unavailable());
+        assert!(!err.opened_steamworks());
+
+        let mut au = AutoUpdate::new(true, true);
+        let now = Instant::now();
+        let retried = au.on_standalone_result(&UpdateTrigger::AppOpen, &Err(err), &paths, now);
+        assert!(!retried, "must not blindly schedule retry when Steamworks is unavailable");
+        assert!(!au.retried);
+        assert!(au.pending.is_some()); // still holds initial pending unless taken
+    }
+
+    #[::core::prelude::v1::test]
+    fn check_failure_retries_once_with_backoff_then_stops() {
+        let paths = dummy_paths();
+        let err = UpdateRunError::CheckFailed("transient network".into());
+        assert!(!err.opened_steamworks());
+
+        let mut au = AutoUpdate::new(true, false);
+        let now = Instant::now();
+        assert!(au.on_standalone_result(&UpdateTrigger::AppOpen, &Err(err.clone()), &paths, now));
+        assert!(au.retried);
+        assert_eq!(au.pending, Some(UpdateTrigger::AppOpen));
+        assert!(au.steam_ready_at.is_some_and(|t| t >= now + RETRY_AFTER));
+
+        // Second failure does not retry again.
+        au.pending = None;
+        assert!(!au.on_standalone_result(&UpdateTrigger::AppOpen, &Err(err), &paths, now));
+    }
+
+    #[::core::prelude::v1::test]
+    fn piggyback_per_item_failure_does_not_trigger_immediate_recheck_storm() {
+        use crate::core::sync::SyncOutcome;
+        use crate::steam::ugc::UgcErrorKind;
+        use crate::steam::updates::FailedUpdate;
+
+        let paths = dummy_paths();
+        let mut au = AutoUpdate::new(true, false);
+        let now = Instant::now();
+        let outcome = SyncOutcome {
+            mod_updates: UpdateOutcome {
+                already_current: vec![(10, 500)],
+                failed: vec![FailedUpdate {
+                    workshop_id: 20,
+                    title: "Slow Mod".into(),
+                    kind: UgcErrorKind::Transient,
+                    reason: "timed out".into(),
+                }],
+                web_ok: true,
+                opened_steamworks: true,
+                ..UpdateOutcome::default()
+            },
+            ..SyncOutcome::default()
+        };
+        au.on_piggyback_result(UpdateTrigger::AppOpen, &Ok(outcome), &paths, now);
+        assert_eq!(au.confirmed_current.get(&10), Some(&500));
+        assert!(
+            au.pending.is_none(),
+            "per-item failure with web_ok=true must not immediately re-queue a full check"
+        );
+        assert!(!au.has_fresh_clean_check(&paths));
     }
 }

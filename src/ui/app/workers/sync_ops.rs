@@ -180,15 +180,19 @@ impl ProgressionApp {
                     let failed: Vec<String> =
                         outcome.failed.keys().map(|w| w.to_string()).collect();
                     delta.insert_all(failed.iter().map(String::as_str));
-                    self.show_toast(
-                        format!(
-                            "{verb} {}, {} failed and stay selected for a retry",
-                            outcome.succeeded.len(),
-                            outcome.failed.len()
-                        ),
-                        Tone::Error,
-                        false,
+                    let base = format!(
+                        "{verb} {}, {} failed and stay selected for a retry",
+                        outcome.succeeded.len(),
+                        outcome.failed.len()
                     );
+                    let msg = match outcome.mod_updates.summary_clause() {
+                        None => base,
+                        Some(clause) if clause.starts_with("updated ") => {
+                            format!("{base}; {clause}")
+                        }
+                        Some(clause) => format!("{base} {clause}"),
+                    };
+                    self.show_toast(msg, Tone::Error, false);
                 }
                 self.trigger_refresh(cx);
             }
@@ -312,11 +316,12 @@ impl ProgressionApp {
         } else {
             SyncJobKind::Apply
         };
-        // If automatic mod updates are enabled and queued, piggyback them onto
-        // this Steamworks helper session so everything runs concurrently in one pass.
+        // If automatic mod updates are enabled and queued (and Steam has finished
+        // settling), piggyback them onto this Steamworks helper session so
+        // everything runs concurrently in one pass.
         let piggyback = if job == SyncJobKind::Apply
             && self.config.auto_update_mods
-            && self.guard_status.steam_running
+            && self.auto_update.steam_ready()
         {
             self.auto_update.take_pending_for_sync()
         } else {

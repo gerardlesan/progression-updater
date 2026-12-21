@@ -297,7 +297,10 @@ fn property_diff_keeps_disk_metadata_separate_from_remote_web_metadata() {
 
 #[test]
 fn sync_outcome_embeds_unified_update_outcome() {
-    let outcome = SyncOutcome {
+    use progressionupdt::steam::ugc::UgcErrorKind;
+    use progressionupdt::steam::updates::FailedUpdate;
+
+    let mut outcome = SyncOutcome {
         mod_updates: UpdateOutcome {
             updated: vec![(1, "A".into()), (2, "B".into())],
             already_current: vec![(3, 1_700_000_000)],
@@ -308,6 +311,7 @@ fn sync_outcome_embeds_unified_update_outcome() {
         ..SyncOutcome::default()
     };
     assert!(outcome.mod_updates.opened_steamworks);
+    assert!(!outcome.mod_updates.has_steamworks_unavailable());
     assert_eq!(
         outcome.mod_updates.summary().as_deref(),
         Some("Updated 2 mods to the newest version")
@@ -316,4 +320,62 @@ fn sync_outcome_embeds_unified_update_outcome() {
         outcome.mod_updates.summary_clause().as_deref(),
         Some("and updated 2 mods")
     );
+
+    outcome.mod_updates.failed.push(FailedUpdate {
+        workshop_id: 4,
+        title: "C".into(),
+        kind: UgcErrorKind::SteamworksUnavailable,
+        reason: "Steam not running".into(),
+    });
+    assert!(outcome.mod_updates.has_steamworks_unavailable());
+    assert_eq!(
+        outcome.mod_updates.summary_clause().as_deref(),
+        Some("updated 2 (1 failed to update)")
+    );
+}
+
+#[test]
+fn property_plan_insertion_matches_apply_across_steam_twins() {
+    use progressionupdt::rimworld::mods_config::{LoadOrderContext, ModOrderHints};
+
+    let mut seed: u64 = 0xfeed_face_0123_4567;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    let bases = ["mod.a", "mod.b", "mod.c", "mod.d", "mod.e", "mod.f"];
+    let mut cfg = ModsConfig {
+        version: "1.6.4400".into(),
+        active_mods: vec!["ludeon.rimworld".into()],
+        known_expansions: vec![],
+    };
+    let mut ctx = LoadOrderContext::build(&cfg, &LocalModIndex::default());
+    for _ in 0..120 {
+        let b = bases[(next() as usize) % bases.len()];
+        let dep = bases[(next() as usize) % bases.len()];
+        let pkg = if next() % 2 == 0 {
+            format!("{b}_steam")
+        } else {
+            b.to_string()
+        };
+        let dep_pkg = if next() % 2 == 0 {
+            format!("{dep}_steam")
+        } else {
+            dep.to_string()
+        };
+        let hints = ModOrderHints {
+            package_id: PackageId::new(&pkg),
+            name: Some(pkg.clone()),
+            load_after: vec![PackageId::new(&dep_pkg)],
+            load_before: vec![],
+        };
+        let snapshot_before = cfg.active_mods.clone();
+        let plan = cfg.plan_insertion(&hints, &ctx);
+        assert_eq!(cfg.active_mods, snapshot_before, "plan_insertion must be pure");
+        let applied = cfg.insert_with_context(&hints, &mut ctx);
+        assert_eq!(plan.is_some(), applied);
+        if let Some(p) = plan {
+            assert_eq!(cfg.active_mods[p.insert_index], p.package_id);
+        }
+    }
 }

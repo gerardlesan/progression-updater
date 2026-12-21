@@ -20,7 +20,7 @@ impl ProgressionApp {
         let kind = GridKind::Entire;
         let shown = self.grids.get(kind).order.len();
         let total = self.snapshot.active.len();
-        let selected = self.selections.get(kind).len();
+        let selected = self.visible_selected_count(kind);
 
         let toolbar = h_flex()
             .px_3()

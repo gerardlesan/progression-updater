@@ -25,17 +25,13 @@ fn selection_command(kind: GridKind) -> (&'static str, &'static str, bool) {
 impl ProgressionApp {
     pub(super) fn render_grid_toolbar(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let selected = self.selections.get(kind).len();
+        let selected = self.visible_selected_count(kind);
         let summary = if selected > 0 {
             let label = if kind == GridKind::Delta {
-                let selection = self.selections.get(kind);
-                let dl_bytes: u64 = self
+                let dl_bytes = self
                     .grids
                     .get(kind)
-                    .selected_visible_rows(selection)
-                    .filter(|r| r.change == Some(ChangeKind::Add))
-                    .filter_map(|r| r.size)
-                    .sum();
+                    .selected_visible_add_bytes(self.selections.get(kind));
                 if dl_bytes > 0 {
                     format!("{selected} selected · {} to download", format_bytes(dl_bytes))
                 } else {
@@ -153,7 +149,7 @@ impl ProgressionApp {
 
     pub(crate) fn render_selection_command(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
         let (glyph, tip, edits_config) = selection_command(kind);
-        let has_selection = !self.selections.get(kind).is_empty();
+        let has_selection = self.has_visible_selection(kind);
         let allowed = !edits_config || self.can_edit_config();
         let tip = if edits_config && !allowed {
             format!("{tip} (close RimWorld and RimSort first)")

@@ -387,11 +387,10 @@ impl BatchLoopState {
                     }
                     upd_done.push((
                         pos,
-                        Err(anyhow!(
+                        Err(anyhow::Error::new(super::UgcError::transient(format!(
                             "Steam did not download Workshop item {} (state=0x{:x})",
-                            u.workshop_id,
-                            poll.state
-                        )),
+                            u.workshop_id, poll.state
+                        )))),
                     ));
                 }
             }

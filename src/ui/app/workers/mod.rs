@@ -81,7 +81,10 @@ pub(crate) enum WorkerEvent {
     },
     ModUpdateFinished {
         trigger: super::auto_update::UpdateTrigger,
-        result: Result<crate::steam::updates::UpdateOutcome, String>,
+        result: Result<
+            crate::steam::updates::UpdateOutcome,
+            crate::steam::updates::UpdateRunError,
+        >,
     },
 }
 
@@ -290,15 +293,11 @@ impl ProgressionApp {
                 crate::ui::discovery::ThumbTarget::Banner(src) => {
                     // A failed copy falls back to the original image.
                     let shown = path.unwrap_or_else(|| src.clone());
-                    self.banner_thumbs
-                        .borrow_mut()
-                        .insert(src, crate::ui::preview::BannerThumb::Ready(shown));
+                    self.banner_thumbs.borrow_mut().mark_ready(src, shown);
                 }
             },
             WorkerEvent::BannerThumbsPruned => {
-                self.banner_thumbs
-                    .borrow_mut()
-                    .retain(|_, v| matches!(v, crate::ui::preview::BannerThumb::Pending));
+                self.banner_thumbs.borrow_mut().prune_missing_files();
             }
             WorkerEvent::SyncProgress(progress) => {
                 // A late report from a job already finished must not revive its bar.
@@ -313,22 +312,8 @@ impl ProgressionApp {
             } => {
                 self.history_store = HistoryStore::load(&self.dirs).unwrap_or_default();
                 if let Some(trigger) = piggyback_trigger {
-                    match &result {
-                        Ok(outcome) => {
-                            let upd = &outcome.mod_updates;
-                            let had_failures = !upd.failed.is_empty();
-                            self.auto_update.record_update_outcome(
-                                &self.paths,
-                                upd.already_current.iter().copied(),
-                                upd.web_ok,
-                                had_failures,
-                            );
-                            if !upd.web_ok || had_failures {
-                                self.auto_update.restore_pending(trigger);
-                            }
-                        }
-                        Err(_) => self.auto_update.restore_pending(trigger),
-                    }
+                    self.auto_update
+                        .on_piggyback_result(trigger, &result, &self.paths, Instant::now());
                 }
                 self.finish_sync(job, result, cx);
             }

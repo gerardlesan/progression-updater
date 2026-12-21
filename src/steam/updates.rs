@@ -19,7 +19,9 @@ use crate::model::progress::{
     self, BATCH, BatchEstimate, Progress, STEAM_OPEN, Tracker, UPDATE_CHECK, UPDATE_FINISH,
 };
 use crate::platform::paths::{AppDirs, ResolvedPaths};
-use crate::steam::ugc::{DEFAULT_UPDATE_TIMEOUT, SteamUgcSession};
+use crate::steam::ugc::{
+    DEFAULT_UPDATE_TIMEOUT, SteamUgcSession, UgcErrorKind, classify_ugc_error,
+};
 use crate::steam::web::SteamWebClient;
 use crate::util::vdf::Vdf;
 use crate::util::xml::read_about_name;
@@ -176,6 +178,46 @@ pub fn check_outdated_filtered(
     })
 }
 
+/// One Workshop mod whose update failed, tagged with a typed error category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedUpdate {
+    pub workshop_id: u64,
+    pub title: String,
+    pub kind: UgcErrorKind,
+    pub reason: String,
+}
+
+/// Typed run-level failure for [`update_mods`] so callers know whether
+/// Steamworks was unavailable vs. whether a `--steamworks-host` session opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRunError {
+    /// Steam isn't running, `libsteam_api.so` is missing, or `SteamAPI_InitFlat` failed.
+    SteamworksUnavailable(String),
+    /// Pre-session check (ACF read / Web API) failed before Steamworks opened.
+    CheckFailed(String),
+}
+
+impl UpdateRunError {
+    pub fn is_steamworks_unavailable(&self) -> bool {
+        matches!(self, Self::SteamworksUnavailable(_))
+    }
+
+    /// True if a `--steamworks-host` process was actually started and needs exit grace.
+    pub fn opened_steamworks(&self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Display for UpdateRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SteamworksUnavailable(msg) | Self::CheckFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for UpdateRunError {}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOutcome {
     /// Items Steam downloaded a newer version of.
@@ -183,7 +225,7 @@ pub struct UpdateOutcome {
     /// Items the Web API called newer but Steam had nothing to download for,
     /// paired with the Web API `time_updated` seen when confirmed current.
     pub already_current: Vec<(u64, i64)>,
-    pub failed: Vec<(u64, String, String)>,
+    pub failed: Vec<FailedUpdate>,
     /// True only when the Web API check completed without errors (used to gate
     /// caching a clean check so outages never suppress Launch updates).
     pub web_ok: bool,
@@ -193,6 +235,12 @@ pub struct UpdateOutcome {
 }
 
 impl UpdateOutcome {
+    pub fn has_steamworks_unavailable(&self) -> bool {
+        self.failed
+            .iter()
+            .any(|f| f.kind == UgcErrorKind::SteamworksUnavailable)
+    }
+
     /// One line for a toast or log, or `None` when there is nothing to say.
     pub fn summary(&self) -> Option<String> {
         let noun = |n: usize| if n == 1 { "mod" } else { "mods" };
@@ -204,7 +252,7 @@ impl UpdateOutcome {
             (0, f) => Some(format!(
                 "{f} {} could not be updated: {}",
                 noun(f),
-                self.failed[0].2
+                self.failed[0].reason
             )),
             (u, f) => Some(format!(
                 "Updated {u} {}, {f} could not be updated",
@@ -241,7 +289,7 @@ pub struct UpdateModsRequest<'a> {
 pub fn update_mods(
     req: UpdateModsRequest<'_>,
     emit: impl FnMut(Progress) + Send + 'static,
-) -> Result<UpdateOutcome> {
+) -> std::result::Result<UpdateOutcome, UpdateRunError> {
     let UpdateModsRequest {
         paths,
         dirs,
@@ -254,7 +302,8 @@ pub fn update_mods(
     let mut tracker = Tracker::new(&timings, &[UPDATE_CHECK, STEAM_OPEN, BATCH, UPDATE_FINISH], emit);
     tracker.set_secs(BATCH, timings.get(progress::ITEM_DOWNLOAD) * 3.0);
     tracker.enter(UPDATE_CHECK, first_label);
-    let check = check_outdated_filtered(paths, client, cached, skip_current)?;
+    let check = check_outdated_filtered(paths, client, cached, skip_current)
+        .map_err(|e| UpdateRunError::CheckFailed(format!("{e:#}")))?;
     if let Some(err) = &check.web_error {
         tracing::warn!("Workshop Web API unavailable, using Steam's records only: {err}");
     }
@@ -279,7 +328,8 @@ pub fn update_mods(
         STEAM_OPEN,
         format!("Connecting to Steam to update {n} {}…", if n == 1 { "mod" } else { "mods" }),
     );
-    let session = SteamUgcSession::open(&paths.steam_api_lib_path)?;
+    let session = SteamUgcSession::open(&paths.steam_api_lib_path)
+        .map_err(|e| UpdateRunError::SteamworksUnavailable(format!("{e:#}")))?;
     outcome.opened_steamworks = true;
     let titles: HashMap<u64, String> = check.outdated.iter().cloned().collect();
     tracker.enter_keep_label(BATCH);
@@ -296,7 +346,12 @@ pub fn update_mods(
                     let ts = check.web_times.get(&wid).copied().unwrap_or(0);
                     outcome.already_current.push((wid, ts));
                 }
-                Err(e) => outcome.failed.push((wid, title, format!("{e:#}"))),
+                Err(e) => outcome.failed.push(FailedUpdate {
+                    workshop_id: wid,
+                    title,
+                    kind: classify_ugc_error(&e),
+                    reason: format!("{e:#}"),
+                }),
             }
         },
     );
@@ -514,8 +569,21 @@ mod tests {
         assert_eq!(o.summary(), None);
         o.updated.push((1, "A".into()));
         assert_eq!(o.summary().unwrap(), "Updated 1 mod to the newest version");
-        o.failed.push((2, "B".into(), "timed out".into()));
+        o.failed.push(FailedUpdate {
+            workshop_id: 2,
+            title: "B".into(),
+            kind: UgcErrorKind::Transient,
+            reason: "timed out".into(),
+        });
         assert_eq!(o.summary().unwrap(), "Updated 1 mod, 1 could not be updated");
+        assert!(!o.has_steamworks_unavailable());
+        o.failed.push(FailedUpdate {
+            workshop_id: 3,
+            title: "C".into(),
+            kind: UgcErrorKind::SteamworksUnavailable,
+            reason: "Steam not running".into(),
+        });
+        assert!(o.has_steamworks_unavailable());
     }
 
     #[test]

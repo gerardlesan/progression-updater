@@ -123,7 +123,11 @@ impl ProgressionApp {
             let payload = DraggedRows {
                 from: kind,
                 grabbed: key.to_string(),
-                count: if selected { selection.len() } else { 1 },
+                count: if selected {
+                    self.visible_selected_count(kind).max(1)
+                } else {
+                    1
+                },
                 title: row.title.to_string(),
             };
             el = el.on_drag(payload, |drag: &DraggedRows, _, _, cx| cx.new(|_| drag.clone()));

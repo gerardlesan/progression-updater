@@ -1,4 +1,5 @@
 use super::*;
+use super::xml_inspect::inspect_active_folders;
 use crate::rimworld::local_mods::LocalModInfo;
 use crate::rimworld::local_mods::{ModDependency, ModSource};
 use std::fs;

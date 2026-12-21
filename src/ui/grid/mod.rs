@@ -55,9 +55,11 @@ impl ProgressionApp {
     /// Column header plus rows (or the real loading bar or confirmed empty state).
     pub(crate) fn render_grid(&self, kind: GridKind, cx: &mut Context<Self>) -> impl IntoElement {
         let loading_initial = self.mods_config.is_none();
-        let count = self.grids.get(kind).order.len();
-        let waiting_for_delta_confirm =
-            kind == GridKind::Delta && count == 0 && (!self.has_confirmed_delta || self.is_refreshing);
+        let data = self.grids.get(kind);
+        let count = data.order.len();
+        let waiting_for_delta_confirm = kind == GridKind::Delta
+            && !data.has_any_rows()
+            && (!self.has_confirmed_delta || self.is_refreshing);
 
         if loading_initial && !self.is_refreshing && self.refresh_error.is_some() {
             return self.render_grid_error(cx).into_any_element();

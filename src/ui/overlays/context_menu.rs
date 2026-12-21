@@ -34,7 +34,7 @@ enum MenuEntry {
 
 impl ProgressionApp {
     fn build_context_menu_grid_entries(&self, kind: GridKind) -> Vec<MenuEntry> {
-        let selected_count = self.selections.get(kind).len();
+        let selected_count = self.visible_selected_count(kind);
         let count_suffix = |base: &str, count: usize| -> String {
             if count > 1 {
                 format!("{base} ({count})")
@@ -101,9 +101,7 @@ impl ProgressionApp {
                 let selected_rows_have_workshop = self
                     .grids
                     .get(GridKind::Disabled)
-                    .rows
-                    .iter()
-                    .filter(|r| self.selections.get(GridKind::Disabled).contains(r.key.as_ref()))
+                    .selected_visible_rows(self.selections.get(GridKind::Disabled))
                     .any(|r| r.workshop_id.is_some());
                 let can_delete = selected_count > 0
                     && if selected_rows_have_workshop { can_sync } else { can_edit };
@@ -151,8 +149,8 @@ impl ProgressionApp {
         let clicked_wid = clicked_row.and_then(|r| r.workshop_id);
         let clicked_pkg = clicked_row.and_then(|r| r.package_id.clone());
         let clicked_folder = clicked_pkg
-            .as_deref()
-            .and_then(|pkg| self.local_index.by_package_id.get(pkg))
+            .as_ref()
+            .and_then(|pkg| self.local_index.get_by_package(pkg))
             .or_else(|| clicked_wid.and_then(|wid| self.local_index.by_workshop_id.get(&wid)))
             .map(|info| info.folder_path.clone())
             .filter(|p| p.is_dir());

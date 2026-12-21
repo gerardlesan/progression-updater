@@ -3,6 +3,7 @@
 
 use super::{Modal, ProgressionApp};
 use crate::app_meta::is_protected_package_id;
+use crate::model::ids::PackageId;
 use crate::rimworld::autoload_mod;
 use crate::rimworld::local_mods::{ModSource, parse_mod_folder};
 use crate::rimworld::mods_config::ModsConfig;
@@ -150,9 +151,9 @@ impl ProgressionApp {
                 let hints = packages
                     .iter()
                     .map(|pkg| {
+                        let pid = PackageId::new(pkg);
                         self.local_index
-                            .by_package_id
-                            .get(pkg.as_str())
+                            .get_by_package(&pid)
                             .map(|info| info.order_hints())
                             .ok_or_else(|| format!("Mod files for {pkg} are no longer on disk"))
                     })
@@ -240,7 +241,15 @@ impl ProgressionApp {
             return;
         }
         self.config.safety_save = next_val;
-        let _ = self.config.save(&self.dirs);
+        if let Err(e) = self.config.save(&self.dirs) {
+            tracing::warn!("Could not save safety save preference: {e:#}");
+            self.show_toast_and_wake(
+                format!("Could not save settings: {e:#}"),
+                Tone::Error,
+                false,
+                cx,
+            );
+        }
         self.trigger_safety_scan(cx);
     }
 
@@ -271,13 +280,10 @@ impl ProgressionApp {
         let data = self.grids.get(GridKind::Disabled);
         let selection = self.selections.get(GridKind::Disabled);
         let targets: Vec<DeleteTarget> = data
-            .order
-            .iter()
-            .map(|&i| &data.rows[i])
-            .filter(|r| selection.contains(r.key.as_ref()))
+            .selected_visible_rows(selection)
             .filter_map(|r| {
                 let pkg = r.package_id.as_ref()?;
-                let local = self.local_index.by_package_id.get(pkg.as_str())?;
+                let local = self.local_index.get_by_package(pkg)?;
                 Some(DeleteTarget {
                     package_id: pkg.clone(),
                     title: r.title.to_string(),

@@ -17,7 +17,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod patches;
 use patches::parse_patches_xml;
@@ -131,11 +131,34 @@ impl XmlInspection {
 /// and asset directories. `active_packages` decides which `MayRequire`-gated
 /// defs and list entries RimWorld would load.
 pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &PackageSet) -> XmlInspection {
+    inspect_active_folders_in_root(None, folders, active_packages)
+}
+
+/// Like [`inspect_active_folders`], but formats unreadable XML paths relative to
+/// `mod_root` so identical paths across load folders (e.g. `Common/Defs/X.xml`
+/// vs `1.6/Defs/X.xml`) never collide during deduplication.
+pub fn inspect_active_folders_in_root(
+    mod_root: Option<&Path>,
+    folders: &[LoadFolder],
+    active_packages: &PackageSet,
+) -> XmlInspection {
     let mut out = XmlInspection::default();
     let mut seen_defs: HashSet<(String, String)> = HashSet::new();
     let mut seen_implicit: HashSet<String> = HashSet::new();
     let mut seen_dlls: HashSet<PathBuf> = HashSet::new();
     let mut seen_unreadable: HashSet<String> = HashSet::new();
+    let mut record_unreadable = |p: &Path, dir: &Path, list: &mut Vec<String>| {
+        let base = mod_root.unwrap_or(dir);
+        let rel = p
+            .strip_prefix(base)
+            .or_else(|_| p.strip_prefix(dir))
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if seen_unreadable.insert(rel.clone()) {
+            list.push(rel);
+        }
+    };
 
     for folder in folders {
         let dir = &folder.path;
@@ -168,17 +191,12 @@ pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &PackageS
                 seen_implicit: &mut seen_implicit,
             };
             collect_files_by_ext(&defs_dir, "xml", &mut |p| match fs::read_to_string(&p) {
-                Ok(raw) => file.parse(&raw),
-                Err(_) => {
-                    let rel = p
-                        .strip_prefix(dir)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if seen_unreadable.insert(rel.clone()) {
-                        file.out.unreadable_xml.push(rel);
+                Ok(raw) => {
+                    if file.parse(&raw) {
+                        record_unreadable(&p, dir, &mut file.out.unreadable_xml);
                     }
                 }
+                Err(_) => record_unreadable(&p, dir, &mut file.out.unreadable_xml),
             });
         }
 
@@ -186,17 +204,12 @@ pub fn inspect_active_folders(folders: &[LoadFolder], active_packages: &PackageS
             && patches_dir.is_dir()
         {
             collect_files_by_ext(&patches_dir, "xml", &mut |p| match fs::read_to_string(&p) {
-                Ok(raw) => parse_patches_xml(&raw, active_packages, &mut out),
-                Err(_) => {
-                    let rel = p
-                        .strip_prefix(dir)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if seen_unreadable.insert(rel.clone()) {
-                        out.unreadable_xml.push(rel);
+                Ok(raw) => {
+                    if parse_patches_xml(&raw, active_packages, &mut out) {
+                        record_unreadable(&p, dir, &mut out.unreadable_xml);
                     }
                 }
+                Err(_) => record_unreadable(&p, dir, &mut out.unreadable_xml),
             });
         }
     }
@@ -289,7 +302,8 @@ struct DefsParseState {
 }
 
 impl DefsFile<'_> {
-    fn parse(&mut self, raw: &str) {
+    /// Returns `true` if `quick_xml` reported a syntax error while parsing.
+    fn parse(&mut self, raw: &str) -> bool {
         let content = strip_bom(raw);
         let mut reader = Reader::from_str(content);
         reader.config_mut().trim_text(true);
@@ -319,7 +333,8 @@ impl DefsFile<'_> {
                     st.cur_tag.clear();
                     st.depth = st.depth.saturating_sub(1);
                 }
-                Ok(Event::Eof) | Err(_) => break,
+                Ok(Event::Eof) => return false,
+                Err(_) => return true,
                 _ => {}
             }
         }

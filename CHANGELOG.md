@@ -2,7 +2,9 @@
 
 All notable user-facing changes to Progression Updater are documented here.
 
-## Unreleased
+## 1.13 - 2026-12-21
+
+Install: on Linux, run `curl -fsSL https://raw.githubusercontent.com/gerardlesan/progression-updater/main/install.sh | sh` (or download `ProgressionUpdater-x86_64.AppImage` / `progressionupdt-1.13-linux-x86_64.tar.gz`). On Windows, download and run `progressionupdt-1.13-windows-x86_64-setup.exe` (Windows 10/11 x64, per-user, no admin rights). Both need Steam and RimWorld.
 
 ### Fixed
 - Multi-mod Steam updates no longer falsely mark rate-limited queued mods as already current (and suppress them for the session) before Steam gets a chance to retrigger them, and an active download timing out no longer cascades to siblings earlier in the batch.
@@ -13,6 +15,8 @@ All notable user-facing changes to Progression Updater are documented here.
 - Removal safety reports now surface exact filenames for unreadable `.dll` assemblies and unreadable or malformed `LoadFolders.xml` / `Defs/` / `Patches/` XML files consistently across save-scanned and static-only modes (including across distinct load folders), warn explicitly if a selected `.rws` save cannot be read instead of silently falling back, and XML comments inside `ModsConfig.xml` or `About.xml` tags no longer split mod IDs or names.
 - Load-order placement now matches `_steam`-suffixed package IDs consistently across `ModsConfig.xml`, `loadAfter`/`loadBefore`, and `ferny.loadthemlast` rules, ignores stale hints from disabled mods, and exposes non-mutating conflict detection.
 - Automatic and piggybacked Steam mod updates no longer retry blindly or sleep when Steamworks is unavailable, no longer drop update summaries on partial Apply failures, wait for Steam to settle before piggybacking, and filtered selection counts/toolbars/context menus now count only visible selected rows.
+
+**Full changelog:** https://github.com/gerardlesan/progression-updater/compare/v1.12...v1.13
 
 ## 1.12 - 2026-12-20
 

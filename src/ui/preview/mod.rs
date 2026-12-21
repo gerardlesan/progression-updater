@@ -388,6 +388,12 @@ impl BannerThumbCache {
         })
     }
 
+    pub(crate) fn remove_pending(&mut self, src: &std::path::Path) {
+        if matches!(self.entries.get(src), Some((BannerThumb::Pending, _))) {
+            self.entries.remove(src);
+        }
+    }
+
     fn insert_pending(&mut self, src: std::path::PathBuf) {
         let tick = self.next_tick();
         self.entries.insert(src, (BannerThumb::Pending, tick));
@@ -428,7 +434,11 @@ impl ProgressionApp {
             source_path: src.clone(),
             cache_dir: self.dirs.banner_thumbs_dir.clone(),
         };
-        if self.thumb_queue.enqueue(job) {
+        let (queued, evicted) = self.thumb_queue.enqueue_banner(job);
+        if let Some(stale) = evicted {
+            cache.remove_pending(&stale);
+        }
+        if queued {
             cache.insert_pending(src.clone());
             BannerImage::Pending
         } else {

@@ -209,6 +209,7 @@ pub fn analyze_removals(
         .map(|c| c.workshop_id)
         .collect();
     let mut reports: HashMap<u64, Arc<SafetyReport>> = HashMap::new();
+    let mut duplicate_entries: Vec<(u64, String)> = Vec::new();
     let candidates: Vec<RemovalCandidate> = candidates
         .iter()
         .filter(|c| {
@@ -218,8 +219,7 @@ pub fn analyze_removals(
                 .and_then(|info| local_index.staying_copy(info, |w| leaving.contains(&w)));
             match kept {
                 Some(kept) => {
-                    let report = duplicate_report(&kept.name, chosen_save);
-                    reports.insert(c.workshop_id, Arc::new(report));
+                    duplicate_entries.push((c.workshop_id, kept.name.clone()));
                     false
                 }
                 None => true,
@@ -241,10 +241,13 @@ pub fn analyze_removals(
     };
 
     if candidates.is_empty() {
+        for (wid, kept_name) in duplicate_entries {
+            reports.insert(wid, Arc::new(duplicate_report(&kept_name, None)));
+        }
         let result = SafetyBatchResult {
             reports,
-            available_saves: available_saves.clone(),
-            scanned_save: chosen_save.map(|s| s.file_name.clone()),
+            available_saves,
+            scanned_save: None,
         };
         return (result, index);
     }
@@ -282,6 +285,12 @@ pub fn analyze_removals(
         save_scan_failed,
         grids: &grids,
     };
+    for (wid, kept_name) in duplicate_entries {
+        reports.insert(
+            wid,
+            Arc::new(duplicate_report(&kept_name, scanned_save.as_deref())),
+        );
+    }
     for st in &statics {
         reports.insert(st.cand.workshop_id, Arc::new(score::score_candidate(st, &context)));
     }
@@ -409,11 +418,11 @@ fn declared_dependents(
 
 fn duplicate_report(
     kept_name: &str,
-    chosen_save: Option<&SaveFileInfo>,
+    scanned_save: Option<&str>,
 ) -> SafetyReport {
     SafetyReport {
         tier: SafetyTier::Safe,
-        checked_save: chosen_save.map(|s| s.file_name.clone()),
+        checked_save: scanned_save.map(str::to_string),
         why: format!("Duplicate of {kept_name}: the same package ID stays enabled through it."),
         summary: format!("Safe: duplicate of {kept_name}"),
         evidence: vec![EvidenceItem {

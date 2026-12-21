@@ -284,6 +284,16 @@ pub struct UpdateModsRequest<'a> {
     pub first_label: &'a str,
 }
 
+fn ensure_steam_running(steam_running: bool) -> std::result::Result<(), UpdateRunError> {
+    if steam_running {
+        Ok(())
+    } else {
+        Err(UpdateRunError::SteamworksUnavailable(
+            "Steam is not running".into(),
+        ))
+    }
+}
+
 /// Finds outdated Workshop mods and has Steam download their newest versions.
 /// Steam must be running and RimWorld must not be loading mods yet.
 pub fn update_mods(
@@ -328,6 +338,7 @@ pub fn update_mods(
         STEAM_OPEN,
         format!("Connecting to Steam to update {n} {}…", if n == 1 { "mod" } else { "mods" }),
     );
+    ensure_steam_running(crate::platform::process::RuntimeGuardStatus::probe().steam_running)?;
     let session = SteamUgcSession::open(&paths.steam_api_lib_path)
         .map_err(|e| UpdateRunError::SteamworksUnavailable(format!("{e:#}")))?;
     outcome.opened_steamworks = true;
@@ -584,6 +595,14 @@ mod tests {
             reason: "Steam not running".into(),
         });
         assert!(o.has_steamworks_unavailable());
+    }
+
+    #[test]
+    fn offline_steam_guard_returns_steamworks_unavailable_without_opening_helper() {
+        let err = ensure_steam_running(false).unwrap_err();
+        assert!(err.is_steamworks_unavailable());
+        assert!(!err.opened_steamworks());
+        assert!(ensure_steam_running(true).is_ok());
     }
 
     #[test]

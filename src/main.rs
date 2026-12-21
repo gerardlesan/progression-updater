@@ -11,7 +11,7 @@ fn run_readonly_check() -> anyhow::Result<()> {
     let dirs = platform::paths::AppDirs::discover()?;
     let cfg = platform::paths::Config::load(&dirs)?;
     let paths = cfg.resolve_paths();
-    let hidden = core::state_store::HiddenStore::load(&dirs).unwrap_or_default();
+    let hidden = core::state_store::HiddenStore::load(&dirs)?;
     let mods_cfg = rimworld::mods_config::ModsConfig::load(&paths.mods_config_path)?;
     let target_ver = mods_cfg.major_minor();
     let local_index = rimworld::local_mods::LocalModIndex::scan_for_version(&paths, target_ver.as_deref());

@@ -2,12 +2,11 @@
 //! constraint planning (`order`).
 
 use crate::app_meta::is_protected_package_id;
-use crate::model::ids::PackageId;
+use crate::model::ids::{PackageId, PackageSet};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -128,9 +127,16 @@ impl ModsConfig {
             buf.clear();
         }
 
-        // Deduplicate active_mods preserving first occurrence.
-        let mut seen = HashSet::new();
-        active_mods.retain(|id| seen.insert(id.clone()));
+        // Deduplicate active_mods canonically (including `_steam` twins), preserving first occurrence.
+        let mut seen = PackageSet::new();
+        active_mods.retain(|id| {
+            if seen.contains(id) {
+                false
+            } else {
+                seen.insert(id.clone());
+                true
+            }
+        });
 
         Ok(Self {
             version,

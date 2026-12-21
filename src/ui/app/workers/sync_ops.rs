@@ -356,6 +356,11 @@ impl ProgressionApp {
                     &skip_current,
                 ) {
                     Ok(check) => {
+                        if let Some(err) = &check.web_error {
+                            tracing::warn!(
+                                "Piggybacked Workshop Web API unavailable, using Steam's records only: {err}"
+                            );
+                        }
                         extra_updates = check.outdated;
                         update_web_times = check.web_times;
                         update_web_ok = check.web_error.is_none();

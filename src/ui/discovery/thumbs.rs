@@ -32,6 +32,7 @@ const JPEG_QUALITY: u8 = 86;
 const MAX_CACHED_GPU_THUMBS: usize = 96;
 const THUMB_WORKER_THREADS: usize = 2;
 const MAX_QUEUED_CAROUSEL_JOBS: usize = 256;
+const MAX_QUEUED_BANNER_JOBS: usize = 16;
 
 /// What a generated thumbnail is for, routed back with the result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -63,6 +64,37 @@ pub(crate) struct ThumbQueue {
 }
 
 impl ThumbQueue {
+    /// Enqueues a banner job onto the bounded LIFO lane (newest hover decodes first).
+    /// Promotes duplicates to the back and returns `(queued, evicted_source_path)`
+    /// so the caller can clear any evicted `Pending` cache entry.
+    pub(crate) fn enqueue_banner(&self, job: ThumbJob) -> (bool, Option<PathBuf>) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            return (false, None);
+        }
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let src = job.source_path.clone();
+        if let Some(pos) = q
+            .banners
+            .iter()
+            .position(|j| matches!(&j.target, ThumbTarget::Banner(existing) if existing == &src))
+        {
+            if let Some(existing_job) = q.banners.remove(pos) {
+                q.banners.push_back(existing_job);
+            }
+            cv.notify_one();
+            return (true, None);
+        }
+        let evicted = if q.banners.len() >= MAX_QUEUED_BANNER_JOBS {
+            q.banners.pop_front().map(|dropped| dropped.source_path)
+        } else {
+            None
+        };
+        q.banners.push_back(job);
+        cv.notify_one();
+        (true, evicted)
+    }
+
     pub(crate) fn enqueue(&self, job: ThumbJob) -> bool {
         if self.shutdown.load(Ordering::Relaxed) {
             return false;
@@ -70,14 +102,9 @@ impl ThumbQueue {
         let (lock, cv) = &*self.inner;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         match &job.target {
-            ThumbTarget::Banner(src) => {
-                if q.banners
-                    .iter()
-                    .any(|j| matches!(&j.target, ThumbTarget::Banner(existing) if existing == src))
-                {
-                    return true;
-                }
-                q.banners.push_back(job);
+            ThumbTarget::Banner(_) => {
+                drop(q);
+                return self.enqueue_banner(job).0;
             }
             ThumbTarget::Carousel(_) => {
                 if q.carousel.len() >= MAX_QUEUED_CAROUSEL_JOBS {
@@ -116,7 +143,7 @@ pub(crate) fn spawn_thumb_pool(
                         if shutdown.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Some(j) = q.banners.pop_front().or_else(|| q.carousel.pop_front()) {
+                        if let Some(j) = q.banners.pop_back().or_else(|| q.carousel.pop_front()) {
                             break j;
                         }
                         let (guard, _) = cv
@@ -305,5 +332,36 @@ mod tests {
         let small = tmp.path().join("small.png");
         image::RgbImage::new(300, 200).save(&small).unwrap();
         assert_eq!(ensure_banner_thumb(&small, &cache), Some(small));
+    }
+
+    #[::core::prelude::v1::test]
+    fn banner_queue_is_lifo_capped_and_promotes_duplicates() {
+        let queue = ThumbQueue {
+            inner: Arc::new((Mutex::new(PriorityQueues::default()), Condvar::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let make_job = |i: usize| ThumbJob {
+            target: ThumbTarget::Banner(PathBuf::from(format!("/tmp/b_{i}.png"))),
+            source_path: PathBuf::from(format!("/tmp/b_{i}.png")),
+            cache_dir: PathBuf::from("/tmp/cache"),
+        };
+
+        for i in 0..MAX_QUEUED_BANNER_JOBS {
+            assert_eq!(queue.enqueue_banner(make_job(i)), (true, None));
+        }
+        // Promote b_0 to newest (back of LIFO queue) so b_1 becomes oldest.
+        assert_eq!(queue.enqueue_banner(make_job(0)), (true, None));
+
+        // Enqueuing one more evicts oldest (b_1) and returns its path.
+        let (queued, evicted) = queue.enqueue_banner(make_job(99));
+        assert!(queued);
+        assert_eq!(evicted, Some(PathBuf::from("/tmp/b_1.png")));
+
+        // Popping LIFO returns newest (b_99), then promoted (b_0).
+        let (lock, _) = &*queue.inner;
+        let mut q = lock.lock().unwrap();
+        assert_eq!(q.banners.len(), MAX_QUEUED_BANNER_JOBS);
+        assert_eq!(q.banners.pop_back().unwrap().source_path, PathBuf::from("/tmp/b_99.png"));
+        assert_eq!(q.banners.pop_back().unwrap().source_path, PathBuf::from("/tmp/b_0.png"));
     }
 }

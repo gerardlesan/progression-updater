@@ -32,6 +32,26 @@ fn parses_bom_and_roundtrips() {
 }
 
 #[test]
+fn parse_xml_deduplicates_steam_twins_preserving_first_occurrence() {
+    let xml = "<ModsConfigData><version>1.6.4400</version><activeMods>\
+        <li>ludeon.rimworld</li>\
+        <li>Author.Lib_Steam</li>\
+        <li>author.lib</li>\
+        <li>other.mod</li>\
+        <li>OTHER.MOD_STEAM</li>\
+    </activeMods></ModsConfigData>";
+    let cfg = ModsConfig::parse_xml(xml).unwrap();
+    assert_eq!(
+        cfg.active_mods,
+        vec![
+            PackageId::new("ludeon.rimworld"),
+            PackageId::new("author.lib_steam"),
+            PackageId::new("other.mod"),
+        ]
+    );
+}
+
+#[test]
 fn context_insertion_honors_reverse_constraints_load_last_and_alphabetical_tier() {
     let mut cfg = ModsConfig {
         version: "1.7.5021 rev1365".into(),
